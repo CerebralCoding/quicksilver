@@ -497,13 +497,15 @@ pub const Manifest = struct {
         var doc = try yaml.parse(allocator, text);
         defer doc.deinit();
 
-        const default_name = try allocator.dupe(u8, "quicksilver-app");
-        errdefer allocator.free(default_name);
-        const default_version = try allocator.dupe(u8, "0.1.0");
-        var m: Manifest = .{
-            .allocator = allocator,
-            .name = default_name,
-            .version = default_version,
+        var m: Manifest = blk: {
+            const default_name = try allocator.dupe(u8, "quicksilver-app");
+            errdefer allocator.free(default_name);
+            const default_version = try allocator.dupe(u8, "0.1.0");
+            break :blk .{
+                .allocator = allocator,
+                .name = default_name,
+                .version = default_version,
+            };
         };
         errdefer m.deinit();
 
