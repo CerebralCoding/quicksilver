@@ -336,9 +336,17 @@ fn matchesPipeToShell(line: []const u8) bool {
         const shells = [_][]const u8{ "bash", "zsh", "sh" };
         for (shells) |sh| {
             if (startsWithIgnoreCase(rem, sh)) {
-                if (rem.len == sh.len or !isIdentChar(rem[sh.len])) {
-                    return true;
+                if (rem.len == sh.len) return true;
+                const next = rem[sh.len];
+                if (isIdentChar(next) or next == ',' or next == '.' or next == ':') continue;
+                // Ignore Zig payload captures like `for (shapes) |sh| {` where `|sh|` has no piped command.
+                if (next == '|') {
+                    const after_bar = rem[sh.len + 1 ..];
+                    if (after_bar.len == 0 or after_bar[0] == ' ' or after_bar[0] == '\t' or after_bar[0] == '{' or after_bar[0] == '\r') {
+                        continue;
+                    }
                 }
+                return true;
             }
         }
     }
@@ -602,6 +610,18 @@ fn scanSingleFile(allocator: Allocator, report: *ScanReport, path: []const u8, i
         }
         spoofed_weight = true;
         try report.addFinding(.high, path, 0, "spoofed-weight-file", "invalid .safetensors header length or JSON prefix; scanning file contents as text");
+    }
+
+    // Skip verified binary image formats (GIF/PNG/JPEG/WebP) with strict magic header validation
+    // so spoofed scripts named `.gif`/`.png` are still scanned as text.
+    const is_valid_image =
+        (std.ascii.endsWithIgnoreCase(path, ".gif") and first_slice.len >= 6 and (std.mem.eql(u8, first_slice[0..6], "GIF87a") or std.mem.eql(u8, first_slice[0..6], "GIF89a"))) or
+        (std.ascii.endsWithIgnoreCase(path, ".png") and first_slice.len >= 8 and std.mem.eql(u8, first_slice[0..8], "\x89PNG\r\n\x1a\n")) or
+        ((std.ascii.endsWithIgnoreCase(path, ".jpg") or std.ascii.endsWithIgnoreCase(path, ".jpeg")) and first_slice.len >= 3 and first_slice[0] == 0xff and first_slice[1] == 0xd8 and first_slice[2] == 0xff) or
+        (std.ascii.endsWithIgnoreCase(path, ".webp") and first_slice.len >= 12 and std.mem.eql(u8, first_slice[0..4], "RIFF") and std.mem.eql(u8, first_slice[8..12], "WEBP"));
+    if (is_valid_image) {
+        report.bytes_scanned +|= st.size;
+        return;
     }
 
     const is_known_text = isKnownTextExt(path);
