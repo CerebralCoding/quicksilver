@@ -85,16 +85,19 @@ const PatternRule = struct {
     needle: []const u8,
     severity: Severity,
     rule: []const u8,
+    require_word_start: bool = false,
+    require_word_end: bool = false,
+    forbid_prev_pipe: bool = false,
 };
 
 const TEXT_RULES = [_]PatternRule{
     // Network exfiltration / shell-pipe execution
-    .{ .needle = "| sh", .severity = .high, .rule = "pipe-to-shell" },
-    .{ .needle = "| bash", .severity = .high, .rule = "pipe-to-shell" },
+    .{ .needle = "| sh", .severity = .high, .rule = "pipe-to-shell", .require_word_end = true, .forbid_prev_pipe = true },
+    .{ .needle = "| bash", .severity = .high, .rule = "pipe-to-shell", .require_word_end = true, .forbid_prev_pipe = true },
     .{ .needle = "/dev/tcp/", .severity = .high, .rule = "reverse-shell" },
-    .{ .needle = "nc -e", .severity = .high, .rule = "reverse-shell" },
-    .{ .needle = "curl ", .severity = .medium, .rule = "network-tool" },
-    .{ .needle = "wget ", .severity = .medium, .rule = "network-tool" },
+    .{ .needle = "nc -e", .severity = .high, .rule = "reverse-shell", .require_word_start = true },
+    .{ .needle = "curl ", .severity = .medium, .rule = "network-tool", .require_word_start = true },
+    .{ .needle = "wget ", .severity = .medium, .rule = "network-tool", .require_word_start = true },
     // Credential & secret harvesting
     .{ .needle = ".ssh/id_", .severity = .high, .rule = "credential-access" },
     .{ .needle = ".aws/credentials", .severity = .high, .rule = "credential-access" },
@@ -108,8 +111,8 @@ const TEXT_RULES = [_]PatternRule{
     .{ .needle = "DYLD_INSERT_LIBRARIES", .severity = .high, .rule = "dylib-injection" },
     .{ .needle = "LD_PRELOAD", .severity = .high, .rule = "so-injection" },
     .{ .needle = "launchctl load", .severity = .high, .rule = "persistence" },
-    .{ .needle = "crontab ", .severity = .high, .rule = "persistence" },
-    .{ .needle = "sudo ", .severity = .high, .rule = "priv-escalation" },
+    .{ .needle = "crontab ", .severity = .high, .rule = "persistence", .require_word_start = true },
+    .{ .needle = "sudo ", .severity = .high, .rule = "priv-escalation", .require_word_start = true },
     .{ .needle = "rm -rf /", .severity = .high, .rule = "destructive-rm" },
     // Obfuscation / unsafe dynamic execution
     .{ .needle = "base64 -d", .severity = .high, .rule = "obfuscated-payload" },
@@ -119,7 +122,7 @@ const TEXT_RULES = [_]PatternRule{
     .{ .needle = "trust_remote_code=True", .severity = .high, .rule = "remote-code-exec" },
     .{ .needle = "os.system(", .severity = .medium, .rule = "shell-exec" },
     .{ .needle = "subprocess.Popen", .severity = .medium, .rule = "shell-exec" },
-    .{ .needle = "eval(", .severity = .medium, .rule = "dynamic-eval" },
+    .{ .needle = "eval(", .severity = .medium, .rule = "dynamic-eval", .require_word_start = true },
 };
 
 const UNSAFE_WEIGHT_EXTS = [_][]const u8{
@@ -176,6 +179,23 @@ pub fn hasBidiTrojanControl(bytes: []const u8) bool {
     return false;
 }
 
+fn isIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn ruleMatchesLine(line: []const u8, rule: PatternRule) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, line, pos, rule.needle)) |idx| {
+        const end = idx + rule.needle.len;
+        const ok_prev_pipe = !rule.forbid_prev_pipe or (idx == 0 or line[idx - 1] != '|');
+        const ok_start = !rule.require_word_start or (idx == 0 or !isIdentChar(line[idx - 1]));
+        const ok_end = !rule.require_word_end or (end >= line.len or !isIdentChar(line[end]));
+        if (ok_prev_pipe and ok_start and ok_end) return true;
+        pos = idx + 1;
+    }
+    return false;
+}
+
 /// Scan an in-memory buffer for paranoid supply-chain rules (also used by unit tests).
 pub fn scanTextBuffer(report: *ScanReport, path: []const u8, content: []const u8) !void {
     if (hasBidiTrojanControl(content)) {
@@ -186,7 +206,7 @@ pub fn scanTextBuffer(report: *ScanReport, path: []const u8, content: []const u8
     while (it.next()) |line| {
         line_no += 1;
         for (TEXT_RULES) |rule| {
-            if (std.mem.indexOf(u8, line, rule.needle) != null) {
+            if (ruleMatchesLine(line, rule)) {
                 const snippet = std.mem.trim(u8, line, " \t\r");
                 const capped = snippet[0..@min(snippet.len, 120)];
                 try report.addFinding(rule.severity, path, line_no, rule.rule, capped);

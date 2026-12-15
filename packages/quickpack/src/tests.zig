@@ -182,4 +182,15 @@ test "quickpack.scanner: paranoid detection of pipe-to-shell, pickle, secrets, a
     const bidi = "const safe = \xE2\x80\xAE1;\n";
     try std.testing.expect(scanner.hasBidiTrojanControl(bidi));
     try std.testing.expect(!scanner.hasBidiTrojanControl("const clean = 1;\n"));
+
+    // Must NOT false-positive on C logical OR `|| shared_event` or identifier `mlx_eval(`.
+    var clean_rep = scanner.ScanReport.init(std.testing.allocator);
+    defer clean_rep.deinit();
+    const benign =
+        \\if (cb == NULL || shared_event == NULL) return -1;
+        \\pub fn mlx_eval(v: mlx_vector_array) c_int { return 0; }
+    ;
+    try scanner.scanTextBuffer(&clean_rep, "src/c/qs_metal.m", benign);
+    try std.testing.expectEqual(@as(usize, 0), clean_rep.high_count);
+    try std.testing.expectEqual(@as(usize, 0), clean_rep.medium_count);
 }
