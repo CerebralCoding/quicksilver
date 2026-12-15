@@ -13,7 +13,8 @@ Standalone, multi-backend Zig GPU compute runtime and modular hyphen-free `quick
   - **`quickdraft`**: Speculative & tree drafting (`SpecTree`, `u128` causal masks, RoPE/attention masks, greedy & speculative verify)
   - **`quickbatch`**: Continuous `BatchScheduler` (`B=64` chunked prefill + decode) & pinned LRU `RadixPrefixCache`
   - **`quickquant`** (`qquant` CLI): Complete LLM quantization toolkit — all **27 major formats** (FP8, MXFP8/6/4, NVFP4, HINT8/4L/4M, MLX Q8–Q2, GGUF Q8_0/Q6_K/Q5_K/Q4_K/Q4_0/Q3_K/Q2_K, AWQ/GPTQ, NF4, BitNet), GGUF v3 & Safetensors binary I/O, Hessian/GPTQ & AWQ/SmoothQuant calibration, KLD/JSD/Perplexity evaluation, mixed-precision recipes, and sensitivity-driven `allocateBitBudget`
-  - **`quickpack`** (`qpk` CLI): npm/volta-style TOML package manager (`quickpack.toml`, SHA-256 `quickpack.lock`, `.quickpack/`, `backend:`/`hf://`/`github:`/`git+`, `[scripts]`, self-managed runtime updater)
+  - **`quickstream`**: Zero-copy multi-shard weight streaming (`ShardIndex`, `madvise` double-buffered `WindowStreamer`, `HotSlabCache`), async DMA `TransferRing`, lock-free `SpscTokenRing`, UTF-8 boundary-safe buffering, streaming stop-sequence matching, and OpenAI SSE formatting
+  - **`quickpack`** (`qpk` CLI): npm/volta-style TOML package manager (`quickpack.toml`, SHA-256 `quickpack.lock`, `.quickpack/`, `backend:`/`hf://`/`github:`/`git+`, `[scripts]`, self-managed runtime updater), bundled paranoid agent skill (`qpk skill install`), and static supply-chain scanner (`qpk scan`)
 
 ## Quickstart (`qpk`)
 ```sh

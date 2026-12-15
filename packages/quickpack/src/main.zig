@@ -6,8 +6,10 @@ const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
 const runtime_mod = @import("runtime.zig");
+const scanner = @import("scanner.zig");
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
+const SKILL_MD = @embedFile("quickpack_skill");
 
 const USAGE =
     \\qpk (Quickpack) — Package manager, script runner & runtime updater for Quicksilver
@@ -27,6 +29,9 @@ const USAGE =
     \\  qpk install | i                          Install all dependencies into .quickpack/ & write quickpack.lock
     \\  qpk update [name]                        Update dependencies (or `qpk update quicksilver`)
     \\  qpk verify                               Verify every installed file in .quickpack/ against quickpack.lock
+    \\  qpk scan [path]                          Paranoid static supply-chain security scan (default: .quickpack)
+    \\  qpk skill [print|install [--global|--local]]
+    \\                                           Print or install the bundled paranoid `quickpack` agent skill
     \\  qpk list | ls                            List configured dependencies and scripts
     \\  qpk run <script> [-- args...]            Run a [scripts] entry with .quickpack env injected
     \\  qpk runtime <install|use|update|list|which> [ver] [--repo <url>]
@@ -334,6 +339,53 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "verify")) {
         try cmdVerify(gpa, io);
         return;
+    }
+    if (std.mem.eql(u8, cmd, "scan")) {
+        const target = if (rest.len > 0) rest[0] else manifest.STORE_DIR;
+        var rep = try scanner.scanPath(gpa, target);
+        defer rep.deinit();
+        for (rep.findings.items) |f| {
+            if (f.line > 0) {
+                std.debug.print("[{s}] {s}:{d} ({s}): {s}\n", .{ f.severity.label(), f.path, f.line, f.rule, f.detail });
+            } else {
+                std.debug.print("[{s}] {s} ({s}): {s}\n", .{ f.severity.label(), f.path, f.rule, f.detail });
+            }
+        }
+        std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED findings\n", .{
+            rep.files_scanned,
+            rep.bytes_scanned,
+            rep.high_count,
+            rep.medium_count,
+        });
+        if (rep.high_count > 0) std.process.exit(2);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "skill")) {
+        if (rest.len == 0 or std.mem.eql(u8, rest[0], "print")) {
+            std.debug.print("{s}", .{SKILL_MD});
+            return;
+        }
+        if (std.mem.eql(u8, rest[0], "install")) {
+            var local = false;
+            for (rest[1..]) |a| {
+                if (std.mem.eql(u8, a, "--local")) local = true;
+            }
+            const dst_dir = if (local)
+                try gpa.dupe(u8, ".agents/skills/quickpack")
+            else blk_h: {
+                const home_c = std.c.getenv("HOME") orelse return error.MissingHome;
+                break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills/quickpack", .{std.mem.span(home_c)});
+            };
+            defer gpa.free(dst_dir);
+            const dst_file = try std.fmt.allocPrint(gpa, "{s}/SKILL.md", .{dst_dir});
+            defer gpa.free(dst_file);
+            try std.Io.Dir.cwd().createDirPath(io, dst_dir);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst_file, .data = SKILL_MD });
+            std.debug.print("qpk: installed agent skill to {s}\n", .{dst_file});
+            return;
+        }
+        std.debug.print("qpk skill: unknown subcommand '{s}' (expected print|install)\n", .{rest[0]});
+        std.process.exit(1);
     }
     if (std.mem.eql(u8, cmd, "list") or std.mem.eql(u8, cmd, "ls")) {
         try cmdList(gpa, io);

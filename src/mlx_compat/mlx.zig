@@ -417,12 +417,12 @@ pub fn mlx_array_nbytes(arr: mlx_array) callconv(.c) usize {
 
 pub fn mlx_array_shape(arr: mlx_array) callconv(.c) [*]const c_int {
     const box = boxFromArr(arr) orelse return @ptrCast(&[_]c_int{0});
-    return @ptrCast(&box.tensor.shape[0]);
+    return @ptrCast(&box.tensor.shape);
 }
 
 pub fn mlx_array_strides(arr: mlx_array) callconv(.c) [*]const usize {
     const box = boxFromArr(arr) orelse return @ptrCast(&[_]usize{0});
-    return &box.strides_u[0];
+    return &box.strides_u;
 }
 
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {

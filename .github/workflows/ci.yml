@@ -42,6 +42,8 @@ jobs:
         run: |
           zig build qpk -Doptimize=ReleaseFast
           ./zig-out/bin/qpk --version
+          ./zig-out/bin/qpk skill print | head -n 5
+          ./zig-out/bin/qpk scan src/
           zig build qquant -Doptimize=ReleaseFast
           ./zig-out/bin/qquant --version
           ./zig-out/bin/qquant formats

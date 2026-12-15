@@ -82,6 +82,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
+    const qst_mod = b.addModule("quickstream", .{
+        .root_source_file = b.path("packages/quickstream/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickquant + quickpack.
     const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickquant, and quickpack");
@@ -152,6 +159,19 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(qpk_tests).step);
 
+    const qst_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickstream/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickstream", .module = qst_mod }},
+    });
+    const qst_tests = b.addTest(.{
+        .name = "quickstream-test",
+        .root_module = qst_test_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(qst_tests).step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -200,6 +220,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+    });
+    qpk_mod.addAnonymousImport("quickpack_skill", .{
+        .root_source_file = b.path("packages/quickpack/skills/quickpack/SKILL.md"),
     });
     const qpk_exe = b.addExecutable(.{
         .name = "qpk",
