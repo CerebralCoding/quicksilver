@@ -3,3 +3,7 @@ zig-out/
 .DS_Store
 *.swp
 docs/review-*/
+
+__pycache__/
+*.pyc
+.build/
