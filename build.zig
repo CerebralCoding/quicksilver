@@ -59,17 +59,25 @@ pub fn build(b: *std.Build) void {
     });
     attachMetal(b, qs_mod, target);
 
-    // Companion LLM serving helper library (`quicklib`: tree drafting, radix KV cache, continuous batching).
-    const ql_mod = b.addModule("quicklib", .{
-        .root_source_file = b.path("packages/quicklib/src/root.zig"),
+    // Companion serving packages: `quick-draft` (tree drafting/speculative verify) and
+    // `quick-batch` (continuous batching + radix prefix KV cache).
+    const qd_mod = b.addModule("quick_draft", .{
+        .root_source_file = b.path("packages/quick-draft/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+    const qb_mod = b.addModule("quick_batch", .{
+        .root_source_file = b.path("packages/quick-batch/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
 
-    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quicklib + quickpack.
-    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quicklib, and quickpack");
+    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quick-draft + quick-batch + quickpack.
+    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quick-draft, quick-batch, and quickpack");
     const cpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -83,18 +91,31 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(cpu_tests).step);
 
-    const ql_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quicklib/src/tests.zig"),
+    const qd_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quick-draft/src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicklib", .module = ql_mod }},
+        .imports = &.{.{ .name = "quick_draft", .module = qd_mod }},
     });
-    const ql_tests = b.addTest(.{
-        .name = "quicklib-test",
-        .root_module = ql_test_mod,
+    const qd_tests = b.addTest(.{
+        .name = "quick-draft-test",
+        .root_module = qd_test_mod,
     });
-    test_step.dependOn(&b.addRunArtifact(ql_tests).step);
+    test_step.dependOn(&b.addRunArtifact(qd_tests).step);
+
+    const qb_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quick-batch/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quick_batch", .module = qb_mod }},
+    });
+    const qb_tests = b.addTest(.{
+        .name = "quick-batch-test",
+        .root_module = qb_test_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(qb_tests).step);
 
     const qpk_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickpack/src/tests.zig"),
