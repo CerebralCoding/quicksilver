@@ -216,8 +216,12 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
     const compositeOp = struct {
         fn invoke(ctx: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
             const host = ctx.host orelse return -1;
+            var sub_in: [1]ext.QsTensorView = .{.{}};
+            var sub_out: [1]ext.QsTensorView = .{.{}};
             var sub_ctx = ctx.*;
+            sub_ctx.inputs = &sub_in;
             sub_ctx.num_inputs = 1;
+            sub_ctx.outputs = &sub_out;
             sub_ctx.num_outputs = 1;
             return host.invoke_op(host.registry, "acme.add_one", &sub_ctx);
         }
@@ -245,9 +249,13 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
 
     // Invoke with matching arity + backend + params.
     const delta: u32 = 4;
+    var in_tvs: [1]ext.QsTensorView = .{.{}};
+    var out_tvs: [1]ext.QsTensorView = .{.{}};
     var ctx: ext.QsOpContext = .{
         .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .inputs = &in_tvs,
         .num_inputs = 1,
+        .outputs = &out_tvs,
         .num_outputs = 1,
         .params_ptr = @ptrCast(&delta),
         .params_len = @sizeOf(u32),
@@ -276,6 +284,7 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
     var comp_ctx: ext.QsOpContext = .{
         .backend_kind = @intFromEnum(ext.BackendKind.metal),
         .num_inputs = 0,
+        .outputs = &out_tvs,
         .num_outputs = 1,
     };
     try reg.invokeOp("acme.composite", &comp_ctx);
