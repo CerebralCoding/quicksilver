@@ -339,3 +339,23 @@ test "weights: SafetensorsFile.parseBuffer valid BF16/F32 and malformed bounds r
         qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. 8 + bad_hdr.len + 8], false),
     );
 }
+
+test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration" {
+    const reg = qs.BackendRegistry;
+    const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "quicksilver-metal", "0.1.0");
+    const cuda_c = reg.exportZigVTable(&qs.backend.cuda.vtable, "quicksilver-cuda", "0.1.0");
+    const rdna_c = reg.exportZigVTable(&qs.backend.rdna_hsa.vtable, "quicksilver-rdna", "0.1.0");
+    const hip_c = reg.exportZigVTable(&qs.backend.hip.vtable, "quicksilver-hip", "0.1.0");
+
+    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), metal_c.struct_size);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.metal)), metal_c.kind);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.cuda)), cuda_c.kind);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.rdna_hsa)), rdna_c.kind);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.hip)), hip_c.kind);
+    try std.testing.expectEqualStrings("quicksilver-rdna", std.mem.span(rdna_c.name));
+
+    // In-process VTable override & lookup.
+    qs.registerBackendVTable(&qs.backend.rdna_hsa.vtable);
+    try std.testing.expect(reg.isDynamicallyLoaded(.rdna_hsa));
+    try std.testing.expectEqual(qs.BackendKind.rdna_hsa, qs.backend.getVTable(.rdna_hsa).kind);
+}

@@ -96,6 +96,20 @@ test "quickpack.manifest: shorthand specs and lockfile round-trip" {
     try std.testing.expectEqualStrings("ssh://git@myserver.local/ml/kernels.git", d3.url.?);
     try std.testing.expectEqualStrings("abc123", d3.rev.?);
 
+    var d_metal = try manifest.parseShorthandSpec(std.testing.allocator, "backend:metal@v0.1.0", null, null);
+    defer d_metal.deinit(std.testing.allocator);
+    try std.testing.expectEqual(manifest.DepKind.backend, d_metal.kind);
+    try std.testing.expectEqual(manifest.SourceKind.github, d_metal.source);
+    try std.testing.expectEqualStrings("quicksilver-metal", d_metal.name);
+    try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_metal.repo.?);
+    try std.testing.expectEqualStrings("zig build backend-metal -Doptimize=ReleaseFast", d_metal.build_cmd.?);
+
+    var d_rdna = try manifest.parseShorthandSpec(std.testing.allocator, "backend:rdna", null, null);
+    defer d_rdna.deinit(std.testing.allocator);
+    try std.testing.expectEqual(manifest.DepKind.backend, d_rdna.kind);
+    try std.testing.expectEqualStrings("quicksilver-rdna", d_rdna.name);
+    try std.testing.expectEqualStrings("zig build backend-rdna -Doptimize=ReleaseFast", d_rdna.build_cmd.?);
+
     var lf = manifest.Lockfile.init(std.testing.allocator);
     defer lf.deinit();
     try lf.upsert(.{

@@ -1,0 +1,16 @@
+//! `quicksilver-metal` — Standalone Apple Metal + Metal 4.0 NAX Backend Extension.
+//! Built as `libquicksilver_backend_metal.dylib` and installed via `qpk backend add metal`.
+
+const qs = @import("quicksilver");
+const reg = qs.BackendRegistry;
+
+const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.metal.vtable, "quicksilver-metal", "0.1.0");
+
+pub export fn qs_backend_plugin_init(
+    out_vt: *?*const reg.QsBackendVTable,
+    out_abi_version: *u32,
+) callconv(.c) c_int {
+    out_vt.* = &c_vtable;
+    out_abi_version.* = reg.QS_BACKEND_ABI_VERSION;
+    return 0;
+}

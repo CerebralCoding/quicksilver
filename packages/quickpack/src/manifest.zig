@@ -9,9 +9,10 @@ const Allocator = std.mem.Allocator;
 pub const MANIFEST_FILE = "quickpack.toml";
 pub const LOCK_FILE = "quickpack.lock";
 pub const STORE_DIR = ".quickpack";
-pub const DEFAULT_QS_REPO = "https://github.com/davidtai/quicksilver";
+pub const DEFAULT_QS_REPO = "https://github.com/quicksilver-ai/quicksilver";
 
 pub const DepKind = enum {
+    backend,
     weight,
     kernel,
     model,
@@ -19,6 +20,7 @@ pub const DepKind = enum {
     asset,
 
     pub fn fromString(s: []const u8) ?DepKind {
+        if (std.mem.eql(u8, s, "backend") or std.mem.eql(u8, s, "backends")) return .backend;
         if (std.mem.eql(u8, s, "weight") or std.mem.eql(u8, s, "weights")) return .weight;
         if (std.mem.eql(u8, s, "kernel") or std.mem.eql(u8, s, "kernels")) return .kernel;
         if (std.mem.eql(u8, s, "model") or std.mem.eql(u8, s, "models")) return .model;
@@ -29,6 +31,7 @@ pub const DepKind = enum {
 
     pub fn sectionPrefix(self: DepKind) []const u8 {
         return switch (self) {
+            .backend => "backends",
             .weight => "weights",
             .kernel => "kernels",
             .model => "models",
@@ -43,6 +46,7 @@ pub const DepKind = enum {
 
     pub fn envPrefix(self: DepKind) []const u8 {
         return switch (self) {
+            .backend => "QPK_BACKEND_",
             .weight => "QPK_WEIGHT_",
             .kernel => "QPK_KERNEL_",
             .model => "QPK_MODEL_",
@@ -296,6 +300,7 @@ pub const Manifest = struct {
 
             // Inline dependency form: `[dependencies]` with `foo = { source = "hf", ... }`
             if (std.mem.eql(u8, sec, "dependencies") or
+                std.mem.eql(u8, sec, "backends") or
                 std.mem.eql(u8, sec, "weights") or
                 std.mem.eql(u8, sec, "kernels") or
                 std.mem.eql(u8, sec, "models") or
@@ -512,6 +517,26 @@ pub fn parseShorthandSpec(
 
     if (explicit_name) |en| {
         if (!isSafeName(en)) return error.InvalidName;
+    }
+
+    if (std.mem.startsWith(u8, spec, "backend:")) {
+        const rest = spec["backend:".len..];
+        const at = std.mem.lastIndexOfScalar(u8, rest, '@');
+        const bname = if (at) |i| rest[0..i] else rest;
+        const rev = if (at) |i| rest[i + 1 ..] else "main";
+        if (!(std.mem.eql(u8, bname, "metal") or std.mem.eql(u8, bname, "cuda") or
+            std.mem.eql(u8, bname, "rdna") or std.mem.eql(u8, bname, "hip")))
+        {
+            return error.InvalidSpec;
+        }
+        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quicksilver-{s}", .{bname});
+        var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
+        errdefer dep.deinit(a);
+        dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
+        dep.rev = try a.dupe(u8, rev);
+        dep.build_cmd = try std.fmt.allocPrint(a, "zig build backend-{s} -Doptimize=ReleaseFast", .{bname});
+        dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
+        return dep;
     }
 
     if (std.mem.startsWith(u8, spec, "hf://")) {

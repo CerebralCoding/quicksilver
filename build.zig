@@ -225,4 +225,58 @@ pub fn build(b: *std.Build) void {
     });
     const qquant_step = b.step("qquant", "Build the Quick-Quant (`qquant`) quantization & conversion CLI");
     qquant_step.dependOn(&b.addInstallArtifact(qquant_exe, .{}).step);
+
+    // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build backend-<metal|cuda|rdna|hip>`).
+    // Each builds a standalone shared library (`libquicksilver_backend_<name>.{dylib,so}`) installed by `qpk`
+    // into `.quickpack/backends/` and dynamically discovered via `QUICKSILVER_BACKEND_PATH`.
+    const backends_step = b.step("backends", "Build all 4 modular GPU backend extensions (metal, cuda, rdna, hip)");
+    const backend_specs = [_]struct {
+        cli: []const u8,
+        lib_name: []const u8,
+        src: []const u8,
+        desc: []const u8,
+    }{
+        .{
+            .cli = "backend-metal",
+            .lib_name = "quicksilver_backend_metal",
+            .src = "packages/backends/quicksilver-metal/src/plugin.zig",
+            .desc = "Build the standalone Apple Metal + NAX backend extension",
+        },
+        .{
+            .cli = "backend-cuda",
+            .lib_name = "quicksilver_backend_cuda",
+            .src = "packages/backends/quicksilver-cuda/src/plugin.zig",
+            .desc = "Build the standalone NVIDIA CUDA backend extension",
+        },
+        .{
+            .cli = "backend-rdna",
+            .lib_name = "quicksilver_backend_rdna",
+            .src = "packages/backends/quicksilver-rdna/src/plugin.zig",
+            .desc = "Build the standalone Direct AMD RDNA HSA-AQL backend extension",
+        },
+        .{
+            .cli = "backend-hip",
+            .lib_name = "quicksilver_backend_hip",
+            .src = "packages/backends/quicksilver-hip/src/plugin.zig",
+            .desc = "Build the standalone AMD ROCm/HIP backend extension",
+        },
+    };
+    for (backend_specs) |spec| {
+        const bmod = b.createModule(.{
+            .root_source_file = b.path(spec.src),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        });
+        const blib = b.addLibrary(.{
+            .name = spec.lib_name,
+            .linkage = .dynamic,
+            .root_module = bmod,
+        });
+        const binstall = b.addInstallArtifact(blib, .{});
+        const bstep = b.step(spec.cli, spec.desc);
+        bstep.dependOn(&binstall.step);
+        backends_step.dependOn(&binstall.step);
+    }
 }

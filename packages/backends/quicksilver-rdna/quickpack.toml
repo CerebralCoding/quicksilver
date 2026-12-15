@@ -1,0 +1,11 @@
+[package]
+name = "quicksilver-rdna"
+version = "0.1.0"
+description = "Direct AMD RDNA /dev/kfd HSA-AQL + HSACO GPU Backend Extension for Quicksilver"
+
+[toolchain]
+quicksilver = "main"
+repo = "https://github.com/quicksilver-ai/quicksilver"
+
+[scripts]
+build = "zig build backend-rdna -Doptimize=ReleaseFast"

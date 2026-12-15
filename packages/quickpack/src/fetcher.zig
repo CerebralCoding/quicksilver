@@ -217,6 +217,7 @@ pub fn installDep(
     const parent_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ manifest.STORE_DIR, dep.kind.storeSubdir() });
     defer allocator.free(parent_dir);
     cwd.createDirPath(io, parent_dir) catch return FetchError.IoFailed;
+    cwd.createDirPath(io, manifest.STORE_DIR ++ "/backends") catch return FetchError.IoFailed;
     cwd.createDirPath(io, manifest.STORE_DIR ++ "/plugins") catch return FetchError.IoFailed;
     cwd.createDirPath(io, manifest.STORE_DIR ++ "/bin") catch return FetchError.IoFailed;
 
@@ -356,9 +357,13 @@ pub fn installDep(
         try runCmd(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel });
     }
 
-    // Auto-wire compiled `.dylib` / `.so` plugins from `kind = "kernel"` packages into `.quickpack/plugins/`.
+    // Auto-wire compiled `.dylib` / `.so` shared libraries:
+    // - `kind = "kernel"`  -> `.quickpack/plugins/` (`QUICKSILVER_PLUGIN_PATH`)
+    // - `kind = "backend"` -> `.quickpack/backends/` (`QUICKSILVER_BACKEND_PATH`)
     if (dep.kind == .kernel) {
-        try wireKernelPlugins(allocator, io, install_rel);
+        try wireSharedLibs(allocator, io, install_rel, "plugins");
+    } else if (dep.kind == .backend) {
+        try wireSharedLibs(allocator, io, install_rel, "backends");
     }
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`).
@@ -377,7 +382,7 @@ pub fn installDep(
     };
 }
 
-fn wireKernelPlugins(allocator: Allocator, io: std.Io, install_rel: []const u8) !void {
+fn wireSharedLibs(allocator: Allocator, io: std.Io, install_rel: []const u8, target_subdir: []const u8) !void {
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
     var files: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -391,7 +396,7 @@ fn wireKernelPlugins(allocator: Allocator, io: std.Io, install_rel: []const u8) 
         if (!manifest.isSafeName(base)) continue;
         const src = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
         defer allocator.free(src);
-        const dst = try std.fmt.allocPrint(allocator, "{s}/plugins/{s}", .{ manifest.STORE_DIR, base });
+        const dst = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ manifest.STORE_DIR, target_subdir, base });
         defer allocator.free(dst);
         try runCmd(io, &.{ "cp", "-f", "--", src, dst }, .inherit);
     }

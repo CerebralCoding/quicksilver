@@ -15,8 +15,9 @@ const USAGE =
     \\Usage:
     \\  qpk init [name]                          Create quickpack.toml + .quickpack/
     \\  qpk add <spec> [--name <n>] [--kind <k>] [--sha256 <hex>] [--build <cmd>]
-    \\                                           Add weight/kernel/model/lib/asset & install
+    \\                                           Add backend/weight/kernel/model/lib/asset & install
     \\    Specs:
+    \\      backend:<metal|cuda|rdna|hip>[@rev]  Quicksilver GPU engine backend extension
     \\      hf://org/model[@rev]                 Hugging Face repo (weights)
     \\      github:owner/repo[@ref]              GitHub repo/tag (kernels/libs)
     \\      git+https://host/repo.git[@rev]      Custom Git server (HTTPS or SSH)
@@ -62,9 +63,10 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     defer m.deinit();
     try m.scripts.append(allocator, .{
         .name = try allocator.dupe(u8, "info"),
-        .cmd = try allocator.dupe(u8, "echo \"QUICKPACK_ROOT=$QUICKPACK_ROOT QUICKSILVER_PLUGIN_PATH=$QUICKSILVER_PLUGIN_PATH\""),
+        .cmd = try allocator.dupe(u8, "echo \"QUICKPACK_ROOT=$QUICKPACK_ROOT QUICKSILVER_BACKEND_PATH=$QUICKSILVER_BACKEND_PATH QUICKSILVER_PLUGIN_PATH=$QUICKSILVER_PLUGIN_PATH\""),
     });
     try writeManifest(allocator, io, &m);
+    try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/backends");
     try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/plugins");
     try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/bin");
     std.debug.print("qpk: initialized '{s}' and '{s}/'\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR });

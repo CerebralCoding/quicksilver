@@ -1,16 +1,35 @@
-# Quicksilver
+# Quicksilver (`quicksilver-ai/quicksilver`)
 
-Standalone Zig + Public Apple Metal (`<Metal/Metal.h>`) GPU compute runtime for Apple Silicon LLM inference.
+Standalone, multi-backend Zig GPU compute runtime and modular LLM ecosystem — drop-in `mlx-c` ABI compatible, zero graph overhead, and modular GPU engine extensions installed via `quickpack` (`qpk`).
 
-## Design Goals
-- **Zero Graph Overhead**: Direct `MTLComputeCommandEncoder` dispatch and replayable `ReplayGraph` command lists (`< 0.1 ms` CPU per 40-layer decode round).
-- **Zero Per-Step Allocation**: Static `Arena` bump-pointer scratch buffers backed by `MTLResourceStorageModeShared` memory.
-- **Metal 4.0 / NAX Ready**: Compiles `<metal_tensor>` and `<MetalPerformancePrimitives/MetalPerformancePrimitives.h>` kernels natively on macOS 26+ (M5 / M5 Ultra).
-- **100% Verbatim Custom Kernel Compatibility**: `CustomKernel` generates MLX-compatible MSL signatures (`bfloat16_t`, `float16_t`, `Limits<T>`, `<in>_shape`/`<in>_strides`/`<in>_ndim`, auto-detected Metal attributes) so existing TurboNAX and plugin `.metal` kernels execute unmodified.
-- **Zero-Copy Interop**: 16 KB page-aligned `newBufferWithBytesNoCopy:` cache + `<= 4096 B` `setBytes` fast path + `MTLSharedEvent` GPU-side synchronization for stock unpatched `mlx-serve`.
+## Architecture & Ecosystem
+- **Core Runtime (`quicksilver`, `libquicksilver`)**: Portable HAL (`BackendRegistry`, `QS_BACKEND_ABI_VERSION = 1`), zero-overhead `ReplayGraph`, `Arena`, `CustomKernel`, `ext.llm` primitives, `PluginRegistry` (`qs_ext_*`), drop-in `mlx-c` ABI (`-Dexport-mlx-abi=true`), zero-copy `mmap` Safetensors loader, and `MTLBinaryArchive` disk PSO cache.
+- **Modular GPU Backend Extensions (`packages/backends/`)** — installed via `qpk add backend:<metal|cuda|rdna|hip>` into `.quickpack/backends/` and loaded via `QUICKSILVER_BACKEND_PATH`:
+  - `quicksilver-metal` (`libquicksilver_backend_metal.dylib`): Apple Metal 3.2 / 4.0 NAX MPP (`64×64` tiled BF16 GEMM + `MTLSharedEvent`)
+  - `quicksilver-cuda` (`libquicksilver_backend_cuda.{so,dylib}`): NVIDIA CUDA Driver API / NVRTC / CUgraph
+  - `quicksilver-rdna` (`libquicksilver_backend_rdna.{so,dylib}`): Direct AMD RDNA `/dev/kfd` HSA-AQL queues + HSACO
+  - `quicksilver-hip` (`libquicksilver_backend_hip.{so,dylib}`): AMD ROCm/HIP / hipRTC / hipGraph
+- **Companion Packages**:
+  - `quick-draft` (`packages/quick-draft/`): Speculative & tree drafting (`SpecTree`, `u128` causal masks, RoPE/attention masks, greedy & speculative verify)
+  - `quick-batch` (`packages/quick-batch/`): Continuous `BatchScheduler` (`B=64` chunked prefill + decode) & pinned LRU `RadixPrefixCache`
+  - `quick-quant` (`packages/quick-quant/`, `qquant` CLI): All **27 major LLM quantization formats** (FP8, MXFP8/6/4, NVFP4, HINT8/4L/4M, MLX Q8–Q2, GGUF Q8_0/Q6_K/Q5_K/Q4_K/Q4_0/Q3_K/Q2_K, AWQ/GPTQ, NF4, BitNet) + universal `repackRow` + sensitivity-driven `allocateBitBudget`
+  - `quickpack` (`packages/quickpack/`, `qpk` CLI): npm/volta-style TOML package manager (`quickpack.toml`, SHA-256 `quickpack.lock`, `.quickpack/`, `backend:`/`hf://`/`github:`/`git+`, `[scripts]`, self-managed runtime updater)
 
-## Build & Test (on Apple Silicon Target Host)
+## Quickstart (`qpk`)
 ```sh
-zig build test       # Headless CPU unit tests (no GPU required)
-zig build gpu-test   # Live Apple Silicon Metal + NAX GPU 0-ULP parity suite
+qpk init my-llm-app
+qpk add backend:metal                 # or backend:cuda / backend:rdna / backend:hip
+qpk add hf://Qwen/Qwen3-35B@main
+qpk add github:davidtai/turbonax
+qpk run serve
+```
+
+## Build & Test
+```sh
+zig build test                        # Headless CPU unit tests across all packages
+zig build backends -Doptimize=ReleaseFast  # Build all 4 modular GPU backend extensions
+zig build lib -Dexport-mlx-abi=true   # Build libquicksilver (qs_ext_* + drop-in mlx_* C ABI)
+zig build qpk -Doptimize=ReleaseFast  # Build Quickpack (qpk) CLI
+zig build qquant -Doptimize=ReleaseFast # Build Quick-Quant (qquant) CLI
+zig build gpu-test                    # Live Apple Silicon Metal + NAX GPU verification suite
 ```

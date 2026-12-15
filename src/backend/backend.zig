@@ -183,21 +183,28 @@ pub const VTable = struct {
     lastError: *const fn () []const u8,
 };
 
+pub const registry = @import("registry.zig");
 pub const metal = @import("metal.zig");
 pub const cuda = @import("cuda.zig");
 pub const hip = @import("hip.zig");
 pub const rdna_hsa = @import("rdna_hsa.zig");
 
 /// Select the default native backend for the current compilation target.
+/// Checks dynamically loaded `quickpack` backend extensions in `.quickpack/backends/`
+/// and `QUICKSILVER_BACKEND_PATH` before falling back to builtin static VTables.
 pub fn defaultVTable() *const VTable {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .macos) {
-        return &metal.vtable;
+        return getVTable(.metal);
     }
+    if (registry.lookupRegistered(.cuda)) |vt| return vt;
+    if (registry.lookupRegistered(.rdna_hsa)) |vt| return vt;
+    if (registry.lookupRegistered(.hip)) |vt| return vt;
     return &cuda.vtable;
 }
 
 pub fn getVTable(kind: BackendKind) *const VTable {
+    if (registry.lookupRegistered(kind)) |vt| return vt;
     return switch (kind) {
         .metal => &metal.vtable,
         .cuda => &cuda.vtable,

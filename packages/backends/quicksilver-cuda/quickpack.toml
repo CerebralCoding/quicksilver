@@ -1,0 +1,11 @@
+[package]
+name = "quicksilver-cuda"
+version = "0.1.0"
+description = "NVIDIA CUDA Driver API / NVRTC / CUgraph GPU Backend Extension for Quicksilver"
+
+[toolchain]
+quicksilver = "main"
+repo = "https://github.com/quicksilver-ai/quicksilver"
+
+[scripts]
+build = "zig build backend-cuda -Doptimize=ReleaseFast"

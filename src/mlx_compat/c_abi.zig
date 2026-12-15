@@ -22,6 +22,22 @@ export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
     return 0;
 }
 
+export fn qs_backend_load(path_z: ?[*:0]const u8) callconv(.c) c_int {
+    return qs.BackendRegistry.cBackendLoad(path_z);
+}
+
+export fn qs_backend_discover() callconv(.c) c_int {
+    return qs.BackendRegistry.cBackendDiscover();
+}
+
+export fn qs_backend_is_loaded(kind_u: u8) callconv(.c) c_int {
+    return qs.BackendRegistry.cBackendIsLoaded(kind_u);
+}
+
+export fn qs_backend_name(kind_u: u8) callconv(.c) ?[*:0]const u8 {
+    return qs.BackendRegistry.cBackendName(kind_u);
+}
+
 export fn qs_ext_shutdown() callconv(.c) void {
     ext.shutdownGlobalRegistry();
     mlx.shutdown();

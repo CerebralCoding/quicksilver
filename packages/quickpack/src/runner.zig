@@ -88,6 +88,16 @@ pub fn runScript(
         try env.put("QUICKSILVER_PLUGIN_PATH", plugin_dir);
     }
 
+    const backend_dir = try std.fmt.allocPrint(allocator, "{s}/backends", .{qp_root});
+    defer allocator.free(backend_dir);
+    if (env.get("QUICKSILVER_BACKEND_PATH")) |prev| {
+        const merged = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ backend_dir, prev });
+        defer allocator.free(merged);
+        try env.put("QUICKSILVER_BACKEND_PATH", merged);
+    } else {
+        try env.put("QUICKSILVER_BACKEND_PATH", backend_dir);
+    }
+
     const active_rt = runtime_mod.activeRuntimeDir(allocator) catch null;
     defer if (active_rt) |r| allocator.free(r);
     if (active_rt) |rt| {

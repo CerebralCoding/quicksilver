@@ -24,6 +24,10 @@ pub const weights = @import("weights.zig");
 pub const SafetensorsFile = weights.SafetensorsFile;
 
 pub const BackendKind = backend.BackendKind;
+pub const BackendRegistry = backend.registry;
+pub const loadBackendPlugin = backend.registry.loadBackendPlugin;
+pub const discoverBackends = backend.registry.discoverBackends;
+pub const registerBackendVTable = backend.registry.registerVTable;
 pub const MatrixAccel = backend.MatrixAccel;
 pub const MemoryDomain = backend.MemoryDomain;
 pub const KernelLanguage = backend.KernelLanguage;

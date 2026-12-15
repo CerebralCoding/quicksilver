@@ -46,5 +46,13 @@ jobs:
           ./zig-out/bin/qquant formats
           ./zig-out/bin/qquant bench
 
+      - name: Build all 4 modular GPU backend extensions (`metal`, `cuda`, `rdna`, `hip`)
+        run: |
+          zig build backends -Doptimize=ReleaseFast
+          for lib in zig-out/lib/libquicksilver_backend_*.dylib; do
+            echo "=== $lib ==="
+            nm -gU "$lib" | grep qs_backend_plugin_init
+          done
+
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast

@@ -1,0 +1,11 @@
+[package]
+name = "quicksilver-hip"
+version = "0.1.0"
+description = "AMD ROCm/HIP / hipRTC / hipGraph GPU Backend Extension for Quicksilver"
+
+[toolchain]
+quicksilver = "main"
+repo = "https://github.com/quicksilver-ai/quicksilver"
+
+[scripts]
+build = "zig build backend-hip -Doptimize=ReleaseFast"
