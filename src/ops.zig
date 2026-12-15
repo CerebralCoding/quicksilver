@@ -14,6 +14,7 @@ const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
 pub const OPS_MSL = @embedFile("metal/qs_ops.metal");
+pub const NAX_OPS_MSL = @embedFile("metal/qs_nax_ops.metal");
 
 const QsEmbedParams = extern struct {
     M: u32,
@@ -90,6 +91,15 @@ fn getOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!P
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = OPS_MSL,
+        .math_mode = .fast,
+    };
+    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = NAX_OPS_MSL,
         .math_mode = .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
@@ -219,6 +229,19 @@ pub fn bf16GemmNt(
     if (y.elemCount() < expected_y) return Error.InvalidShape;
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
+    // Auto-dispatch Metal 4.0 NAX tiled matmul2d (64x64) for compute-bound M >= 16 on Apple9+/M5.
+    if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32) {
+        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |nax_pso| {
+            enc.setPipeline(nax_pso);
+            try enc.setTensor(x, 0);
+            try enc.setTensor(w_nk, 1);
+            try enc.setTensor(y, 2);
+            try enc.setValue(QsGemmParams, &params, 3);
+            try enc.dispatchThreadgroups(.{ ceilDiv(M, 64), ceilDiv(N, 64), 1 }, .{ 128, 1, 1 });
+            return;
+        } else |_| {}
+    }
+
     const pso = try getOpPso(dev, cache, "qs_bf16_gemm_nt");
     enc.setPipeline(pso);
     try enc.setTensor(x, 0);

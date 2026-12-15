@@ -522,6 +522,44 @@ test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)"
             try std.testing.expectApproxEqAbs(exp, c_f[r * 32 + c_idx], 1e-3);
         }
     }
+
+    // Also verify high-M auto-dispatched NAX BF16 GEMM (`M=80, K=256, N=96` — both full 64x64 and edge tiles!).
+    const M_nax: i32 = 80;
+    const K_nax: i32 = 256;
+    const N_nax: i32 = 96;
+    const X = try arena.allocTensor(&.{ M_nax, K_nax }, .bfloat16);
+    const W = try arena.allocTensor(&.{ N_nax, K_nax }, .bfloat16);
+    const Y1 = try arena.allocTensor(&.{ M_nax, N_nax }, .bfloat16);
+    const Y2 = try arena.allocTensor(&.{ M_nax, N_nax }, .bfloat16);
+    var rng: u64 = 0x1122_3344_5566_7788;
+    for (X.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
+    for (W.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
+    inline for (.{ Y1, Y2 }) |dst| {
+        var cb_n = try ctx.beginCommandBuffer(true);
+        var enc_n = try cb_n.beginCompute();
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_n, X, W, dst);
+        enc_n.end();
+        _ = try cb_n.commitAndWait();
+    }
+    const y1s = Y1.hostSlice(u16).?;
+    const y2s = Y2.hostSlice(u16).?;
+    try std.testing.expectEqualSlices(u16, y1s, y2s);
+    const xs = X.hostSlice(u16).?;
+    const ws = W.hostSlice(u16).?;
+    var max_err: f32 = 0.0;
+    for (0..@intCast(M_nax)) |m| {
+        for (0..@intCast(N_nax)) |n| {
+            var acc: f64 = 0.0;
+            for (0..@intCast(K_nax)) |k| {
+                acc += @as(f64, qs.bf16ToF32(xs[m * @as(usize, @intCast(K_nax)) + k])) *
+                    @as(f64, qs.bf16ToF32(ws[n * @as(usize, @intCast(K_nax)) + k]));
+            }
+            const got = qs.bf16ToF32(y1s[m * @as(usize, @intCast(N_nax)) + n]);
+            max_err = @max(max_err, @abs(@as(f32, @floatCast(acc)) - got));
+        }
+    }
+    try std.testing.expect(max_err <= 0.15);
+    std.debug.print("[quicksilver] NAX BF16 GEMM (80x256x96 full+edge tiles) PASS (max_err={d:.4}, 0-ULP repeat)\n", .{max_err});
 }
 
 test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-capture" {
