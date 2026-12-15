@@ -23,6 +23,7 @@ export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
 }
 
 export fn qs_ext_shutdown() callconv(.c) void {
+    ext.shutdownGlobalRegistry();
     mlx.shutdown();
 }
 
@@ -78,6 +79,65 @@ export fn qs_ext_graph_destroy(raw: ?*anyopaque) callconv(.c) void {
 export fn qs_ext_graph_cmd_count(raw: ?*anyopaque) callconv(.c) usize {
     const g: *ext.ReplayGraph = @ptrCast(@alignCast(raw orelse return 0));
     return g.cmdCount();
+}
+
+// ── Dynamic Plugin & Custom Op Registry C ABI ────────────────────────────────
+
+export fn qs_ext_register_op(desc: ?*const ext.QsOpDesc) callconv(.c) c_int {
+    const d = desc orelse return -1;
+    ext.globalRegistry().registerOp(d.*) catch return -1;
+    return 0;
+}
+
+export fn qs_ext_unregister_op(name: ?[*:0]const u8) callconv(.c) c_int {
+    const nm = name orelse return -1;
+    return if (ext.globalRegistry().unregisterOp(std.mem.span(nm))) 0 else -1;
+}
+
+export fn qs_ext_has_op(name: ?[*:0]const u8) callconv(.c) bool {
+    const nm = name orelse return false;
+    return ext.globalRegistry().hasOp(std.mem.span(nm));
+}
+
+export fn qs_ext_invoke_op(name: ?[*:0]const u8, ctx: ?*ext.QsOpContext) callconv(.c) c_int {
+    const nm = name orelse return -1;
+    const c = ctx orelse return -1;
+    ext.globalRegistry().invokeOp(std.mem.span(nm), c) catch return -1;
+    return 0;
+}
+
+export fn qs_ext_list_ops(out_names: ?[*][*:0]const u8, max_names: usize) callconv(.c) usize {
+    if (out_names == null or max_names == 0) {
+        return ext.globalRegistry().opCount();
+    }
+    return ext.globalRegistry().listOpNames(out_names.?[0..max_names]);
+}
+
+export fn qs_ext_op_count() callconv(.c) usize {
+    return ext.globalRegistry().opCount();
+}
+
+export fn qs_ext_load_plugin(path: ?[*:0]const u8) callconv(.c) c_int {
+    const p = path orelse return -1;
+    ext.globalRegistry().loadPlugin(std.mem.span(p)) catch return -1;
+    return 0;
+}
+
+export fn qs_ext_load_plugins_dir(dir_path: ?[*:0]const u8) callconv(.c) usize {
+    const dp = dir_path orelse return 0;
+    return ext.globalRegistry().loadPluginsFromDir(std.mem.span(dp));
+}
+
+export fn qs_ext_load_plugins_env() callconv(.c) usize {
+    return ext.globalRegistry().loadFromEnv();
+}
+
+export fn qs_ext_plugin_count() callconv(.c) usize {
+    return ext.globalRegistry().pluginCount();
+}
+
+export fn qs_ext_unload_plugins() callconv(.c) void {
+    ext.globalRegistry().unloadAll();
 }
 
 // ── Optional Drop-In `mlx-c` C ABI Exports (`-Dexport-mlx-abi=true`) ─────────

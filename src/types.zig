@@ -24,6 +24,10 @@ pub const Error = error{
     InvalidShape,
     InvalidDType,
     UnsupportedOperation,
+    BackendUnavailable,
+    FunctionNotFound,
+    PluginLoadFailed,
+    PluginOpFailed,
     OutOfMemory,
 };
 
@@ -112,14 +116,17 @@ pub const Tensor = struct {
             .ndim = @intCast(dims.len),
         };
         var stride: i64 = 1;
+        var elems: usize = 1;
         var i: usize = dims.len;
         while (i > 0) {
             i -= 1;
             if (dims[i] < 0) return Error.InvalidShape;
             t.shape[i] = dims[i];
             t.strides[i] = stride;
-            stride *= dims[i];
+            stride = std.math.mul(i64, stride, @as(i64, dims[i])) catch return Error.InvalidShape;
+            elems = std.math.mul(usize, elems, @intCast(dims[i])) catch return Error.InvalidShape;
         }
+        _ = std.math.mul(usize, elems, dtype.byteSize()) catch return Error.InvalidShape;
         return t;
     }
 

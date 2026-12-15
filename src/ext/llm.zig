@@ -57,9 +57,11 @@ const QsRopeKvParams = extern struct {
     rope_dims: u32,
     traditional: u32,
     has_qk_norm: u32,
+    total_slots: u32,
     eps: f32,
     log_theta: f32,
     pos_scale: f32,
+    _pad: u32 = 0,
 };
 
 const QsPagedAttnParams = extern struct {
@@ -74,7 +76,7 @@ const QsPagedAttnParams = extern struct {
     window_size: u32,
     scale: f32,
     softcap: f32,
-    _pad: u32 = 0,
+    num_pages: u32,
 };
 
 const QsMoeRouteParams = extern struct {
@@ -116,7 +118,9 @@ pub fn rmsNormResidual(
     if (x.dtype != .bfloat16 or residual.dtype != .bfloat16 or x_out.dtype != .bfloat16 or normed.dtype != .bfloat16) {
         return Error.InvalidDType;
     }
-    if (x.ndim == 0) return Error.InvalidShape;
+    if (x.ndim == 0 or !x.isRowContiguous() or !residual.isRowContiguous() or !x_out.isRowContiguous() or !normed.isRowContiguous()) {
+        return Error.InvalidShape;
+    }
     const H: u32 = @intCast(x.shape[x.ndim - 1]);
     if (H == 0) return Error.InvalidShape;
     const total = x.elemCount();
@@ -151,7 +155,7 @@ pub fn fusedGateUp(
     kind: enum(u32) { swiglu = 0, geglu = 1 },
 ) Error!void {
     if (gate_up.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
-    if (gate_up.ndim == 0 or out.ndim == 0) return Error.InvalidShape;
+    if (gate_up.ndim == 0 or out.ndim == 0 or !gate_up.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
     const two_i: u32 = @intCast(gate_up.shape[gate_up.ndim - 1]);
     if (two_i == 0 or (two_i & 1) != 0) return Error.InvalidShape;
     const I = two_i >> 1;
@@ -207,13 +211,31 @@ pub fn ropePagedKvAppend(
         return Error.InvalidDType;
     }
     if (positions.dtype != .int32 or slot_mapping.dtype != .int32) return Error.InvalidDType;
-    if (cfg.head_dim == 0 or cfg.head_dim > 256 or cfg.rope_dims > cfg.head_dim or (cfg.rope_dims & 1) != 0) {
+    if (!qkv.isRowContiguous() or !q_out.isRowContiguous() or !k_cache.isRowContiguous() or !v_cache.isRowContiguous()) {
         return Error.InvalidShape;
     }
-    const M: u32 = @intCast(positions.elemCount());
+    if (cfg.hq == 0 or cfg.hkv == 0 or cfg.head_dim == 0 or cfg.head_dim > 256 or
+        cfg.rope_dims > cfg.head_dim or (cfg.rope_dims & 1) != 0 or cfg.rope_theta <= 0.0)
+    {
+        return Error.InvalidShape;
+    }
+    if ((q_norm_w == null) != (k_norm_w == null)) return Error.InvalidShape;
+    const has_norm: bool = (q_norm_w != null and k_norm_w != null);
+    if (has_norm) {
+        if (q_norm_w.?.dtype != .bfloat16 or k_norm_w.?.dtype != .bfloat16) return Error.InvalidDType;
+        if (q_norm_w.?.elemCount() < cfg.head_dim or k_norm_w.?.elemCount() < cfg.head_dim) return Error.InvalidShape;
+    }
+    const M: u32 = std.math.cast(u32, positions.elemCount()) orelse return Error.InvalidShape;
     if (M == 0) return;
     if (slot_mapping.elemCount() < M) return Error.InvalidShape;
-    const has_norm: bool = (q_norm_w != null and k_norm_w != null);
+    const need_qkv = @as(usize, M) * @as(usize, cfg.hq + 2 * cfg.hkv) * @as(usize, cfg.head_dim);
+    const need_q = @as(usize, M) * @as(usize, cfg.hq) * @as(usize, cfg.head_dim);
+    if (qkv.elemCount() < need_qkv or q_out.elemCount() < need_q) return Error.InvalidShape;
+    if (k_cache.ndim < 3 or v_cache.ndim < 3) return Error.InvalidShape;
+    const slot_stride = @as(usize, cfg.hkv) * @as(usize, cfg.head_dim);
+    const k_slots = k_cache.elemCount() / slot_stride;
+    const v_slots = v_cache.elemCount() / slot_stride;
+    const total_slots: u32 = std.math.cast(u32, @min(k_slots, v_slots)) orelse return Error.InvalidShape;
 
     const params: QsRopeKvParams = .{
         .M = M,
@@ -223,6 +245,7 @@ pub fn ropePagedKvAppend(
         .rope_dims = cfg.rope_dims,
         .traditional = if (cfg.traditional) 1 else 0,
         .has_qk_norm = if (has_norm) 1 else 0,
+        .total_slots = total_slots,
         .eps = cfg.eps,
         .log_theta = @floatCast(@log(cfg.rope_theta)),
         .pos_scale = cfg.pos_scale,
@@ -266,15 +289,23 @@ pub fn pagedGqaAttention(
         return Error.InvalidDType;
     }
     if (block_tables.dtype != .int32 or seq_lens.dtype != .int32) return Error.InvalidDType;
-    if (q.ndim != 4 or out.ndim != 4 or block_tables.ndim != 2 or k_cache.ndim != 4) return Error.InvalidShape;
+    if (q.ndim != 4 or out.ndim != 4 or block_tables.ndim != 2 or k_cache.ndim != 4 or v_cache.ndim != 4) return Error.InvalidShape;
+    if (!q.isRowContiguous() or !k_cache.isRowContiguous() or !v_cache.isRowContiguous() or !out.isRowContiguous()) {
+        return Error.InvalidShape;
+    }
 
     const B: u32 = @intCast(q.shape[0]);
     const SQ: u32 = @intCast(q.shape[1]);
     const HQ: u32 = @intCast(q.shape[2]);
     const D: u32 = @intCast(q.shape[3]);
+    const num_pages: u32 = @intCast(k_cache.shape[0]);
     const HKV: u32 = @intCast(k_cache.shape[2]);
     const max_pages: u32 = @intCast(block_tables.shape[1]);
-    if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0 or cfg.page_size == 0) return Error.InvalidShape;
+    if (D == 0 or D > 256 or HQ == 0 or HKV == 0 or (HQ % HKV) != 0 or cfg.page_size == 0) return Error.InvalidShape;
+    if (k_cache.shape[1] != @as(i32, @intCast(cfg.page_size)) or k_cache.shape[3] != q.shape[3]) return Error.InvalidShape;
+    if (!std.mem.eql(i32, k_cache.shape[0..4], v_cache.shape[0..4])) return Error.InvalidShape;
+    if (!std.mem.eql(i32, q.shape[0..4], out.shape[0..4])) return Error.InvalidShape;
+    if (block_tables.shape[0] < q.shape[0] or seq_lens.elemCount() < B) return Error.InvalidShape;
     if (B == 0 or SQ == 0) return;
 
     const params: QsPagedAttnParams = .{
@@ -289,6 +320,7 @@ pub fn pagedGqaAttention(
         .window_size = cfg.window_size,
         .scale = cfg.scale,
         .softcap = cfg.softcap,
+        .num_pages = num_pages,
     };
     const pso = try getLlmPso(dev, cache, "qs_llm_paged_gqa_attn_bf16");
     enc.setPipeline(pso);
@@ -323,11 +355,20 @@ pub fn moeRouteTopK(
     if (logits.dtype != .bfloat16 or out_ids.dtype != .int32 or out_weights.dtype != .float32) {
         return Error.InvalidDType;
     }
-    if (logits.ndim != 2) return Error.InvalidShape;
+    if (logits.ndim != 2 or !logits.isRowContiguous() or !out_ids.isRowContiguous() or !out_weights.isRowContiguous()) {
+        return Error.InvalidShape;
+    }
     const M: u32 = @intCast(logits.shape[0]);
     const E: u32 = @intCast(logits.shape[1]);
     if (E == 0 or E > 512 or cfg.top_k == 0 or cfg.top_k > 16 or cfg.top_k > E) return Error.InvalidShape;
     if (M == 0) return;
+    if (out_ids.elemCount() < @as(usize, M) * @as(usize, cfg.top_k) or out_weights.elemCount() < @as(usize, M) * @as(usize, cfg.top_k)) {
+        return Error.InvalidShape;
+    }
+    if (bias) |b_t| {
+        if (b_t.dtype != .float32) return Error.InvalidDType;
+        if (!b_t.isRowContiguous() or b_t.elemCount() < E) return Error.InvalidShape;
+    }
 
     const params: QsMoeRouteParams = .{
         .M = M,
@@ -358,7 +399,7 @@ pub fn greedyArgmax(
     out_vals: Tensor,
 ) Error!void {
     if (out_ids.dtype != .int32 or out_vals.dtype != .float32) return Error.InvalidDType;
-    if (logits.ndim < 2) return Error.InvalidShape;
+    if (logits.ndim < 2 or !logits.isRowContiguous() or !out_ids.isRowContiguous() or !out_vals.isRowContiguous()) return Error.InvalidShape;
     const V: u32 = @intCast(logits.shape[logits.ndim - 1]);
     if (V == 0) return Error.InvalidShape;
     const B: u32 = @intCast(logits.elemCount() / V);
@@ -395,11 +436,19 @@ pub fn gdnStep(
 ) Error!void {
     if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16 or
         decay.dtype != .float32 or beta.dtype != .float32 or state.dtype != .float32) return Error.InvalidDType;
-    if (q.ndim != 3 or v.ndim != 3 or state.ndim != 4) return Error.InvalidShape;
+    if (q.ndim != 3 or k.ndim != 3 or v.ndim != 3 or state.ndim != 4 or out.ndim != 3) return Error.InvalidShape;
+    if (!q.isRowContiguous() or !k.isRowContiguous() or !v.isRowContiguous() or !state.isRowContiguous() or !out.isRowContiguous()) {
+        return Error.InvalidShape;
+    }
     const B: u32 = @intCast(q.shape[0]);
     const H: u32 = @intCast(q.shape[1]);
     const DK: u32 = @intCast(q.shape[2]);
     const DV: u32 = @intCast(v.shape[2]);
+    if (k.shape[0] != q.shape[0] or k.shape[1] != q.shape[1] or k.shape[2] != q.shape[2]) return Error.InvalidShape;
+    if (v.shape[0] != q.shape[0] or v.shape[1] != q.shape[1]) return Error.InvalidShape;
+    if (state.shape[0] != q.shape[0] or state.shape[1] != q.shape[1] or state.shape[2] != v.shape[2] or state.shape[3] != q.shape[2]) return Error.InvalidShape;
+    if (out.shape[0] != q.shape[0] or out.shape[1] != q.shape[1] or out.shape[2] != v.shape[2]) return Error.InvalidShape;
+    if (decay.elemCount() < @as(usize, B) * @as(usize, H) or beta.elemCount() < @as(usize, B) * @as(usize, H)) return Error.InvalidShape;
     if (B == 0 or H == 0 or DK == 0 or DV == 0) return;
 
     const params: QsGdnStepParams = .{ .B = B, .H = H, .DK = DK, .DV = DV };

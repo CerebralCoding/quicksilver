@@ -20,6 +20,8 @@ pub const encoder = @import("encoder.zig");
 pub const custom_kernel = @import("custom_kernel.zig");
 pub const ops = @import("ops.zig");
 pub const replay = @import("replay.zig");
+pub const weights = @import("weights.zig");
+pub const SafetensorsFile = weights.SafetensorsFile;
 
 pub const BackendKind = backend.BackendKind;
 pub const MatrixAccel = backend.MatrixAccel;

@@ -59,8 +59,17 @@ pub fn build(b: *std.Build) void {
     });
     attachMetal(b, qs_mod, target);
 
-    // Headless unit tests (never call MTLCreateSystemDefaultDevice).
-    const test_step = b.step("test", "Run headless CPU unit tests (no Metal GPU required)");
+    // Companion LLM serving helper library (`quicklib`: tree drafting, radix KV cache, continuous batching).
+    const ql_mod = b.addModule("quicklib", .{
+        .root_source_file = b.path("packages/quicklib/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+
+    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quicklib + quickpack.
+    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quicklib, and quickpack");
     const cpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -73,6 +82,31 @@ pub fn build(b: *std.Build) void {
         .root_module = cpu_test_mod,
     });
     test_step.dependOn(&b.addRunArtifact(cpu_tests).step);
+
+    const ql_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quicklib/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicklib", .module = ql_mod }},
+    });
+    const ql_tests = b.addTest(.{
+        .name = "quicklib-test",
+        .root_module = ql_test_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(ql_tests).step);
+
+    const qpk_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickpack/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qpk_tests = b.addTest(.{
+        .name = "quickpack-test",
+        .root_module = qpk_test_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(qpk_tests).step);
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
@@ -115,4 +149,18 @@ pub fn build(b: *std.Build) void {
     });
     const lib_step = b.step("lib", "Build libquicksilver.dylib (C ABI: qs_ext_* + optional drop-in mlx_*)");
     lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+
+    // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`).
+    const qpk_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickpack/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qpk_exe = b.addExecutable(.{
+        .name = "qpk",
+        .root_module = qpk_mod,
+    });
+    const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
+    qpk_step.dependOn(&b.addInstallArtifact(qpk_exe, .{}).step);
 }

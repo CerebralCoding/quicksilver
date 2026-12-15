@@ -140,3 +140,158 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.hip));
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.rdna_hsa));
 }
+
+test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/determinism guards, deinit" {
+    const ext = qs.ext;
+    var reg = ext.PluginRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+
+    const State = struct {
+        calls: usize = 0,
+        deinit_calls: usize = 0,
+    };
+    var st: State = .{};
+
+    const addOp = struct {
+        fn invoke(ctx: *ext.QsOpContext, ud: ?*anyopaque) callconv(.c) c_int {
+            const s: *State = @ptrCast(@alignCast(ud.?));
+            s.calls += 1;
+            if (ctx.params_ptr) |pp| {
+                if (ctx.params_len == @sizeOf(u32)) {
+                    const delta = @as(*const u32, @ptrCast(@alignCast(pp))).*;
+                    s.calls += delta;
+                }
+            }
+            return 0;
+        }
+        fn deinit(ud: ?*anyopaque) callconv(.c) void {
+            const s: *State = @ptrCast(@alignCast(ud.?));
+            s.deinit_calls += 1;
+        }
+    };
+
+    const compositeOp = struct {
+        fn invoke(ctx: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            const host = ctx.host orelse return -1;
+            var sub_ctx = ctx.*;
+            sub_ctx.num_inputs = 1;
+            sub_ctx.num_outputs = 1;
+            return host.invoke_op(host.registry, "acme.add_one", &sub_ctx);
+        }
+    };
+
+    try reg.registerOp(.{
+        .name = "acme.add_one",
+        .backends_mask = ext.QS_BACKEND_MASK_METAL | ext.QS_BACKEND_MASK_CUDA,
+        .min_inputs = 1,
+        .max_inputs = 2,
+        .num_outputs = 1,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC | ext.QS_OP_FLAG_REPLAYABLE,
+        .userdata = @ptrCast(&st),
+        .invoke = &addOp.invoke,
+        .deinit = &addOp.deinit,
+    });
+    try std.testing.expect(reg.hasOp("acme.add_one"));
+    try std.testing.expectEqual(@as(usize, 1), reg.opCount());
+
+    // Duplicate registration without ALLOW_OVERRIDE fails.
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.registerOp(.{
+        .name = "acme.add_one",
+        .invoke = &addOp.invoke,
+    }));
+
+    // Invoke with matching arity + backend + params.
+    const delta: u32 = 4;
+    var ctx: ext.QsOpContext = .{
+        .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .num_inputs = 1,
+        .num_outputs = 1,
+        .params_ptr = @ptrCast(&delta),
+        .params_len = @sizeOf(u32),
+    };
+    try reg.invokeOp("acme.add_one", &ctx);
+    try std.testing.expectEqual(@as(usize, 5), st.calls);
+
+    // Arity mismatch and unsupported backend are rejected before calling invoke.
+    var bad_arity = ctx;
+    bad_arity.num_inputs = 0;
+    try std.testing.expectError(qs.Error.InvalidShape, reg.invokeOp("acme.add_one", &bad_arity));
+    var bad_be = ctx;
+    bad_be.backend_kind = @intFromEnum(ext.BackendKind.rdna_hsa);
+    try std.testing.expectError(qs.Error.BackendUnavailable, reg.invokeOp("acme.add_one", &bad_be));
+
+    // Re-entrant composite op invoking another registered op must not deadlock.
+    try reg.registerOp(.{
+        .name = "acme.composite",
+        .backends_mask = ext.QS_BACKEND_MASK_ALL,
+        .min_inputs = 0,
+        .max_inputs = 4,
+        .num_outputs = 1,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .invoke = &compositeOp.invoke,
+    });
+    var comp_ctx: ext.QsOpContext = .{
+        .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .num_inputs = 0,
+        .num_outputs = 1,
+    };
+    try reg.invokeOp("acme.composite", &comp_ctx);
+    try std.testing.expectEqual(@as(usize, 6), st.calls);
+
+    // Determinism policy rejects nondeterministic ops.
+    reg.require_deterministic = true;
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.registerOp(.{
+        .name = "acme.nondet",
+        .flags = 0,
+        .invoke = &compositeOp.invoke,
+    }));
+
+    // List op names & verify unregister invokes `deinit`.
+    var names: [4][*:0]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), reg.listOpNames(&names));
+    try std.testing.expect(reg.unregisterOp("acme.add_one"));
+    try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
+    try std.testing.expect(!reg.hasOp("acme.add_one"));
+
+    // Verify `QsTensorView.fromTensor`/`toTensor` round-trip, negative shape rejection, and `invokeTensors`.
+    const sample_t = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 64, null, &.{ 2, 8 }, .bfloat16);
+    var tv = ext.QsTensorView.fromTensor(sample_t);
+    const rt_t = try tv.toTensor();
+    try std.testing.expectEqual(sample_t.dtype, rt_t.dtype);
+    try std.testing.expectEqualSlices(i32, sample_t.shape[0..2], rt_t.shape[0..2]);
+
+    var bad_dt = tv;
+    bad_dt.dtype = 250;
+    try std.testing.expectError(qs.Error.InvalidDType, bad_dt.toTensor());
+    var bad_sh = tv;
+    bad_sh.shape[0] = -1;
+    try std.testing.expectError(qs.Error.InvalidShape, bad_sh.toTensor());
+
+    var out_t = sample_t;
+    out_t.patch_id = 3;
+    out_t.patch_rel_offset = 128;
+    const noopOp = struct {
+        fn run(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+    try reg.registerOp(.{
+        .name = "acme.tensor_noop",
+        .min_inputs = 1,
+        .max_inputs = 1,
+        .num_outputs = 1,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .invoke = &noopOp.run,
+    });
+    var outs = [_]qs.Tensor{out_t};
+    try reg.invokeTensors("acme.tensor_noop", null, null, null, null, &.{sample_t}, &outs, null);
+    try std.testing.expectEqual(@as(?u16, 3), outs[0].patch_id);
+    try std.testing.expectEqual(@as(usize, 128), outs[0].patch_rel_offset);
+}
+
+test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {
+    try std.testing.expectEqual(@as(c_int, 11), @intFromEnum(qs.mlx.mlx_dtype.float64));
+    try std.testing.expectEqual(@as(c_int, 12), @intFromEnum(qs.mlx.mlx_dtype.bfloat16));
+    try std.testing.expectEqual(@as(c_int, 13), @intFromEnum(qs.mlx.mlx_dtype.complex64));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(qs.mlx.mlx_optional_int));
+}

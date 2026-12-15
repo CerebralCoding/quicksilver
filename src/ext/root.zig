@@ -20,13 +20,35 @@ pub const encoder = @import("../encoder.zig");
 pub const custom_kernel = @import("../custom_kernel.zig");
 pub const ops = @import("../ops.zig");
 pub const replay = @import("../replay.zig");
+pub const weights = @import("../weights.zig");
+pub const SafetensorsFile = weights.SafetensorsFile;
 pub const llm = @import("llm.zig");
 pub const kv_pool = @import("kv_pool.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const plugin_registry = @import("plugin_registry.zig");
 
 pub const KvPool = kv_pool.KvPool;
 pub const KvPoolConfig = kv_pool.KvPoolConfig;
 pub const DoubleBufferedScheduler = scheduler.DoubleBufferedScheduler;
+
+pub const PluginRegistry = plugin_registry.PluginRegistry;
+pub const QsTensorView = plugin_registry.QsTensorView;
+pub const QsPluginInfo = plugin_registry.QsPluginInfo;
+pub const QsOpDesc = plugin_registry.QsOpDesc;
+pub const QsHostApi = plugin_registry.QsHostApi;
+pub const QsOpContext = plugin_registry.QsOpContext;
+pub const QS_PLUGIN_ABI_VERSION = plugin_registry.QS_PLUGIN_ABI_VERSION;
+pub const QS_BACKEND_MASK_METAL = plugin_registry.QS_BACKEND_MASK_METAL;
+pub const QS_BACKEND_MASK_CUDA = plugin_registry.QS_BACKEND_MASK_CUDA;
+pub const QS_BACKEND_MASK_HIP = plugin_registry.QS_BACKEND_MASK_HIP;
+pub const QS_BACKEND_MASK_RDNA_HSA = plugin_registry.QS_BACKEND_MASK_RDNA_HSA;
+pub const QS_BACKEND_MASK_ALL = plugin_registry.QS_BACKEND_MASK_ALL;
+pub const QS_OP_FLAG_DETERMINISTIC = plugin_registry.QS_OP_FLAG_DETERMINISTIC;
+pub const QS_OP_FLAG_INPLACE = plugin_registry.QS_OP_FLAG_INPLACE;
+pub const QS_OP_FLAG_REPLAYABLE = plugin_registry.QS_OP_FLAG_REPLAYABLE;
+pub const QS_OP_FLAG_ALLOW_OVERRIDE = plugin_registry.QS_OP_FLAG_ALLOW_OVERRIDE;
+pub const globalRegistry = plugin_registry.globalRegistry;
+pub const shutdownGlobalRegistry = plugin_registry.shutdownGlobalRegistry;
 
 pub const BackendKind = backend.BackendKind;
 pub const MatrixAccel = backend.MatrixAccel;

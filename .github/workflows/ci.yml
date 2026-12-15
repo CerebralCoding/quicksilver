@@ -1,0 +1,47 @@
+name: Quicksilver CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        run: |
+          ZIG_VER="0.17.1"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-macos-${ZIG_VER}.tar.xz" -o zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+
+      - name: Static checks (zero @cImport)
+        run: |
+          if grep -rn "@cImport" src/ build.zig; then
+            echo "ERROR: @cImport is forbidden in Zig 0.17.1"
+            exit 1
+          fi
+
+      - name: Headless unit tests (`zig build test`)
+        run: zig build test
+
+      - name: Build `libquicksilver` (`qs_ext_*` C ABI)
+        run: zig build lib -Doptimize=ReleaseFast
+
+      - name: Build drop-in MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
+        run: |
+          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
+          nm -gU zig-out/lib/libquicksilver.dylib | grep -E "(_qs_ext_|_mlx_)" | head -n 40
+
+      - name: Build Quickpack (`qpk`) CLI
+        run: |
+          zig build qpk -Doptimize=ReleaseFast
+          ./zig-out/bin/qpk --version
+
+      - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
+        run: zig build gpu-test-build -Doptimize=ReleaseFast

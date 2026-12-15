@@ -82,6 +82,12 @@ struct QsGateUpParams {
     uint _pad;
 };
 
+inline float qs_safe_sigmoid(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + metal::exp(-x));
+    const float ex = metal::exp(x);
+    return ex / (1.0f + ex);
+}
+
 kernel void qs_llm_fused_gate_up_bf16(
     const device bfloat16_t* gate_up [[buffer(0)]],
     device bfloat16_t* out           [[buffer(1)]],
@@ -90,14 +96,16 @@ kernel void qs_llm_fused_gate_up_bf16(
     const uint col = gid.x;
     const uint m = gid.y;
     if (m >= p.M || col >= p.I) return;
-    const size_t in_row = size_t(m) * size_t(p.I * 2u);
+    const size_t in_row = size_t(m) * (size_t(p.I) * 2ul);
     const float g = float(gate_up[in_row + col]);
     const float u = float(gate_up[in_row + p.I + col]);
     float act = 0.0f;
     if (p.mode == 0u) {
-        act = (g / (1.0f + metal::exp(-g))) * u;
+        const float silu = (g < -80.0f) ? 0.0f : (g * qs_safe_sigmoid(g));
+        act = silu * u;
     } else {
-        const float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+        const float gc = metal::clamp(g, -20.0f, 20.0f);
+        const float c = metal::clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -15.0f, 15.0f);
         act = 0.5f * g * (1.0f + metal::tanh(c)) * u;
     }
     out[size_t(m) * size_t(p.I) + col] = bfloat16_t(act);
@@ -125,9 +133,11 @@ struct QsRopeKvParams {
     uint rope_dims;      // <= D, even (often == D or partial RoPE)
     uint traditional;    // 0 = Neox half-split (d, d + rope_dims/2), 1 = adjacent pairs (2i, 2i+1)
     uint has_qk_norm;
+    uint total_slots;
     float eps;
     float log_theta;     // log(rope_theta)
     float pos_scale;     // 1.0 or YaRN/linear scaling factor
+    uint _pad;
 };
 
 kernel void qs_llm_rope_paged_kv_bf16(
@@ -157,8 +167,8 @@ kernel void qs_llm_rope_paged_kv_bf16(
     const uint hkv = is_q ? 0u : (head_idx - p.HQ);
     const int slot = slot_mapping[m];
 
-    // If K head and slot < 0, skip writing KV cache.
-    if (!is_q && slot < 0) return;
+    // If K head and slot is negative or out-of-range, skip writing KV cache.
+    if (!is_q && (slot < 0 || uint(slot) >= p.total_slots)) return;
 
     const device bfloat16_t* src = is_q
         ? (row + size_t(head_idx) * D)
@@ -236,7 +246,7 @@ struct QsPagedAttnParams {
     uint window_size; // 0 = unlimited
     float scale;
     float softcap;    // 0.0 = disabled (Gemma uses > 0)
-    uint _pad;
+    uint num_pages;
 };
 
 kernel void qs_llm_paged_gqa_attn_bf16(
@@ -254,12 +264,20 @@ kernel void qs_llm_paged_gqa_attn_bf16(
     const uint b = tgid.z;
     if (sq >= p.SQ || hq >= p.HQ || b >= p.B) return;
 
+    const uint D = p.D;
+    device bfloat16_t* o_ptr = O + (((size_t(b) * p.SQ + sq) * p.HQ + hq) * D);
+    const uint n_elem = (D + 31u) >> 5;
     const int sl_raw = seq_lens[b];
-    if (sl_raw <= 0) return;
+    if (sl_raw <= 0) {
+        for (uint i = 0; i < n_elem; ++i) {
+            const uint d = i * 32u + lane;
+            if (d < D) o_ptr[d] = bfloat16_t(0.0f);
+        }
+        return;
+    }
     const uint seq_len = uint(sl_raw);
     const uint gqa = p.HQ / p.HKV;
     const uint hkv = hq / gqa;
-    const uint D = p.D;
 
     // For multi-token verify (SQ > 1), query sq sits at logical pos (seq_len - SQ + sq).
     const uint q_pos = (seq_len >= p.SQ) ? (seq_len - p.SQ + sq) : sq;
@@ -267,12 +285,10 @@ kernel void qs_llm_paged_gqa_attn_bf16(
     const uint min_k = (p.window_size > 0u && max_k > p.window_size) ? (max_k - p.window_size) : 0u;
 
     const device bfloat16_t* q_ptr = Q + (((size_t(b) * p.SQ + sq) * p.HQ + hq) * D);
-    device bfloat16_t* o_ptr = O + (((size_t(b) * p.SQ + sq) * p.HQ + hq) * D);
     const device int* bt = block_tables + size_t(b) * size_t(p.max_pages);
 
     float q_reg[8];
     float acc[8];
-    const uint n_elem = (D + 31u) >> 5;
     for (uint i = 0; i < n_elem; ++i) {
         const uint d = i * 32u + lane;
         q_reg[i] = (d < D) ? float(q_ptr[d]) : 0.0f;
@@ -285,9 +301,10 @@ kernel void qs_llm_paged_gqa_attn_bf16(
 
     for (uint k = min_k; k < max_k; ++k) {
         const uint page_idx = k / p.page_size;
+        if (page_idx >= p.max_pages) break;
         const uint page_off = k - page_idx * p.page_size;
         const int phys_page = bt[page_idx];
-        if (phys_page < 0) continue;
+        if (phys_page < 0 || uint(phys_page) >= p.num_pages) continue;
         const size_t kv_slot = size_t(phys_page) * size_t(p.page_size) + size_t(page_off);
         const size_t kv_off = (kv_slot * size_t(p.HKV) + size_t(hkv)) * size_t(D);
         const device bfloat16_t* kp = k_cache + kv_off;
@@ -301,7 +318,7 @@ kernel void qs_llm_paged_gqa_attn_bf16(
         }
         dot = simd_sum(dot) * p.scale;
         if (p.softcap > 0.0f) {
-            dot = p.softcap * metal::tanh(dot / p.softcap);
+            dot = p.softcap * metal::tanh(metal::clamp(dot / p.softcap, -15.0f, 15.0f));
         }
 
         const float m_new = first ? dot : metal::max(m_max, dot);
@@ -360,9 +377,11 @@ kernel void qs_llm_moe_route_topk_bf16(
     if (p.use_sigmoid != 0u) {
         for (uint e = lane; e < E; e += 32u) {
             const float x = float(row[e]);
-            const float pr = 1.0f / (1.0f + metal::exp(-x));
+            const float pr = qs_safe_sigmoid(x);
             probs[e] = pr;
-            sel_scores[e] = pr + ((p.has_bias != 0u) ? bias[e] : 0.0f);
+            float sc = pr;
+            if (p.has_bias != 0u) sc += bias[e];
+            sel_scores[e] = sc;
         }
     } else {
         // Numerically stable deterministic softmax.
@@ -381,7 +400,9 @@ kernel void qs_llm_moe_route_topk_bf16(
         for (uint e = lane; e < E; e += 32u) {
             const float pr = probs[e] * inv_sum;
             probs[e] = pr;
-            sel_scores[e] = pr + ((p.has_bias != 0u) ? bias[e] : 0.0f);
+            float sc = pr;
+            if (p.has_bias != 0u) sc += bias[e];
+            sel_scores[e] = sc;
         }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -390,8 +411,8 @@ kernel void qs_llm_moe_route_topk_bf16(
     if (lane == 0u) {
         int picked[16];
         float picked_w[16];
-        bool used[512];
-        for (uint e = 0; e < E; ++e) used[e] = false;
+        uint used_bits[16];
+        for (uint w_i = 0; w_i < 16u; ++w_i) used_bits[w_i] = 0u;
 
         float w_sum = 0.0f;
         for (uint k = 0; k < p.K; ++k) {
@@ -399,7 +420,7 @@ kernel void qs_llm_moe_route_topk_bf16(
             float best_s = 0.0f;
             bool have = false;
             for (uint e = 0; e < E; ++e) {
-                if (used[e]) continue;
+                if ((used_bits[e >> 5] & (1u << (e & 31u))) != 0u) continue;
                 const float sc = sel_scores[e];
                 if (!have || sc > best_s) {
                     have = true;
@@ -407,7 +428,7 @@ kernel void qs_llm_moe_route_topk_bf16(
                     best_e = int(e);
                 }
             }
-            used[best_e] = true;
+            used_bits[uint(best_e) >> 5] |= (1u << (uint(best_e) & 31u));
             picked[k] = best_e;
             picked_w[k] = probs[best_e];
             w_sum += probs[best_e];

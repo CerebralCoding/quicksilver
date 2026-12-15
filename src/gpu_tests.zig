@@ -576,28 +576,30 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     var graph = ext.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
 
-    var cb = try ctx.beginCommandBuffer(true);
+    // Retained CB for `ActiveSession` so overwriting an `.owned_buf` array keeps its `MTLBuffer` alive until completion.
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     enc.attachRecorder(&graph);
     var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &enc };
     const prev = m.beginSession(&sess);
     var s_emb = m.mlx_array_new();
+    defer _ = m.mlx_array_free(s_emb);
     var s_norm = m.mlx_array_new();
+    defer _ = m.mlx_array_free(s_norm);
     var s_out = m.mlx_array_new();
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&s_emb, tbl, ids, 0, s));
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&s_norm, s_emb, w, 1e-6, s));
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&s_out, s_norm, s_norm, s));
-    m.endSession(prev);
+    defer _ = m.mlx_array_free(s_out);
+    {
+        defer m.endSession(prev);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&s_emb, tbl, ids, 0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&s_norm, s_emb, w, 1e-6, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&s_out, s_norm, s_norm, s));
+    }
     enc.end();
     _ = try cb.commitAndWait();
 
     try std.testing.expectEqual(@as(usize, 3), graph.cmdCount());
     const so_ptr = m.mlx_array_data_bfloat16(s_out).?;
     try std.testing.expectEqualSlices(u16, d_ptr[0 .. 4 * 64], so_ptr[0 .. 4 * 64]);
-
-    _ = m.mlx_array_free(s_emb);
-    _ = m.mlx_array_free(s_norm);
-    _ = m.mlx_array_free(s_out);
 }
 
 test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + pagedGqa, moeRouteTopK, greedyArgmax, gdnStep, DoubleBufferedScheduler)" {
@@ -660,6 +662,10 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     defer kv_pool.deinit();
     const p0 = try kv_pool.allocPage();
     try std.testing.expectEqual(@as(u32, 0), p0);
+    // Double-free guard check on a second page.
+    const p1 = try kv_pool.allocPage();
+    try kv_pool.freePage(p1);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, kv_pool.freePage(p1));
 
     const qkv = try arena.allocTensor(&.{ 2, (4 + 4) * 64 }, .bfloat16);
     for (qkv.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((i % 13) + 1)) * 0.1);
@@ -730,10 +736,14 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     try ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, gq, gk, gv, gdec, gbeta, gstate, gout);
     enc.end();
     try cb.signalSharedEvent(ticket.event, ticket.signal_value);
-    try sched.submitAsync(ticket, cb);
+    try sched.submitAsync(ticket, &cb);
     _ = try sched.waitSlot(ticket.slot);
 
     // Verify outputs!
+    // rmsNormResidual: x_out[0] = x[0] + res[0] = 0.25 + 0.5 = 0.75; normed[0] finite & positive.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), qs.bf16ToF32(x_out.hostSlice(u16).?[0]), 0.02);
+    const norm0 = qs.bf16ToF32(normed.hostSlice(u16).?[0]);
+    try std.testing.expect(std.math.isFinite(norm0) and norm0 > 0.0);
     // SwiGLU(1.0) * 2.0 = (1 / (1 + e^-1)) * 2 = 1.4621
     try std.testing.expectApproxEqAbs(@as(f32, 1.4621), qs.bf16ToF32(act.hostSlice(u16).?[0]), 0.03);
     // MoE Top-4 strict order: [11, 3, 15, 7]
@@ -747,6 +757,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     try std.testing.expectEqual(@as(i32, 777), arg_ids.hostSlice(i32).?[1]);
     // GDN step: S starts 0 -> S += 0.25 * 2.0 = 0.5 -> out = sum_{32}(0.5 * 1.0) = 16.0
     try std.testing.expectApproxEqAbs(@as(f32, 16.0), qs.bf16ToF32(gout.hostSlice(u16).?[0]), 0.1);
-    // Paged GQA attention output is finite & non-zero
-    try std.testing.expect(qs.bf16ToF32(attn_out.hostSlice(u16).?[0]) != 0.0);
+    // Paged GQA attention output is finite & non-zero (strictly rejects NaN!)
+    const attn0 = qs.bf16ToF32(attn_out.hostSlice(u16).?[0]);
+    try std.testing.expect(std.math.isFinite(attn0) and attn0 != 0.0);
 }

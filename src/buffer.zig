@@ -81,6 +81,26 @@ pub const Buffer = struct {
         if (t.nbytes() > self.len) return Error.InvalidShape;
         return t;
     }
+
+    /// Create a one-shot (non-cached) 16 KB page-aligned zero-copy wrapper over an external host pointer.
+    /// Lifetime contract: both `view.mtl_buf` (released via `Buffer.releaseRaw(dev.vt, view.mtl_buf)`)
+    /// AND the underlying host pages `data_ptr[0..nbytes]` MUST remain alive until GPU completion
+    /// (`cb.wait()` / `cb.commitAndWait()`) — especially for `unretained = true` command buffers which
+    /// do not retain bound `MTLBuffer`s.
+    /// Use this for ephemeral per-step inputs so they never pollute `WrapCache` or risk stale page mappings.
+    pub fn wrapExternalNoCopy(
+        dev: device.Device,
+        data_ptr: *const anyopaque,
+        nbytes: usize,
+    ) Error!WrappedView {
+        const bounds = WrapCache.computePageBounds(@intFromPtr(data_ptr), nbytes);
+        const wrapped = try dev.vt.bufferWrapHostNoCopy(
+            dev.raw,
+            @ptrFromInt(bounds.base),
+            bounds.len,
+        );
+        return .{ .mtl_buf = wrapped, .byte_offset = bounds.off };
+    }
 };
 
 pub const WrapKey = struct {

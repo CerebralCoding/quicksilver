@@ -423,6 +423,12 @@ struct QsElemParams {
     uint val_u;
 };
 
+inline float qs_ops_safe_sigmoid(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + metal::exp(-x));
+    const float ex = metal::exp(x);
+    return ex / (1.0f + ex);
+}
+
 kernel void qs_elemwise_bf16(
     const device bfloat16_t* a [[buffer(0)]],
     const device bfloat16_t* b [[buffer(1)]],
@@ -438,7 +444,7 @@ kernel void qs_elemwise_bf16(
     } else if (p.op == 1u) {
         r = fa * fb;
     } else {
-        const float s = fa / (1.0f + metal::exp(-fa));
+        const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
         r = s * fb;
     }
     out[tid] = bfloat16_t(r);
@@ -493,7 +499,7 @@ kernel void qs_sigmoid_bf16(
     uint tid                     [[thread_position_in_grid]]) {
     if (tid >= p.count) return;
     const float v = float(src[tid]);
-    dst[tid] = bfloat16_t(1.0f / (1.0f + metal::exp(-v)));
+    dst[tid] = bfloat16_t(qs_ops_safe_sigmoid(v));
 }
 
 kernel void qs_sigmoid_f32(
@@ -502,7 +508,7 @@ kernel void qs_sigmoid_f32(
     constant QsElemParams& p [[buffer(2)]],
     uint tid                 [[thread_position_in_grid]]) {
     if (tid >= p.count) return;
-    dst[tid] = 1.0f / (1.0f + metal::exp(-src[tid]));
+    dst[tid] = qs_ops_safe_sigmoid(src[tid]);
 }
 
 struct QsTileParams {
@@ -564,6 +570,200 @@ kernel void qs_copy_strided_f32(
         off += int64_t(idx) * p.strides[d];
     }
     dst[tid] = src[off];
+}
+
+kernel void qs_copy_strided_u16(
+    const device ushort* src           [[buffer(0)]],
+    device ushort* dst                 [[buffer(1)]],
+    constant QsStridedCopyParams& p    [[buffer(2)]],
+    uint tid                           [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    uint rem = tid;
+    int64_t off = 0;
+    for (int d = int(p.ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        off += int64_t(idx) * p.strides[d];
+    }
+    dst[tid] = src[off];
+}
+
+kernel void qs_copy_strided_u32(
+    const device uint* src             [[buffer(0)]],
+    device uint* dst                   [[buffer(1)]],
+    constant QsStridedCopyParams& p    [[buffer(2)]],
+    uint tid                           [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    uint rem = tid;
+    int64_t off = 0;
+    for (int d = int(p.ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        off += int64_t(idx) * p.strides[d];
+    }
+    dst[tid] = src[off];
+}
+
+kernel void qs_copy_strided_u8(
+    const device uchar* src            [[buffer(0)]],
+    device uchar* dst                  [[buffer(1)]],
+    constant QsStridedCopyParams& p    [[buffer(2)]],
+    uint tid                           [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    uint rem = tid;
+    int64_t off = 0;
+    for (int d = int(p.ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        off += int64_t(idx) * p.strides[d];
+    }
+    dst[tid] = src[off];
+}
+
+kernel void qs_concat2_u16(
+    const device ushort* a     [[buffer(0)]],
+    const device ushort* b     [[buffer(1)]],
+    device ushort* out         [[buffer(2)]],
+    constant QsConcatParams& p [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    const uint sum_dim = p.a_dim + p.b_dim;
+    const uint total = p.outer * sum_dim * p.inner;
+    if (tid >= total) return;
+    const uint in_idx = tid % p.inner;
+    const uint rem = tid / p.inner;
+    const uint ax = rem % sum_dim;
+    const uint o = rem / sum_dim;
+    if (ax < p.a_dim) {
+        out[tid] = a[(size_t(o) * size_t(p.a_dim) + size_t(ax)) * size_t(p.inner) + size_t(in_idx)];
+    } else {
+        out[tid] = b[(size_t(o) * size_t(p.b_dim) + size_t(ax - p.a_dim)) * size_t(p.inner) + size_t(in_idx)];
+    }
+}
+
+kernel void qs_concat2_u32(
+    const device uint* a       [[buffer(0)]],
+    const device uint* b       [[buffer(1)]],
+    device uint* out           [[buffer(2)]],
+    constant QsConcatParams& p [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    const uint sum_dim = p.a_dim + p.b_dim;
+    const uint total = p.outer * sum_dim * p.inner;
+    if (tid >= total) return;
+    const uint in_idx = tid % p.inner;
+    const uint rem = tid / p.inner;
+    const uint ax = rem % sum_dim;
+    const uint o = rem / sum_dim;
+    if (ax < p.a_dim) {
+        out[tid] = a[(size_t(o) * size_t(p.a_dim) + size_t(ax)) * size_t(p.inner) + size_t(in_idx)];
+    } else {
+        out[tid] = b[(size_t(o) * size_t(p.b_dim) + size_t(ax - p.a_dim)) * size_t(p.inner) + size_t(in_idx)];
+    }
+}
+
+kernel void qs_cast_u32_to_u32(
+    const device uint* src   [[buffer(0)]],
+    device uint* dst         [[buffer(1)]],
+    constant QsElemParams& p [[buffer(2)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    dst[tid] = src[tid];
+}
+
+kernel void qs_cast_i32_to_f32(
+    const device int* src    [[buffer(0)]],
+    device float* dst        [[buffer(1)]],
+    constant QsElemParams& p [[buffer(2)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    dst[tid] = float(src[tid]);
+}
+
+kernel void qs_cast_f32_to_i32(
+    const device float* src  [[buffer(0)]],
+    device int* dst          [[buffer(1)]],
+    constant QsElemParams& p [[buffer(2)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    dst[tid] = int(src[tid]);
+}
+
+kernel void qs_cast_i32_to_bf16(
+    const device int* src    [[buffer(0)]],
+    device bfloat16_t* dst   [[buffer(1)]],
+    constant QsElemParams& p [[buffer(2)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    dst[tid] = bfloat16_t(float(src[tid]));
+}
+
+kernel void qs_cast_bf16_to_i32(
+    const device bfloat16_t* src [[buffer(0)]],
+    device int* dst              [[buffer(1)]],
+    constant QsElemParams& p     [[buffer(2)]],
+    uint tid                     [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    dst[tid] = int(float(src[tid]));
+}
+
+struct QsBcastElemParams {
+    uint total;
+    uint ndim;
+    uint op; // 0=add, 1=mul, 2=silu_mul, 3=sub, 4=div
+    uint _pad;
+    int shape[8];
+    int64_t a_strides[8];
+    int64_t b_strides[8];
+};
+
+inline float qs_apply_elem(float fa, float fb, uint op) {
+    if (op == 0u) return fa + fb;
+    if (op == 1u) return fa * fb;
+    if (op == 2u) return ((fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa))) * fb;
+    if (op == 3u) return fa - fb;
+    return fa / fb;
+}
+
+kernel void qs_elemwise_bcast_bf16(
+    const device bfloat16_t* a       [[buffer(0)]],
+    const device bfloat16_t* b       [[buffer(1)]],
+    device bfloat16_t* out           [[buffer(2)]],
+    constant QsBcastElemParams& p    [[buffer(3)]],
+    uint tid                         [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    uint rem = tid;
+    int64_t oa = 0;
+    int64_t ob = 0;
+    for (int d = int(p.ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        oa += int64_t(idx) * p.a_strides[d];
+        ob += int64_t(idx) * p.b_strides[d];
+    }
+    out[tid] = bfloat16_t(qs_apply_elem(float(a[oa]), float(b[ob]), p.op));
+}
+
+kernel void qs_elemwise_bcast_f32(
+    const device float* a            [[buffer(0)]],
+    const device float* b            [[buffer(1)]],
+    device float* out                [[buffer(2)]],
+    constant QsBcastElemParams& p    [[buffer(3)]],
+    uint tid                         [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    uint rem = tid;
+    int64_t oa = 0;
+    int64_t ob = 0;
+    for (int d = int(p.ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        oa += int64_t(idx) * p.a_strides[d];
+        ob += int64_t(idx) * p.b_strides[d];
+    }
+    out[tid] = qs_apply_elem(a[oa], b[ob], p.op);
 }
 
 // ---------------------------------------------------------------------------

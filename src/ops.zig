@@ -343,6 +343,7 @@ pub fn concatAxis2(
     inner: u32,
 ) Error!void {
     if (b.dtype != a.dtype or out.dtype != a.dtype) return Error.InvalidDType;
+    if (!a.isRowContiguous() or !b.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
     const sum_dim = std.math.add(u32, a_dim, b_dim) catch return Error.InvalidShape;
     const total = std.math.mul(u32, outer, std.math.mul(u32, sum_dim, inner) catch return Error.InvalidShape) catch return Error.InvalidShape;
     if (total == 0) return;
@@ -351,8 +352,8 @@ pub fn concatAxis2(
     if (a.elemCount() < need_a or b.elemCount() < need_b or out.elemCount() < total) return Error.InvalidShape;
     const params: QsConcatParams = .{ .outer = outer, .a_dim = a_dim, .b_dim = b_dim, .inner = inner };
     const fn_name: [:0]const u8 = switch (a.dtype) {
-        .bfloat16 => "qs_concat2_bf16",
-        .float32 => "qs_concat2_f32",
+        .bfloat16, .float16, .uint16, .int16 => "qs_concat2_u16",
+        .float32, .int32, .uint32 => "qs_concat2_u32",
         else => return Error.InvalidDType,
     };
     const pso = try getOpPso(dev, cache, fn_name);
@@ -364,6 +365,24 @@ pub fn concatAxis2(
     try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
+pub const ElemOp = enum(u32) {
+    add = 0,
+    mul = 1,
+    silu_mul = 2,
+    sub = 3,
+    div = 4,
+};
+
+const QsBcastElemParams = extern struct {
+    total: u32,
+    ndim: u32,
+    op: u32,
+    _pad: u32 = 0,
+    shape: [8]i32,
+    a_strides: [8]i64,
+    b_strides: [8]i64,
+};
+
 pub fn elemwiseBf16(
     dev: Device,
     cache: *PipelineCache,
@@ -374,7 +393,8 @@ pub fn elemwiseBf16(
     op: enum(u32) { add = 0, mul = 1, silu_mul = 2 },
 ) Error!void {
     if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
-    const count: u32 = @intCast(a.elemCount());
+    if (!a.isRowContiguous() or !b.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
+    const count: u32 = std.math.cast(u32, a.elemCount()) orelse return Error.InvalidShape;
     if (b.elemCount() != count or out.elemCount() != count) return Error.InvalidShape;
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = @intFromEnum(op), .val_f = 0, .val_u = 0 };
@@ -387,6 +407,87 @@ pub fn elemwiseBf16(
     try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
 }
 
+/// Broadcast-aware elementwise binary op (`bf16` or `f32`, supports add/mul/silu_mul/sub/div).
+pub fn elemwiseBroadcast(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    op: ElemOp,
+) Error!void {
+    if (a.dtype != b.dtype or out.dtype != a.dtype) return Error.InvalidDType;
+    if (out.ndim == 0 or out.ndim > 8) return Error.InvalidShape;
+    if (a.ndim > out.ndim or b.ndim > out.ndim or !out.isRowContiguous()) return Error.InvalidShape;
+    const total: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
+    if (total == 0) return;
+
+    // Fast path when contiguous, identical shape, bf16, and op in {add, mul, silu_mul}
+    if (a.dtype == .bfloat16 and a.isRowContiguous() and b.isRowContiguous() and
+        a.ndim == out.ndim and b.ndim == out.ndim and
+        std.mem.eql(i32, a.shape[0..a.ndim], out.shape[0..out.ndim]) and
+        std.mem.eql(i32, b.shape[0..b.ndim], out.shape[0..out.ndim]) and
+        (op == .add or op == .mul or op == .silu_mul))
+    {
+        return elemwiseBf16(dev, cache, enc, a, b, out, switch (op) {
+            .add => .add,
+            .mul => .mul,
+            .silu_mul => .silu_mul,
+            else => unreachable,
+        });
+    }
+
+    var a_st: [8]i64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var b_st: [8]i64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const out_nd: usize = out.ndim;
+    for (0..out_nd) |i| {
+        const od = out.shape[i];
+        if (i + a.ndim >= out_nd) {
+            const ai = i + a.ndim - out_nd;
+            const ad = a.shape[ai];
+            if (ad == od) {
+                a_st[i] = a.strides[ai];
+            } else if (ad == 1) {
+                a_st[i] = 0;
+            } else {
+                return Error.InvalidShape;
+            }
+        }
+        if (i + b.ndim >= out_nd) {
+            const bi = i + b.ndim - out_nd;
+            const bd = b.shape[bi];
+            if (bd == od) {
+                b_st[i] = b.strides[bi];
+            } else if (bd == 1) {
+                b_st[i] = 0;
+            } else {
+                return Error.InvalidShape;
+            }
+        }
+    }
+    const fn_name: [:0]const u8 = switch (a.dtype) {
+        .bfloat16 => "qs_elemwise_bcast_bf16",
+        .float32 => "qs_elemwise_bcast_f32",
+        else => return Error.InvalidDType,
+    };
+    const params: QsBcastElemParams = .{
+        .total = total,
+        .ndim = out.ndim,
+        .op = @intFromEnum(op),
+        .shape = out.shape,
+        .a_strides = a_st,
+        .b_strides = b_st,
+    };
+    const pso = try getOpPso(dev, cache, fn_name);
+    enc.setPipeline(pso);
+    try enc.setTensor(a, 0);
+    try enc.setTensor(b, 1);
+    try enc.setTensor(out, 2);
+    try enc.setValue(QsBcastElemParams, &params, 3);
+    try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+}
+
 pub fn fillBf16(
     dev: Device,
     cache: *PipelineCache,
@@ -395,7 +496,8 @@ pub fn fillBf16(
     value: f32,
 ) Error!void {
     if (out.dtype != .bfloat16) return Error.InvalidDType;
-    const count: u32 = @intCast(out.elemCount());
+    if (!out.isRowContiguous()) return Error.InvalidShape;
+    const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = 0 };
     const pso = try getOpPso(dev, cache, "qs_fill_bf16");
@@ -413,7 +515,8 @@ pub fn fillU32(
     value: u32,
 ) Error!void {
     if (out.dtype != .uint32 and out.dtype != .int32) return Error.InvalidDType;
-    const count: u32 = @intCast(out.elemCount());
+    if (!out.isRowContiguous()) return Error.InvalidShape;
+    const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = value };
     const pso = try getOpPso(dev, cache, "qs_fill_u32");
@@ -431,7 +534,8 @@ pub fn fillF32(
     value: f32,
 ) Error!void {
     if (out.dtype != .float32) return Error.InvalidDType;
-    const count: u32 = @intCast(out.elemCount());
+    if (!out.isRowContiguous()) return Error.InvalidShape;
+    const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = 0 };
     const pso = try getOpPso(dev, cache, "qs_fill_f32");
@@ -451,7 +555,14 @@ pub fn fillAny(
     return switch (out.dtype) {
         .bfloat16 => fillBf16(dev, cache, enc, out, value),
         .float32 => fillF32(dev, cache, enc, out, value),
-        .uint32, .int32 => fillU32(dev, cache, enc, out, @bitCast(@as(i32, @intFromFloat(value)))),
+        .int32 => blk_i: {
+            if (!std.math.isFinite(value) or value < -2147483648.0 or value > 2147483520.0) return Error.InvalidShape;
+            break :blk_i fillU32(dev, cache, enc, out, @bitCast(@as(i32, @intFromFloat(value))));
+        },
+        .uint32 => blk_u: {
+            if (!std.math.isFinite(value) or value < 0.0 or value > 4294967040.0) return Error.InvalidShape;
+            break :blk_u fillU32(dev, cache, enc, out, @intFromFloat(value));
+        },
         else => Error.InvalidDType,
     };
 }
@@ -463,13 +574,24 @@ pub fn cast(
     src: Tensor,
     dst: Tensor,
 ) Error!void {
-    const count: u32 = @intCast(src.elemCount());
+    if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
+    const count: u32 = std.math.cast(u32, src.elemCount()) orelse return Error.InvalidShape;
     if (dst.elemCount() != count) return Error.InvalidShape;
     if (count == 0) return;
     const fn_name: [:0]const u8 = if (src.dtype == .bfloat16 and dst.dtype == .float32)
         "qs_cast_bf16_to_f32"
     else if (src.dtype == .float32 and dst.dtype == .bfloat16)
         "qs_cast_f32_to_bf16"
+    else if ((src.dtype == .int32 or src.dtype == .uint32) and (dst.dtype == .int32 or dst.dtype == .uint32))
+        "qs_cast_u32_to_u32"
+    else if (src.dtype == .int32 and dst.dtype == .float32)
+        "qs_cast_i32_to_f32"
+    else if (src.dtype == .float32 and dst.dtype == .int32)
+        "qs_cast_f32_to_i32"
+    else if (src.dtype == .int32 and dst.dtype == .bfloat16)
+        "qs_cast_i32_to_bf16"
+    else if (src.dtype == .bfloat16 and dst.dtype == .int32)
+        "qs_cast_bf16_to_i32"
     else
         return Error.InvalidDType;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
@@ -489,7 +611,8 @@ pub fn sigmoid(
     dst: Tensor,
 ) Error!void {
     if (src.dtype != dst.dtype) return Error.InvalidDType;
-    const count: u32 = @intCast(src.elemCount());
+    if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
+    const count: u32 = std.math.cast(u32, src.elemCount()) orelse return Error.InvalidShape;
     if (dst.elemCount() != count) return Error.InvalidShape;
     if (count == 0) return;
     const fn_name: [:0]const u8 = switch (src.dtype) {
@@ -517,8 +640,11 @@ pub fn tileBf16(
     reps: u32,
 ) Error!void {
     if (src.dtype != .bfloat16 or dst.dtype != .bfloat16) return Error.InvalidDType;
-    const total = outer * reps * inner;
+    if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
+    const total = std.math.mul(u32, outer, std.math.mul(u32, reps, inner) catch return Error.InvalidShape) catch return Error.InvalidShape;
     if (total == 0) return;
+    const need_src = std.math.mul(usize, @as(usize, outer), @as(usize, inner)) catch return Error.InvalidShape;
+    if (src.elemCount() < need_src or dst.elemCount() < total) return Error.InvalidShape;
     const params: QsTileParams = .{ .outer = outer, .inner = inner, .reps = reps };
     const pso = try getOpPso(dev, cache, "qs_tile_bf16");
     enc.setPipeline(pso);
@@ -536,13 +662,14 @@ pub fn copyStrided(
     dst: Tensor,
 ) Error!void {
     if (src.dtype != dst.dtype) return Error.InvalidDType;
-    if (src.ndim == 0 or src.ndim > 8) return Error.InvalidShape;
-    const total: u32 = @intCast(src.elemCount());
+    if (src.ndim == 0 or src.ndim > 8 or !dst.isRowContiguous()) return Error.InvalidShape;
+    const total: u32 = std.math.cast(u32, src.elemCount()) orelse return Error.InvalidShape;
     if (dst.elemCount() != total) return Error.InvalidShape;
     if (total == 0) return;
     const fn_name: [:0]const u8 = switch (src.dtype) {
-        .bfloat16 => "qs_copy_strided_bf16",
-        .float32 => "qs_copy_strided_f32",
+        .bfloat16, .float16, .uint16, .int16 => "qs_copy_strided_u16",
+        .float32, .int32, .uint32 => "qs_copy_strided_u32",
+        .int8, .uint8, .bool_ => "qs_copy_strided_u8",
         else => return Error.InvalidDType,
     };
     const params: QsStridedCopyParams = .{
