@@ -350,7 +350,9 @@ pub fn resolveTensorFormat(
         }
     }
 
-    if (!isUnquantizedFloat(decision.format) and last_dim < recipe.min_quant_cols) {
+    if (!isUnquantizedFloat(decision.format) and
+        (last_dim < recipe.min_quant_cols or (last_dim % decision.format.blockSize()) != 0))
+    {
         return .{ .format = recipe.keep_1d_format };
     }
     return decision;

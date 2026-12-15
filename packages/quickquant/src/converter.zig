@@ -258,14 +258,16 @@ fn decodeFloatTensorToF32(allocator: Allocator, dtype: qs.DType, raw: []const u8
     errdefer allocator.free(out);
     switch (dtype) {
         .bfloat16 => {
-            if (raw.len < elems * 2) return error.InvalidShape;
+            const need = std.math.mul(usize, elems, 2) catch return error.InvalidShape;
+            if (raw.len < need) return error.InvalidShape;
             for (0..elems) |i| {
                 const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
                 out[i] = qs.bf16ToF32(bits);
             }
         },
         .float16 => {
-            if (raw.len < elems * 2) return error.InvalidShape;
+            const need = std.math.mul(usize, elems, 2) catch return error.InvalidShape;
+            if (raw.len < need) return error.InvalidShape;
             for (0..elems) |i| {
                 const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
                 const h: f16 = @bitCast(bits);
@@ -273,7 +275,8 @@ fn decodeFloatTensorToF32(allocator: Allocator, dtype: qs.DType, raw: []const u8
             }
         },
         .float32 => {
-            if (raw.len < elems * 4) return error.InvalidShape;
+            const need = std.math.mul(usize, elems, 4) catch return error.InvalidShape;
+            if (raw.len < need) return error.InvalidShape;
             for (0..elems) |i| {
                 const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
                 out[i] = @bitCast(bits);
@@ -356,13 +359,14 @@ pub fn convertSafetensorsToGgufBytes(
         const cols: usize = @intCast(gdims[0]);
 
         const is_float = (m.dtype == .bfloat16 or m.dtype == .float16 or m.dtype == .float32);
-        const can_quant = is_float and m.ndim == 2 and (cols % target_fmt.blockSize()) == 0;
+        const can_quant = is_float and m.ndim == 2 and m.shape[0] > 0 and cols > 0 and (cols % target_fmt.blockSize()) == 0;
         if (can_quant) {
             const f32_vals = try decodeFloatTensorToF32(allocator, m.dtype, raw, elems);
             defer allocator.free(f32_vals);
-            const rows = elems / cols;
+            const rows: usize = @intCast(m.shape[0]);
             const row_bytes = try formats.serializedBytes(target_fmt, cols);
-            const packed_buf = try allocator.alloc(u8, rows * row_bytes);
+            const packed_len = std.math.mul(usize, rows, row_bytes) catch return error.InvalidShape;
+            const packed_buf = try allocator.alloc(u8, packed_len);
             errdefer allocator.free(packed_buf);
 
             const deq_row = try allocator.alloc(f32, cols);
@@ -380,13 +384,14 @@ pub fn convertSafetensorsToGgufBytes(
                     }
                 }
             }
-            try owned_bufs.append(allocator, packed_buf);
+            try owned_bufs.ensureUnusedCapacity(allocator, 1);
             try gw.addTensor(.{
                 .name = tname,
                 .dims = gdims[0..m.ndim],
                 .ggml_type = target_ggml,
                 .data = packed_buf,
             });
+            owned_bufs.appendAssumeCapacity(packed_buf);
             rep.tensors_converted += 1;
             rep.dst_bytes +|= packed_buf.len;
         } else if (is_float) {
@@ -457,7 +462,8 @@ pub fn convertSafetensorsBytes(
         else
             .bf16;
 
-        const do_quant = is_float and m.ndim == 2 and chosen_fmt != .bf16 and chosen_fmt != .fp16 and
+        const do_quant = is_float and m.ndim == 2 and shape_u[0] > 0 and shape_u[1] > 0 and
+            chosen_fmt != .bf16 and chosen_fmt != .fp16 and
             (shape_u[1] % chosen_fmt.blockSize()) == 0;
 
         if (do_quant) {
@@ -466,7 +472,8 @@ pub fn convertSafetensorsBytes(
             const rows = shape_u[0];
             const cols = shape_u[1];
             const row_bytes = try formats.serializedBytes(chosen_fmt, cols);
-            const packed_buf = try allocator.alloc(u8, rows * row_bytes);
+            const packed_len = std.math.mul(usize, rows, row_bytes) catch return error.InvalidShape;
+            const packed_buf = try allocator.alloc(u8, packed_len);
             errdefer allocator.free(packed_buf);
             const deq_row = try allocator.alloc(f32, cols);
             defer allocator.free(deq_row);
@@ -483,9 +490,10 @@ pub fn convertSafetensorsBytes(
                     }
                 }
             }
-            try owned_bufs.append(allocator, packed_buf);
             const q_shape = [_]usize{ rows, row_bytes };
+            try owned_bufs.ensureUnusedCapacity(allocator, 1);
             try sw.addTensor(m.name, "U8", &q_shape, packed_buf);
+            owned_bufs.appendAssumeCapacity(packed_buf);
             rep.tensors_converted += 1;
             rep.dst_bytes +|= packed_buf.len;
         } else {

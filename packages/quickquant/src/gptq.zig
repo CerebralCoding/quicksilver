@@ -723,7 +723,28 @@ pub fn quantizeMatrixGptq(
         const q_row = q_unperm[r * cols .. (r + 1) * cols];
         const dst_row = packed_bytes[r * row_bytes .. (r + 1) * row_bytes];
         const deq_row = dequant_f32[r * cols .. (r + 1) * cols];
-        _ = try formats.quantizeRow(cfg.format, q_row, dst_row);
+        if (cfg.format == .bitnet_i2_s) {
+            // Preserve the GPTQ block scale `gamma` directly instead of re-estimating `mean(|q_row|)`.
+            const n_blks = cols / 256;
+            for (0..n_blks) |bi| {
+                const gamma = group_params[r * num_subgroups + bi].scale;
+                const inv_g: f32 = if (gamma > 0.0 and std.math.isFinite(gamma)) 1.0 / gamma else 0.0;
+                const o = dst_row[bi * 68 .. (bi + 1) * 68];
+                @memset(o[0..64], 0);
+                for (0..256) |i| {
+                    const v = q_row[bi * 256 + i];
+                    const t: i32 = if (std.math.isFinite(v) and inv_g > 0.0)
+                        @intFromFloat(std.math.clamp(@round(v * inv_g), -1.0, 1.0))
+                    else
+                        0;
+                    const code: u8 = @intCast(t + 1);
+                    o[i >> 2] |= (code & 0x3) << @intCast((i & 3) * 2);
+                }
+                std.mem.writeInt(u32, o[64..68], @bitCast(gamma), .little);
+            }
+        } else {
+            _ = try formats.quantizeRow(cfg.format, q_row, dst_row);
+        }
         try formats.dequantizeRow(cfg.format, dst_row, deq_row);
     }
 

@@ -171,12 +171,12 @@ pub const SafetensorsWriter = struct {
         const meta_order = try allocator.alloc(usize, self.metadata.items.len);
         defer allocator.free(meta_order);
         for (meta_order, 0..) |*slot, idx| slot.* = idx;
-        std.mem.sort(usize, meta_order, self.metadata.items, lessThanMetadataIndex);
+        std.mem.sort(usize, meta_order, @as([]const MetadataItem, self.metadata.items), lessThanMetadataIndex);
 
         const tensor_order = try allocator.alloc(usize, self.tensors.items.len);
         defer allocator.free(tensor_order);
         for (tensor_order, 0..) |*slot, idx| slot.* = idx;
-        std.mem.sort(usize, tensor_order, self.tensors.items, lessThanTensorIndex);
+        std.mem.sort(usize, tensor_order, @as([]const TensorItem, self.tensors.items), lessThanTensorIndex);
 
         // 2. Build compact, properly escaped JSON header.
         var header_aw: std.Io.Writer.Allocating = .init(allocator);

@@ -254,7 +254,8 @@ fn choleskyLowerDecompose(a: []const f64, l_out: []f64, k: usize) bool {
         for (0..i) |p| {
             diag -= l_row_i[p] * l_row_i[p];
         }
-        if (!(diag > 1e-15) or !std.math.isFinite(diag)) return false;
+        const pivot_tol = @max(a[i * k + i] * 1e-15, std.math.floatMin(f64));
+        if (!(diag > pivot_tol) or !std.math.isFinite(diag)) return false;
         l_row_i[i] = @sqrt(diag);
     }
     return true;

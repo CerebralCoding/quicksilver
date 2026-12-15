@@ -407,6 +407,7 @@ pub const GgufFile = struct {
                 }
             }
 
+            if (self.metadata.contains(key)) return error.DuplicateKey;
             self.metadata.put(allocator, key, val) catch return error.OutOfMemory;
         }
 
