@@ -653,6 +653,7 @@ fn scanSingleFile(allocator: Allocator, report: *ScanReport, path: []const u8, i
         }
 
         var carry_len: usize = 0;
+        var carry_unscanned = false;
         if (std.mem.lastIndexOfScalar(u8, data, '\n')) |last_nl| {
             var it = std.mem.splitScalar(u8, data[0..last_nl], '\n');
             while (it.next()) |line| {
@@ -665,6 +666,7 @@ fn scanSingleFile(allocator: Allocator, report: *ScanReport, path: []const u8, i
                     std.mem.copyForwards(u8, buf[0..tail.len], tail);
                 }
                 carry_len = tail.len;
+                carry_unscanned = true;
             } else {
                 line_no += 1;
                 try scanLine(report, path, line_no, tail);
@@ -681,6 +683,10 @@ fn scanSingleFile(allocator: Allocator, report: *ScanReport, path: []const u8, i
         }
 
         if (total_read >= MAX_CHUNK_SCAN_BYTES) {
+            if (carry_unscanned and carry_len > 0) {
+                line_no += 1;
+                try scanLine(report, path, line_no, buf[0..carry_len]);
+            }
             var probe: [1]u8 = undefined;
             const pn = std.posix.read(fd, &probe) catch {
                 try report.addFinding(.high, path, 0, "unreadable-file", "read error checking file tail");
@@ -702,7 +708,7 @@ fn scanSingleFile(allocator: Allocator, report: *ScanReport, path: []const u8, i
         data_len = carry_len + next.n;
         is_eof = next.eof;
         if (next.n == 0 and is_eof) {
-            if (carry_len > 0) {
+            if (carry_unscanned and carry_len > 0) {
                 line_no += 1;
                 try scanLine(report, path, line_no, buf[0..carry_len]);
             }

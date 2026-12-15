@@ -215,13 +215,10 @@ pub const Utf8StreamBuffer = struct {
             return self.allocator.alloc(u8, 0);
         }
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer out.deinit(self.allocator);
-
         // At this point `pending` holds only a valid incomplete multi-byte prefix (1..3 bytes).
-        try out.appendSlice(self.allocator, &std.unicode.replacement_character_utf8);
+        const owned = try self.allocator.dupe(u8, &std.unicode.replacement_character_utf8);
         self.pending.clearRetainingCapacity();
-        return out.toOwnedSlice(self.allocator);
+        return owned;
     }
 };
 

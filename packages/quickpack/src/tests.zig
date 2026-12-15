@@ -402,6 +402,137 @@ test "quickpack.scanner: paranoid detection of pipe-to-shell, pickle, secrets, a
     try std.testing.expectEqual(@as(usize, 0), clean_rep.medium_count);
 }
 
+test "quickpack.manifest: strict field types, cross-section duplicate deps, and multi-segment/default precedence" {
+    const alloc = std.testing.allocator;
+
+    // P1-2: non-map entrypoints / endpoint_overrides, non-list files, non-string shutdown_symbol / build rejected.
+    try std.testing.expectError(
+        error.InvalidEntrypoint,
+        manifest.Manifest.parseFromYaml(alloc, "entrypoints: not_a_map\n"),
+    );
+    try std.testing.expectError(
+        error.InvalidEntrypoint,
+        manifest.Manifest.parseFromYaml(alloc,
+            \\entrypoints:
+            \\  metal:
+            \\    library: zig-out/lib/a.dylib
+            \\    symbol: qs_init
+            \\    shutdown_symbol: 123
+            \\
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidEntrypoint,
+        manifest.Manifest.parseFromYaml(alloc,
+            \\entrypoints:
+            \\  metal:
+            \\    library: zig-out/lib/a.dylib
+            \\    symbol: qs_init
+            \\    build: true
+            \\
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidManifest,
+        manifest.Manifest.parseFromYaml(alloc,
+            \\kernels:
+            \\  k1:
+            \\    source: path
+            \\    path: ./k1
+            \\    files: not_a_list
+            \\
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidEntrypoint,
+        manifest.Manifest.parseFromYaml(alloc,
+            \\kernels:
+            \\  k1:
+            \\    source: path
+            \\    path: ./k1
+            \\    endpoint_overrides: 42
+            \\
+        ),
+    );
+
+    // P1-3: duplicate dependency name across sections rejected.
+    try std.testing.expectError(
+        error.InvalidManifest,
+        manifest.Manifest.parseFromYaml(alloc,
+            \\backends:
+            \\  shared_name: path:./a
+            \\kernels:
+            \\  shared_name: path:./b
+            \\
+        ),
+    );
+
+    // P2-2: multi-segment fallback (`a-b-c` -> `a-b` -> `a` -> `default`) and consumer `default` not shadowing package specific.
+    var m_multi = try manifest.Manifest.parseFromYaml(alloc,
+        \\entrypoints:
+        \\  rdna4:
+        \\    library: zig-out/lib/lib_rdna4.so
+        \\    symbol: qs_init_rdna4
+        \\  rdna4-gfx12:
+        \\    library: zig-out/lib/lib_gfx12.so
+        \\    symbol: qs_init_gfx12
+        \\  default:
+        \\    library: zig-out/lib/lib_def.so
+        \\    symbol: qs_init_def
+        \\
+    );
+    defer m_multi.deinit();
+    try std.testing.expectEqualStrings("qs_init_gfx12", m_multi.resolveEntrypoint("rdna4-gfx12-rev1").?.symbol);
+    try std.testing.expectEqualStrings("qs_init_rdna4", m_multi.resolveEntrypoint("rdna4-other").?.symbol);
+    try std.testing.expectEqualStrings("qs_init_def", m_multi.resolveEntrypoint("cuda-sm90").?.symbol);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "dep2");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "dep2/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: pkg2
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  rdna4:
+        \\    library: zig-out/lib/libpkg_rdna4.so
+        \\    symbol: qs_pkg_rdna4
+        \\  default:
+        \\    library: zig-out/lib/libpkg_def.so
+        \\    symbol: qs_pkg_def
+        \\
+        ,
+    });
+    const dep_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/dep2", .{&tmp.sub_path});
+    defer alloc.free(dep_dir);
+
+    var consumer = try manifest.Manifest.parseFromYaml(alloc,
+        \\kernels:
+        \\  pkg2:
+        \\    source: path
+        \\    path: ./dep2
+        \\    endpoint_overrides:
+        \\      default:
+        \\        library: zig-out/lib/libconsumer_def.so
+        \\        symbol: qs_consumer_def
+        \\
+    );
+    defer consumer.deinit();
+    const dep = consumer.findDepConst("pkg2").?;
+
+    // Package's exact `rdna4` must beat consumer's `default`.
+    var ep_r = (try manifest.loadDepEntrypoint(alloc, std.testing.io, dep, dep_dir, "rdna4")).?;
+    defer ep_r.deinit(alloc);
+    try std.testing.expectEqualStrings("qs_pkg_rdna4", ep_r.symbol);
+
+    // Consumer's `default` beats package's `default` when neither has a specific match.
+    var ep_c = (try manifest.loadDepEntrypoint(alloc, std.testing.io, dep, dep_dir, "cpu")).?;
+    defer ep_c.deinit(alloc);
+    try std.testing.expectEqualStrings("qs_consumer_def", ep_c.symbol);
+}
+
 test {
     std.testing.refAllDecls(yaml);
     std.testing.refAllDecls(scanner);

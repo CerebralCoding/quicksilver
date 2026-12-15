@@ -94,10 +94,16 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     const pkg_name = if (args.len > 0) args[0] else "quicksilver-app";
     var m = try manifest.Manifest.initDefault(allocator, pkg_name);
     defer m.deinit();
-    try m.scripts.append(allocator, .{
-        .name = try allocator.dupe(u8, "info"),
-        .cmd = try allocator.dupe(u8, "echo \"QUICKPACK_ROOT=$QUICKPACK_ROOT QPK_ENDPOINT=$QPK_ENDPOINT QUICKSILVER_BACKEND_PATH=$QUICKSILVER_BACKEND_PATH QUICKSILVER_PLUGIN_PATH=$QUICKSILVER_PLUGIN_PATH\""),
-    });
+    {
+        const script_name = try allocator.dupe(u8, "info");
+        errdefer allocator.free(script_name);
+        const script_cmd = try allocator.dupe(u8, "echo \"QUICKPACK_ROOT=$QUICKPACK_ROOT QPK_ENDPOINT=$QPK_ENDPOINT QUICKSILVER_BACKEND_PATH=$QUICKSILVER_BACKEND_PATH QUICKSILVER_PLUGIN_PATH=$QUICKSILVER_PLUGIN_PATH\"");
+        errdefer allocator.free(script_cmd);
+        try m.scripts.append(allocator, .{
+            .name = script_name,
+            .cmd = script_cmd,
+        });
+    }
     const base_yaml = try m.serialize(allocator);
     defer allocator.free(base_yaml);
     const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });

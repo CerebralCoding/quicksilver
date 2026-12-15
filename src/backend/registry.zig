@@ -109,6 +109,7 @@ pub const QsBackendPluginInitFn = *const fn (*?*const QsBackendVTable, *u32) cal
 const NUM_KINDS = 4;
 
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_discover_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_discovered: bool = false;
 var g_c_vtables: [NUM_KINDS]?*const QsBackendVTable = @splat(null);
 var g_dl_handles: [NUM_KINDS]?*anyopaque = @splat(null);
@@ -340,7 +341,7 @@ pub fn exportZigVTable(
     comptime pkg_version: [:0]const u8,
 ) QsBackendVTable {
     const Wrap = struct {
-        var err_buf: [256]u8 = @splat(0);
+        threadlocal var err_buf: [256]u8 = @splat(0);
 
         fn devInit(out_info: *QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
             var di: DeviceInfo = .{};
@@ -575,13 +576,9 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
 /// Discover and load backend extensions from `QUICKSILVER_BACKEND_PATH` (colon-separated dirs)
 /// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends.
 pub fn discoverBackends() usize {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    if (g_discovered) {
-        _ = std.c.pthread_mutex_unlock(&g_mu);
-        return 0;
-    }
-    g_discovered = true;
-    _ = std.c.pthread_mutex_unlock(&g_mu);
+    _ = std.c.pthread_mutex_lock(&g_discover_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    if (g_discovered) return 0;
 
     var loaded: usize = 0;
     if (std.c.getenv("QUICKSILVER_BACKEND_PATH")) |env_p| {
@@ -592,6 +589,7 @@ pub fn discoverBackends() usize {
         }
     }
     loaded += scanBackendDir(".quickpack/backends");
+    g_discovered = true;
     return loaded;
 }
 

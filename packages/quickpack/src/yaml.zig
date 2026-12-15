@@ -622,9 +622,11 @@ const FlowParser = struct {
                 self.pos += 1;
                 break;
             }
-            var elem = try self.parseValue(depth + 1);
-            errdefer elem.deinit(self.allocator);
-            try items.append(self.allocator, elem);
+            {
+                var elem = try self.parseValue(depth + 1);
+                errdefer elem.deinit(self.allocator);
+                try items.append(self.allocator, elem);
+            }
 
             self.skipWsAndComments();
             if (self.pos >= self.src.len) return ParseError.InvalidYaml;
@@ -696,25 +698,27 @@ const FlowParser = struct {
                 self.pos += 1;
                 break;
             }
-            const key = try self.parseFlowMapKey();
-            errdefer self.allocator.free(key);
+            {
+                const key = try self.parseFlowMapKey();
+                errdefer self.allocator.free(key);
 
-            if (map.entries.contains(key)) return ParseError.DuplicateKey;
+                if (map.entries.contains(key)) return ParseError.DuplicateKey;
 
-            self.skipWsAndComments();
-            if (self.pos >= self.src.len or self.src[self.pos] != ':') return ParseError.InvalidYaml;
-            self.pos += 1;
+                self.skipWsAndComments();
+                if (self.pos >= self.src.len or self.src[self.pos] != ':') return ParseError.InvalidYaml;
+                self.pos += 1;
 
-            self.skipWsAndComments();
-            var val: Value = undefined;
-            if (self.pos < self.src.len and (self.src[self.pos] == ',' or self.src[self.pos] == '}')) {
-                val = .null_;
-            } else {
-                val = try self.parseValue(depth + 1);
+                self.skipWsAndComments();
+                var val: Value = undefined;
+                if (self.pos < self.src.len and (self.src[self.pos] == ',' or self.src[self.pos] == '}')) {
+                    val = .null_;
+                } else {
+                    val = try self.parseValue(depth + 1);
+                }
+                errdefer val.deinit(self.allocator);
+
+                try map.entries.put(self.allocator, key, val);
             }
-            errdefer val.deinit(self.allocator);
-
-            try map.entries.put(self.allocator, key, val);
 
             self.skipWsAndComments();
             if (self.pos >= self.src.len) return ParseError.InvalidYaml;
@@ -935,9 +939,11 @@ const Parser = struct {
                 for (nested.items) |*it| it.deinit(self.allocator);
                 nested.deinit(self.allocator);
             }
-            var first_item = try self.parseSeqItemPayload(payload_offset, rest_raw[sp..], payload_col, depth + 1);
-            errdefer first_item.deinit(self.allocator);
-            try nested.append(self.allocator, first_item);
+            {
+                var first_item = try self.parseSeqItemPayload(payload_offset, rest_raw[sp..], payload_col, depth + 1);
+                errdefer first_item.deinit(self.allocator);
+                try nested.append(self.allocator, first_item);
+            }
             try self.parseBlockSeqTail(&nested, payload_col, depth + 1);
             return .{ .list = nested };
         }
@@ -1072,7 +1078,7 @@ pub fn parse(allocator: Allocator, text: []const u8) ParseError!Document {
 
 fn isReservedScalar(s: []const u8) bool {
     const reserved = [_][]const u8{
-        "true", "false", "null", "~", "yes", "no", "on", "off", ".inf", "+.inf", "-.inf", ".nan",
+        "true", "false", "null", "~", "yes", "no", "on", "off", ".inf", "+.inf", "-.inf", ".nan", "---", "...",
     };
     for (reserved) |r| {
         if (std.ascii.eqlIgnoreCase(s, r)) return true;
@@ -1397,4 +1403,25 @@ test "yaml: deterministic sorted-key serialization and round-trip quoting" {
     try std.testing.expectEqualStrings("a # b", m2.getString("hash").?);
     try std.testing.expectEqualStrings("", m2.getString("empty").?);
     try std.testing.expectEqualStrings("zig-out/lib/libturbonax_qs.dylib", m2.getString("plain").?);
+}
+
+test "yaml: malformed flow/nested collections free cleanly without double-free or leak" {
+    try std.testing.expectError(ParseError.InvalidYaml, parse(std.testing.allocator, "[\"hello\""));
+    try std.testing.expectError(ParseError.InvalidYaml, parse(std.testing.allocator, "[\"hello\" x]"));
+    try std.testing.expectError(ParseError.InvalidYaml, parse(std.testing.allocator, "{a: \"hello\""));
+    try std.testing.expectError(ParseError.InvalidYaml, parse(std.testing.allocator, "{a: \"hello\" b: 2}"));
+    try std.testing.expectError(ParseError.UnterminatedString, parse(std.testing.allocator, "- - \"hello\"\n  - \"unterminated"));
+}
+
+test "yaml: document marker strings round-trip as strings" {
+    for ([_][]const u8{ "...", "---" }) |marker| {
+        try std.testing.expect(needsQuoting(marker));
+        var val: Value = .{ .string = try std.testing.allocator.dupe(u8, marker) };
+        defer val.deinit(std.testing.allocator);
+        const emitted = try serialize(std.testing.allocator, &val);
+        defer std.testing.allocator.free(emitted);
+        var doc = try parse(std.testing.allocator, emitted);
+        defer doc.deinit();
+        try std.testing.expectEqualStrings(marker, doc.root.asString().?);
+    }
 }

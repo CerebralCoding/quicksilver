@@ -349,6 +349,7 @@ pub const PluginRegistry = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     ops: std.StringHashMapUnmanaged(OpEntry) = .empty,
     plugins: std.ArrayListUnmanaged(LoadedPlugin) = .empty,
+    in_flight_handles: std.ArrayListUnmanaged(*anyopaque) = .empty,
     active_invocations: std.atomic.Value(usize) = .init(0),
     require_deterministic: bool = false,
 
@@ -358,7 +359,17 @@ pub const PluginRegistry = struct {
 
     pub fn deinit(self: *PluginRegistry) void {
         self.unloadAll();
+        self.in_flight_handles.deinit(self.allocator);
         _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+
+    fn removeInFlightHandleLocked(self: *PluginRegistry, handle: *anyopaque) void {
+        for (self.in_flight_handles.items, 0..) |h, i| {
+            if (h == handle) {
+                _ = self.in_flight_handles.swapRemove(i);
+                return;
+            }
+        }
     }
 
     fn waitForActiveInvocations(self: *PluginRegistry) void {
@@ -603,6 +614,12 @@ pub const PluginRegistry = struct {
         if (snap.num_outputs > 0 and ctx.num_outputs != snap.num_outputs) {
             return Error.InvalidShape;
         }
+        if ((ctx.num_inputs > 0 and ctx.inputs == null) or
+            (ctx.num_outputs > 0 and ctx.outputs == null) or
+            (ctx.params_len > 0 and ctx.params_ptr == null))
+        {
+            return Error.InvalidShape;
+        }
         if (ctx.backend_kind < 0 or ctx.backend_kind >= 32) {
             return Error.BackendUnavailable;
         }
@@ -747,15 +764,26 @@ pub const PluginRegistry = struct {
         const handle = dlopen(path_z.ptr, RTLD_NOW | RTLD_LOCAL) orelse return Error.PluginLoadFailed;
         errdefer _ = dlclose(handle);
 
-        // Reject duplicate load of an already-loaded library BEFORE registering any rollback `errdefer`,
-        // so reloading a plugin never wipes active ops owned by the first load or runs `shutdown()` twice.
+        // Reject duplicate load of an already-loaded OR currently-loading library BEFORE registering
+        // any rollback `errdefer`, so concurrent/reentrant reloads of the same library handle never
+        // race `init_fn`, wipe active ops owned by the first load, or run `shutdown()` twice.
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             for (self.plugins.items) |existing_p| {
                 if (existing_p.handle == handle) return Error.UnsupportedOperation;
             }
+            for (self.in_flight_handles.items) |h| {
+                if (h == handle) return Error.UnsupportedOperation;
+            }
+            self.in_flight_handles.append(self.allocator, handle) catch return Error.OutOfMemory;
         }
+        var in_flight_claimed = true;
+        defer if (in_flight_claimed) {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.removeInFlightHandleLocked(handle);
+        };
 
         var matched: ?LookupCandidate = null;
         var init_sym_ptr: ?*anyopaque = null;
@@ -827,6 +855,8 @@ pub const PluginRegistry = struct {
                 .backends_mask = info.supported_backends_mask,
                 .shutdown = shutdown_fn,
             }) catch return Error.OutOfMemory;
+            self.removeInFlightHandleLocked(handle);
+            in_flight_claimed = false;
         }
     }
 
@@ -971,4 +1001,55 @@ test "plugin_registry: backend & endpoint symbol mapping and hierarchical resolu
     try std.testing.expectEqual(@as(usize, 2), metal_cands.len);
     try std.testing.expectEqualStrings("qs_plugin_init_metal", metal_cands[0].init_symbol);
     try std.testing.expectEqualStrings("qs_plugin_init", metal_cands[1].init_symbol);
+}
+
+test "plugin_registry: invokeOp rejects null pointers with non-zero counts" {
+    const Dummy = struct {
+        fn invoke(_: *QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+    var reg = PluginRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+
+    try reg.registerOp(.{
+        .abi_version = QS_PLUGIN_ABI_VERSION,
+        .backends_mask = QS_BACKEND_MASK_ALL,
+        .min_inputs = 0,
+        .max_inputs = 4,
+        .num_outputs = 0,
+        .flags = QS_OP_FLAG_DETERMINISTIC,
+        .name = "test.null_ptr_guard",
+        .invoke = Dummy.invoke,
+    });
+
+    var ctx_in: QsOpContext = .{
+        .abi_version = QS_PLUGIN_ABI_VERSION,
+        .backend_kind = 0,
+        .inputs = null,
+        .num_inputs = 1,
+    };
+    try std.testing.expectError(Error.InvalidShape, reg.invokeOp("test.null_ptr_guard", &ctx_in));
+
+    var ctx_out: QsOpContext = .{
+        .abi_version = QS_PLUGIN_ABI_VERSION,
+        .backend_kind = 0,
+        .outputs = null,
+        .num_outputs = 1,
+    };
+    try std.testing.expectError(Error.InvalidShape, reg.invokeOp("test.null_ptr_guard", &ctx_out));
+
+    var ctx_params: QsOpContext = .{
+        .abi_version = QS_PLUGIN_ABI_VERSION,
+        .backend_kind = 0,
+        .params_ptr = null,
+        .params_len = 8,
+    };
+    try std.testing.expectError(Error.InvalidShape, reg.invokeOp("test.null_ptr_guard", &ctx_params));
+
+    var ctx_ok: QsOpContext = .{
+        .abi_version = QS_PLUGIN_ABI_VERSION,
+        .backend_kind = 0,
+    };
+    try reg.invokeOp("test.null_ptr_guard", &ctx_ok);
 }

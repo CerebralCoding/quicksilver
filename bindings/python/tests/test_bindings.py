@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import unittest
 
 import quicksilver as qs
@@ -109,6 +110,47 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         self.assertEqual(reg.op_count(), 0)
         self.assertFalse(reg.has_op("py.test.noop"))
         self.assertEqual(reg.list_ops(), [])
+
+    def test_plugin_registry_retains_op_desc_across_gc(self) -> None:
+        calls = {"n": 0}
+
+        def _register_ephemeral() -> None:
+            @qs.OpInvokeFn
+            def _ephemeral_invoke(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+                calls["n"] += 1
+                return 0
+
+            desc = qs.OpDesc(
+                abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                backends_mask=qs.QS_BACKEND_MASK_ALL,
+                min_inputs=0,
+                max_inputs=1,
+                num_outputs=0,
+                flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                name=b"py.test.gc_safe",
+                userdata=None,
+                invoke=_ephemeral_invoke,
+            )
+            qs.PluginRegistry.register_op(desc)
+
+        _register_ephemeral()
+        gc.collect()
+        self.assertIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
+
+        ctx = qs.OpContext(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backend_kind=int(qs.BackendKind.METAL),
+        )
+        qs.PluginRegistry.invoke_op("py.test.gc_safe", ctx)
+        self.assertEqual(calls["n"], 1)
+
+        qs.PluginRegistry.unregister_op("py.test.gc_safe")
+        self.assertNotIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
+
+        _register_ephemeral()
+        self.assertIn("py.test.gc_safe", qs.PluginRegistry._registered_ops)
+        qs.PluginRegistry.unload_plugins()
+        self.assertEqual(qs.PluginRegistry._registered_ops, {})
 
     def test_error_handling(self) -> None:
         with self.assertRaises(qs.QuicksilverError):

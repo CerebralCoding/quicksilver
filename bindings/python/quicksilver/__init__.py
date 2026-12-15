@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 from typing import Any
 
 from ._lib import (
@@ -127,6 +128,8 @@ def init_backend(kind: BackendKind | int) -> None:
 def shutdown() -> None:
     """Tear down the active runtime backend and unload global plugins."""
     get_lib().qs_ext_shutdown()
+    with PluginRegistry._ops_lock:
+        PluginRegistry._registered_ops.clear()
 
 
 def load_backend(path: str | os.PathLike[str]) -> None:
@@ -258,6 +261,9 @@ class ReplayGraph:
 class PluginRegistry:
     """Interface to the global Quicksilver dynamic plugin and custom-op registry."""
 
+    _ops_lock: threading.Lock = threading.Lock()
+    _registered_ops: dict[str, OpDesc] = {}
+
     @classmethod
     def load_plugin(cls, path: str | os.PathLike[str]) -> None:
         """Load a dynamic plugin shared library (``.dylib`` / ``.so``)."""
@@ -368,11 +374,16 @@ class PluginRegistry:
     @classmethod
     def register_op(cls, desc: OpDesc) -> None:
         """Register an in-process custom op descriptor."""
+        raw_name = desc.name
+        op_name = raw_name.decode("utf-8", errors="replace") if raw_name else None
         rc = int(get_lib().qs_ext_register_op(ctypes.byref(desc)))
         if rc != 0:
             detail = last_error()
             suffix = f": {detail}" if detail else ""
             raise QuicksilverError(f"Failed to register op (rc={rc}){suffix}")
+        if op_name is not None:
+            with cls._ops_lock:
+                cls._registered_ops[op_name] = desc
 
     @classmethod
     def unregister_op(cls, name: str) -> None:
@@ -380,6 +391,8 @@ class PluginRegistry:
         rc = int(get_lib().qs_ext_unregister_op(name.encode("utf-8")))
         if rc != 0:
             raise QuicksilverError(f"Failed to unregister op {name!r} (rc={rc})")
+        with cls._ops_lock:
+            cls._registered_ops.pop(name, None)
 
     @classmethod
     def invoke_op(cls, name: str, ctx: OpContext) -> None:
@@ -394,3 +407,5 @@ class PluginRegistry:
     def unload_plugins(cls) -> None:
         """Unregister all ops and unload all dynamic plugins in LIFO order."""
         get_lib().qs_ext_unload_plugins()
+        with cls._ops_lock:
+            cls._registered_ops.clear()

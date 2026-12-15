@@ -191,26 +191,23 @@ fn deinitEntrypointMap(map: *EntrypointMap, a: Allocator) void {
 }
 
 /// Hierarchical entrypoint resolution:
-/// 1. Exact match (e.g. `"rdna4-gfx1201"`)
-/// 2. Prefix before first `'-'` (e.g. `"rdna4"`)
-/// 3. `"default"`
+/// 1. Exact match and progressively shorter `'-'`-delimited prefixes (e.g. `"a-b-c"` -> `"a-b"` -> `"a"`)
+/// 2. `"default"`
 pub fn resolveEntrypointFromMap(map: *const EntrypointMap, endpoint: []const u8) ?EntrypointSpec {
-    if (map.get(endpoint)) |spec| return spec;
-    if (std.mem.indexOfScalar(u8, endpoint, '-')) |dash| {
-        if (dash > 0) {
-            if (map.get(endpoint[0..dash])) |spec| return spec;
-        }
-    }
+    if (resolveSpecificEntrypointFromMap(map, endpoint)) |spec| return spec;
     return map.get("default");
 }
 
-/// Resolves only an endpoint-specific match (exact match or prefix before first `'-'`),
-/// excluding `"default"` unless `endpoint` is literally `"default"`.
+/// Resolves only an endpoint-specific match by iteratively stripping the last `'-'` segment
+/// (e.g. `"a-b-c"` -> `"a-b"` -> `"a"`), excluding `"default"` unless `endpoint` is literally `"default"`.
 pub fn resolveSpecificEntrypointFromMap(map: *const EntrypointMap, endpoint: []const u8) ?EntrypointSpec {
-    if (map.get(endpoint)) |spec| return spec;
-    if (std.mem.indexOfScalar(u8, endpoint, '-')) |dash| {
-        if (dash > 0) {
-            if (map.get(endpoint[0..dash])) |spec| return spec;
+    var cur = endpoint;
+    while (cur.len > 0) {
+        if (map.get(cur)) |spec| return spec;
+        if (std.mem.lastIndexOfScalar(u8, cur, '-')) |dash| {
+            cur = cur[0..dash];
+        } else {
+            break;
         }
     }
     return null;
@@ -277,11 +274,20 @@ fn parseEntrypointsMap(a: Allocator, src_map: *const yaml.Map, dst: *EntrypointM
         if (!isSafeRelPath(lib_raw)) return error.InvalidEntrypoint;
         if (!isSafeCIdent(sym_raw)) return error.InvalidEntrypoint;
 
-        const shut_opt = ep_tbl.getString("shutdown_symbol");
-        if (shut_opt) |sh| {
-            if (!isSafeCIdent(sh)) return error.InvalidEntrypoint;
+        var shut_opt: ?[]const u8 = null;
+        if (ep_tbl.get("shutdown_symbol")) |sh_val| {
+            if (!sh_val.isNull()) {
+                const sh = sh_val.asString() orelse return error.InvalidEntrypoint;
+                if (!isSafeCIdent(sh)) return error.InvalidEntrypoint;
+                shut_opt = sh;
+            }
         }
-        const build_opt = ep_tbl.getString("build");
+        var build_opt: ?[]const u8 = null;
+        if (ep_tbl.get("build")) |b_val| {
+            if (!b_val.isNull()) {
+                build_opt = b_val.asString() orelse return error.InvalidEntrypoint;
+            }
+        }
 
         const ep_key = try a.dupe(u8, ep_name);
         errdefer a.free(ep_key);
@@ -328,7 +334,10 @@ fn writeSortedEntrypoints(
 
     for (keys) |ep_name| {
         const spec = map.get(ep_name).?;
-        try w.print("{s}  {s}:\n", .{ base_indent, ep_name });
+        try w.writeAll(base_indent);
+        try w.writeAll("  ");
+        try yaml.writeYamlString(w, ep_name);
+        try w.writeAll(":\n");
         try w.print("{s}    library: ", .{base_indent});
         try yaml.writeYamlString(w, spec.library);
         try w.print("\n{s}    symbol: ", .{base_indent});
@@ -529,8 +538,11 @@ pub const Manifest = struct {
             };
         }
 
-        if (root_map.getMap("entrypoints")) |ep_map| {
-            try parseEntrypointsMap(allocator, ep_map, &m.entrypoints);
+        if (root_map.get("entrypoints")) |ep_val| {
+            if (!ep_val.isNull()) {
+                const ep_map = ep_val.asMap() orelse return error.InvalidEntrypoint;
+                try parseEntrypointsMap(allocator, ep_map, &m.entrypoints);
+            }
         }
 
         if (root_map.getMap("scripts")) |sc| {
@@ -562,11 +574,13 @@ pub const Manifest = struct {
                     .string => |shorthand| {
                         var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, sec.kind);
                         errdefer dep.deinit(allocator);
+                        if (m.findDepConst(dep.name) != null) return error.InvalidManifest;
                         try m.deps.append(allocator, dep);
                     },
                     .map => |*dmap| {
                         var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, sec.kind, dmap);
                         errdefer dep.deinit(allocator);
+                        if (m.findDepConst(dep.name) != null) return error.InvalidManifest;
                         try m.deps.append(allocator, dep);
                     },
                     else => return error.InvalidManifest,
@@ -734,17 +748,28 @@ fn parseDepFromMap(
     if (entries.getString("rev")) |s| dep.rev = try a.dupe(u8, s);
     if (entries.getString("sha256")) |s| dep.sha256 = try a.dupe(u8, s);
     if (entries.getString("build")) |s| dep.build_cmd = try a.dupe(u8, s);
-    if (entries.getList("files")) |arr| {
-        for (arr) |item| {
-            const fs = item.asString() orelse return error.InvalidManifest;
-            try dep.files.append(a, try a.dupe(u8, fs));
+    if (entries.get("files")) |files_val| {
+        if (!files_val.isNull()) {
+            const arr = files_val.asList() orelse return error.InvalidManifest;
+            for (arr) |item| {
+                const fs = item.asString() orelse return error.InvalidManifest;
+                const f_dup = try a.dupe(u8, fs);
+                errdefer a.free(f_dup);
+                try dep.files.append(a, f_dup);
+            }
         }
     }
-    if (entries.getMap("entrypoints")) |ep_m| {
-        try parseEntrypointsMap(a, ep_m, &dep.entrypoints);
+    if (entries.get("entrypoints")) |ep_val| {
+        if (!ep_val.isNull()) {
+            const ep_m = ep_val.asMap() orelse return error.InvalidEntrypoint;
+            try parseEntrypointsMap(a, ep_m, &dep.entrypoints);
+        }
     }
-    if (entries.getMap("endpoint_overrides")) |ov_m| {
-        try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
+    if (entries.get("endpoint_overrides")) |ov_val| {
+        if (!ov_val.isNull()) {
+            const ov_m = ov_val.asMap() orelse return error.InvalidEntrypoint;
+            try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
+        }
     }
     return dep;
 }
@@ -759,8 +784,10 @@ pub fn loadDepManifest(allocator: Allocator, io: std.Io, dep_dir: []const u8) !?
 }
 
 /// Resolves an entrypoint for a dependency on `endpoint`:
-/// 1. Consumer-side per-dependency `entrypoints:` / `endpoint_overrides:` (when `dep_opt` is provided)
-/// 2. The installed dependency's own `<dep_dir>/quickpack.yaml` `entrypoints:`!
+/// 1. Consumer-side specific match (exact or prefix, excluding fallback `default`)
+/// 2. Installed dependency's `<dep_dir>/quickpack.yaml` specific match
+/// 3. Consumer-side `default` fallback
+/// 4. Installed dependency's `default` fallback
 /// Returns an owned `EntrypointSpec` clone (caller must call `deinit(allocator)`), or `null` if none matched.
 pub fn loadDepEntrypoint(
     allocator: Allocator,
@@ -770,14 +797,26 @@ pub fn loadDepEntrypoint(
     endpoint: []const u8,
 ) !?EntrypointSpec {
     if (dep_opt) |dep| {
-        if (dep.resolveEntrypoint(endpoint)) |override_ep| {
+        if (resolveSpecificEntrypointFromMap(&dep.entrypoints, endpoint)) |override_ep| {
             return try override_ep.clone(allocator);
         }
     }
-    var pkg_m = (try loadDepManifest(allocator, io, dep_dir)) orelse return null;
-    defer pkg_m.deinit();
-    if (pkg_m.resolveEntrypoint(endpoint)) |pkg_ep| {
-        return try pkg_ep.clone(allocator);
+    var pkg_m_opt = try loadDepManifest(allocator, io, dep_dir);
+    defer if (pkg_m_opt) |*pm| pm.deinit();
+    if (pkg_m_opt) |*pm| {
+        if (resolveSpecificEntrypointFromMap(&pm.entrypoints, endpoint)) |pkg_ep| {
+            return try pkg_ep.clone(allocator);
+        }
+    }
+    if (dep_opt) |dep| {
+        if (dep.entrypoints.get("default")) |override_def| {
+            return try override_def.clone(allocator);
+        }
+    }
+    if (pkg_m_opt) |*pm| {
+        if (pm.entrypoints.get("default")) |pkg_def| {
+            return try pkg_def.clone(allocator);
+        }
     }
     return null;
 }

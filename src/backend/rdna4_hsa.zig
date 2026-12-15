@@ -37,7 +37,18 @@ pub const SUPPORTS_DYNAMIC_VGPR: bool = true;
 pub fn isSupportedRdna4Isa(isa: []const u8) bool {
     if (isa.len == 0) return false;
     const base = if (std.mem.indexOfScalar(u8, isa, ':')) |sep| blk: {
-        if (sep + 1 >= isa.len) return false;
+        const features = isa[sep + 1 ..];
+        if (features.len == 0) return false;
+        var seg_it = std.mem.splitScalar(u8, features, ':');
+        while (seg_it.next()) |seg| {
+            if (seg.len == 0) return false;
+            for (seg) |c| {
+                const ok = (c >= 'a' and c <= 'z') or
+                    (c >= '0' and c <= '9') or
+                    c == '_' or c == '+' or c == '-';
+                if (!ok) return false;
+            }
+        }
         break :blk isa[0..sep];
     } else isa;
     if (!std.mem.startsWith(u8, base, "gfx12")) return false;
@@ -149,6 +160,7 @@ test "rdna4_hsa: isSupportedRdna4Isa accepts GFX12 and rejects RDNA 1-3.5 / CDNA
     try std.testing.expect(isSupportedRdna4Isa("gfx120x"));
     try std.testing.expect(isSupportedRdna4Isa("gfx12"));
     try std.testing.expect(isSupportedRdna4Isa("gfx1201:xnack-"));
+    try std.testing.expect(isSupportedRdna4Isa("gfx1201:sramecc+:xnack-"));
 
     try std.testing.expect(!isSupportedRdna4Isa(""));
     try std.testing.expect(!isSupportedRdna4Isa("gfx1030"));
@@ -157,6 +169,9 @@ test "rdna4_hsa: isSupportedRdna4Isa accepts GFX12 and rejects RDNA 1-3.5 / CDNA
     try std.testing.expect(!isSupportedRdna4Isa("gfx90a"));
     try std.testing.expect(!isSupportedRdna4Isa("gfx942"));
     try std.testing.expect(!isSupportedRdna4Isa("gfx1201:"));
+    try std.testing.expect(!isSupportedRdna4Isa("gfx1201:xnack-:"));
+    try std.testing.expect(!isSupportedRdna4Isa("gfx1201::xnack-"));
+    try std.testing.expect(!isSupportedRdna4Isa("gfx1201:foo bar"));
     try std.testing.expect(!isSupportedRdna4Isa("gfx12000"));
     try std.testing.expect(!isSupportedRdna4Isa("GFX1201"));
 }
