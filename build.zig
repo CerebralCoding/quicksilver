@@ -92,4 +92,27 @@ pub fn build(b: *std.Build) void {
 
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
+
+    // Optional standalone C ABI library (`zig build lib [-Dexport-mlx-abi=true]`).
+    const export_mlx_abi = b.option(bool, "export-mlx-abi", "Export drop-in mlx_* C ABI symbols alongside qs_ext_* (default false)") orelse false;
+    const opts = b.addOptions();
+    opts.addOption(bool, "export_mlx_abi", export_mlx_abi);
+
+    const c_abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "build_options", .module = opts.createModule() },
+        },
+    });
+    const lib = b.addLibrary(.{
+        .name = "quicksilver",
+        .linkage = .dynamic,
+        .root_module = c_abi_mod,
+    });
+    const lib_step = b.step("lib", "Build libquicksilver.dylib (C ABI: qs_ext_* + optional drop-in mlx_*)");
+    lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
 }

@@ -27,18 +27,18 @@
   <rect width="1400" height="780" class="bg" rx="14" />
 
   <!-- Header -->
-  <text x="44" y="50" class="title">Quicksilver: Four-Layer Direct Apple Metal Architecture</text>
-  <text x="44" y="76" class="subtitle">Zero MLX dependency in core runtime. Public Apple Metal &amp; Foundation only. Runs inside stock mlx-serve or standalone.</text>
+  <text x="44" y="50" class="title">Quicksilver: Four-Layer Portable GPU Compute Architecture</text>
+  <text x="44" y="76" class="subtitle">Zero MLX dependency. High-level Zig runtime over pluggable Metal, CUDA, Direct RDNA HSA-AQL, and HIP backends.</text>
 
   <!-- Consumers Top Row -->
   <rect x="44" y="102" width="630" height="82" rx="10" fill="#1e293b" stroke="#475569" stroke-width="1.5" />
-  <text x="64" y="130" class="box-title">Stock Unpatched mlx-serve + Model Plugins</text>
-  <text x="64" y="153" class="box-desc">HTTP/SSE, tokenizer, chat templates, batch scheduler, sampler (HostGpu.event_metal)</text>
-  <text x="64" y="172" class="box-sub">qwen4_hint8  |  turbonax (.metal + NAX MPP)  |  future DeepSeek / GLM plugins</text>
+  <text x="64" y="130" class="box-title">Drop-In quicksilver.mlx ABI (56 mlx_* C Symbols)</text>
+  <text x="64" y="153" class="box-desc">Easy swap for existing MLX / mlx-serve plugins (zero libmlx/libmlxc dependency)</text>
+  <text x="64" y="172" class="box-sub">qwen4_hint8  |  turbonax (.metal + NAX)  |  libquicksilver.dylib</text>
 
   <rect x="706" y="102" width="650" height="82" rx="10" fill="#1e293b" stroke="#475569" stroke-width="1.5" />
-  <text x="726" y="130" class="box-title">Standalone LLM Engines (Zig / C / Swift / Python — Phase 4)</text>
-  <text x="726" y="153" class="box-desc">Direct inference without MLX or mlx-serve via versioned C ABI (libquicksilver)</text>
+  <text x="726" y="130" class="box-title">Modern LLM Extensions: quicksilver.ext (qs_ext_* C ABI)</text>
+  <text x="726" y="153" class="box-desc">Zero-graph direct serving: Arena, ReplayGraph, Event, WrapCache, fused LLM ops</text>
   <text x="726" y="172" class="box-sub">Dense GQA Transformers  |  MoE  |  Hybrid GDN / SSM  |  Speculative Decoding</text>
 
   <!-- Down arrows into Quicksilver -->
@@ -47,7 +47,7 @@
 
   <!-- Host CPU Zone -->
   <rect x="44" y="226" width="1312" height="332" rx="12" fill="#111c33" stroke="#1d4ed8" stroke-width="1.6" stroke-dasharray="6,4" />
-  <text x="64" y="252" class="zone-label" fill="#60a5fa">HOST CPU — QUICKSILVER RUNTIME (ZIG 0.17.1 + HIDDEN OBJ-C ARC SHIM)</text>
+  <text x="64" y="252" class="zone-label" fill="#60a5fa">HOST CPU — QUICKSILVER PORTABLE RUNTIME (ZIG 0.17.1 + PLUGGABLE BACKEND VTABLE)</text>
 
   <!-- Layer 3 -->
   <rect x="64" y="268" width="1272" height="84" rx="10" fill="#172554" stroke="#3b82f6" stroke-width="1.6" />
@@ -56,7 +56,7 @@
   <rect x="84" y="305" width="380" height="36" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-width="1" />
   <text x="98" y="328" class="box-sub">PipelineCache (Wyhash + Metal 4.0/4.1)</text>
   <rect x="482" y="305" width="420" height="36" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-width="1" />
-  <text x="496" y="328" class="box-sub">CustomKernel (100% MLX metal_kernel MSL)</text>
+  <text x="496" y="328" class="box-sub">custom_kernel (Metal MSL wrapper + init_value)</text>
   <rect x="920" y="305" width="396" height="36" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-width="1" />
   <text x="934" y="328" class="box-sub">ReplayGraph (Flat DispatchCmd, 0 alloc)</text>
 
@@ -77,26 +77,26 @@
 
   <!-- Layer 1 -->
   <rect x="64" y="464" width="1272" height="78" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.6" />
-  <text x="84" y="490" class="box-title">Layer 1: Public Metal Objective-C ARC Shim (src/c/qs_metal.h, src/c/qs_metal.m)</text>
-  <text x="1115" y="490" class="badge">Hidden Visibility</text>
-  <text x="84" y="514" class="box-desc">Lazy MTLCreateSystemDefaultDevice()  |  @autoreleasepool per call  |  MTLCommandQueue  |  MTLBuffer (StorageModeShared)  |  MTLSharedEvent</text>
-  <text x="84" y="532" class="box-sub">Links only public Apple Metal.framework and Foundation.framework (no metal-cpp, no private APIs)</text>
+  <text x="84" y="490" class="box-title">Layer 1: Multi-Backend Hardware Abstraction Layer (src/backend/backend.zig VTable)</text>
+  <text x="1125" y="490" class="badge">4 GPU Targets</text>
+  <text x="84" y="514" class="box-desc">Apple Metal (qs_metal.m, shipping)  |  NVIDIA CUDA (libcuda + NVRTC + CUgraph)  |  AMD Direct RDNA (/dev/kfd HSA-AQL + HSACO)  |  AMD HIP</text>
+  <text x="84" y="532" class="box-sub">Hidden symbols  |  Lazy Device init  |  @autoreleasepool on object/CB calls  |  Unified shared RAM + discrete VRAM domains</text>
 
   <!-- Arrows from Layer 1 to GPU -->
-  <line x1="420" y1="542" x2="420" y2="594" class="arrow-green" marker-end="url(#ah-green)" />
-  <text x="432" y="576" class="box-sub" fill="#34d399">1 MTLCommandBuffer + GPU SharedEvent Wait/Signal</text>
-  <line x1="1080" y1="542" x2="1080" y2="594" class="arrow-green" marker-end="url(#ah-green)" />
-  <text x="1092" y="576" class="box-sub" fill="#34d399">Unified Memory (0 Copy)</text>
+  <line x1="390" y1="542" x2="390" y2="594" class="arrow-green" marker-end="url(#ah-green)" />
+  <text x="402" y="576" class="box-sub" fill="#34d399">Metal: 1 MTLCommandBuffer + SharedEvent (Phase 4: CUgraph / AQL)</text>
+  <line x1="1030" y1="542" x2="1030" y2="594" class="arrow-green" marker-end="url(#ah-green)" />
+  <text x="1042" y="576" class="box-sub" fill="#34d399">Unified RAM (0 Copy) / VRAM (DMA)</text>
 
   <!-- Apple Silicon GPU Zone -->
   <rect x="44" y="598" width="1312" height="148" rx="12" fill="#06281e" stroke="#10b981" stroke-width="1.8" />
-  <text x="64" y="624" class="zone-label" fill="#34d399">APPLE SILICON GPU — LAYER 4: DETERMINISTIC COMPUTE KERNELS + UNIFIED MEMORY</text>
+  <text x="64" y="624" class="zone-label" fill="#34d399">TARGET GPU (APPLE SILICON / NVIDIA / AMD RDNA-CDNA) — LAYER 4: DETERMINISTIC KERNELS + MEMORY</text>
 
   <rect x="64" y="638" width="420" height="90" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
-  <text x="82" y="663" class="box-title">Foundation Ops (qs_ops.metal)</text>
+  <text x="82" y="663" class="box-title">Foundation Ops (qs_ops.metal — 22 kernels)</text>
   <text x="82" y="685" class="box-sub">embed_take[_tile], rms_norm, bf16_gemm,</text>
-  <text x="82" y="704" class="box-sub">q4_g64_gemm (row-inv), strided_slice,</text>
-  <text x="82" y="721" class="box-sub">concat2, elemwise, causal dense_sdpa</text>
+  <text x="82" y="704" class="box-sub">q4_g64_gemm (row-inv), strided_slice, cast,</text>
+  <text x="82" y="721" class="box-sub">concat2, tile, sigmoid, causal/full sdpa</text>
 
   <rect x="504" y="638" width="420" height="90" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
   <text x="522" y="663" class="box-title">Verbatim TurboNAX &amp; Plugin MSL</text>
@@ -105,8 +105,8 @@
   <text x="522" y="721" class="box-sub">DFlash2 conv/attn/fork + NAX matmul2d</text>
 
   <rect x="944" y="638" width="392" height="90" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
-  <text x="962" y="663" class="box-title">Apple Unified RAM (StorageModeShared)</text>
-  <text x="962" y="685" class="box-sub">Model Weights (mmap / WrapCache 16KB)</text>
+  <text x="962" y="663" class="box-title">GPU Memory (Unified RAM today; VRAM Ph 4)</text>
+  <text x="962" y="685" class="box-sub">Model Weights (WrapCache 16KB / copyH2D)</text>
   <text x="962" y="704" class="box-sub">Static Scratch Arena (256B aligned)</text>
   <text x="962" y="721" class="box-sub">KV &amp; GDN State Pools (1M ctx ready)</text>
 </svg>

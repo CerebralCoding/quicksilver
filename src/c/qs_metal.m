@@ -10,8 +10,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#define QS_HIDDEN __attribute__((visibility("hidden")))
-
 static _Thread_local char g_qs_err[1024];
 
 static void set_err(const char* msg) {
@@ -226,6 +224,10 @@ QS_HIDDEN void* qs_pipeline_compile(
         }
 
         NSString* ns_fn = [NSString stringWithUTF8String:fn_name];
+        if (ns_fn == nil) {
+            set_err("qs_pipeline_compile: invalid UTF-8 function name");
+            return NULL;
+        }
         id<MTLFunction> fn = [lib newFunctionWithName:ns_fn];
         if (fn == nil) {
             snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' not found in compiled library", fn_name);

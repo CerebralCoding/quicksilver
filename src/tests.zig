@@ -101,16 +101,42 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
     var g = qs.ReplayGraph.init(std.testing.allocator);
     defer g.deinit();
 
-    const dummy_pso: qs.Pipeline = .{ .raw = @ptrFromInt(0x1234), .max_tg_threads = 1024, .simd_width = 32 };
+    const dummy_pso: qs.Pipeline = .{
+        .vt = qs.backend.defaultVTable(),
+        .raw = @ptrFromInt(0x1234),
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+    };
     var b = g.beginCmd();
     try b.bindBuffer(0, @ptrFromInt(0x2000), 512);
     const param: u32 = 42;
     try b.bindBytes(1, std.mem.asBytes(&param));
     try b.bindPatchSlot(2, 0);
+    b.setSharedMem(1024, 0);
     try b.finish(dummy_pso, .{ 16, 1, 1 }, .{ 64, 1, 1 }, true, false);
 
     try std.testing.expectEqual(@as(usize, 1), g.cmdCount());
     try std.testing.expectEqual(@as(usize, 3), g.bindings.items.len);
     try std.testing.expectEqual(@as(usize, 4), g.bytes_pool.items.len);
+    try std.testing.expectEqual(@as(usize, 1024), g.cmds.items[0].tgmem_len);
     try std.testing.expectError(qs.Error.BufferSlotOverflow, b.bindPatchSlot(31, 0));
+}
+
+test "backend: HAL VTable selection and KernelBundle multi-target routing" {
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = "qs_rms_norm_bf16",
+        .msl_source = "kernel void qs_rms_norm_bf16() {}",
+        .cuda_source = "__global__ void qs_rms_norm_bf16() {}",
+        .hip_source = "__global__ void qs_rms_norm_bf16() {}",
+        .hsaco_binary = "HSACO_ELF",
+    };
+    try std.testing.expectEqual(qs.KernelLanguage.msl, bundle.sourceFor(.metal).?.lang);
+    try std.testing.expectEqual(qs.KernelLanguage.cuda_c, bundle.sourceFor(.cuda).?.lang);
+    try std.testing.expectEqual(qs.KernelLanguage.hip_c, bundle.sourceFor(.hip).?.lang);
+    try std.testing.expectEqual(qs.KernelLanguage.hsaco, bundle.sourceFor(.rdna_hsa).?.lang);
+
+    // Non-native stub backends cleanly return UnsupportedOperation without crashing.
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.cuda));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.hip));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.rdna_hsa));
 }

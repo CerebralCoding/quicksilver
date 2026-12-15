@@ -1,7 +1,5 @@
 //! Core types for Quicksilver: DType, Tensor descriptors, zero-copy views, and BF16 helpers.
 
-const std = @import("std");
-
 pub const MAX_DIMS: usize = 8;
 pub const MAX_METAL_BUFFERS: u32 = 31;
 pub const MAX_INLINE_BYTES: usize = 4096;
@@ -93,6 +91,10 @@ pub const Tensor = struct {
     ndim: u8 = 0,
     shape: [MAX_DIMS]i32 = @splat(0),
     strides: [MAX_DIMS]i64 = @splat(0),
+    /// Optional dynamic patch slot ID for automatic `ReplayGraph` capture (`null` = static buffer/arena).
+    patch_id: ?u16 = null,
+    /// Additional byte offset applied on top of `patch_tensors[patch_id].byte_offset` during replay.
+    patch_rel_offset: usize = 0,
 
     pub fn initContiguous(
         mtl_buf: ?*anyopaque,
@@ -171,21 +173,26 @@ pub const Tensor = struct {
         if (new_dims.len > MAX_DIMS) return Error.InvalidShape;
         var next = try initContiguous(self.mtl_buf, self.byte_offset, self.host_ptr, new_dims, self.dtype);
         next.inline_ptr = self.inline_ptr;
+        next.patch_id = self.patch_id;
+        next.patch_rel_offset = self.patch_rel_offset;
         if (next.elemCount() != self.elemCount()) return Error.InvalidShape;
         return next;
     }
 
     /// Zero-copy slice along the leading dimension (`[start .. start + count, ...]`).
     pub fn sliceDim0(self: Tensor, start: usize, count: usize) Error!Tensor {
-        if (self.ndim == 0) return Error.InvalidShape;
+        if (self.ndim == 0 or self.strides[0] < 0) return Error.InvalidShape;
         const dim0: usize = @intCast(self.shape[0]);
-        if (start + count > dim0) return Error.InvalidShape;
+        if (start > dim0 or count > dim0 - start) return Error.InvalidShape;
         const delta_elems: usize = start * @as(usize, @intCast(self.strides[0]));
         const delta_bytes = delta_elems * self.dtype.byteSize();
         var next = self;
         next.shape[0] = @intCast(count);
         if (next.mtl_buf != null) {
             next.byte_offset += delta_bytes;
+        }
+        if (next.patch_id != null) {
+            next.patch_rel_offset += delta_bytes;
         }
         if (next.host_ptr) |hp| {
             next.host_ptr = hp + delta_bytes;

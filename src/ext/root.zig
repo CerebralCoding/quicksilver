@@ -1,0 +1,53 @@
+//! `quicksilver.ext` — Modern LLM Serving Extensions beyond the `mlx-c` ABI.
+//!
+//! While `quicksilver.mlx` provides drop-in ABI compatibility with MLX so existing model code
+//! swaps in cleanly, `quicksilver.ext` exposes the zero-overhead primitives MLX lacks:
+//!   - Multi-backend GPU selection (`BackendKind`: `.metal`, `.cuda`, `.hip`, `.rdna_hsa`)
+//!   - Static 256-byte-aligned bump scratch `Arena` (`mark` / `restore` / `reset`)
+//!   - Zero-allocation `ReplayGraph` with automatic `Encoder` capture & patchable I/O slots
+//!   - GPU timeline `Event` (`MTLSharedEvent` / `CUevent` / `hipEvent_t`) with external pointer bridge
+//!   - 16 KB zero-copy `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`)
+//!   - Multi-target `KernelBundle` (`.msl`, `.cuda_c`, `.hip_c`, `.hsaco`) & `PipelineCache`
+//!   - Deterministic fused LLM ops (`embedTakeTile`, row-invariant `q4G64Gemm`, `stridedSliceCopy`,
+//!     causal GQA `denseSdpa`, `fillAny`, `cast`, `sigmoid`, `tileBf16`, `copyStrided`)
+
+pub const backend = @import("../backend/backend.zig");
+pub const types = @import("../types.zig");
+pub const device = @import("../device.zig");
+pub const buffer = @import("../buffer.zig");
+pub const arena = @import("../arena.zig");
+pub const encoder = @import("../encoder.zig");
+pub const custom_kernel = @import("../custom_kernel.zig");
+pub const ops = @import("../ops.zig");
+pub const replay = @import("../replay.zig");
+
+pub const BackendKind = backend.BackendKind;
+pub const MatrixAccel = backend.MatrixAccel;
+pub const MemoryDomain = backend.MemoryDomain;
+pub const KernelLanguage = backend.KernelLanguage;
+pub const KernelBundle = backend.KernelBundle;
+
+pub const Error = types.Error;
+pub const DType = types.DType;
+pub const MathMode = types.MathMode;
+pub const Tensor = types.Tensor;
+pub const Device = device.Device;
+pub const DeviceInfo = device.DeviceInfo;
+pub const Stream = device.Stream;
+pub const Queue = device.Queue;
+pub const Event = device.Event;
+pub const SharedEvent = device.SharedEvent;
+pub const Pipeline = device.Pipeline;
+pub const PipelineCache = device.PipelineCache;
+pub const Buffer = buffer.Buffer;
+pub const WrapCache = buffer.WrapCache;
+pub const Arena = arena.Arena;
+pub const ArenaMark = arena.ArenaMark;
+pub const CommandBuffer = encoder.CommandBuffer;
+pub const Encoder = encoder.Encoder;
+pub const GpuTiming = encoder.GpuTiming;
+pub const ReplayGraph = replay.ReplayGraph;
+
+pub const lastError = device.lastError;
+pub const f32ToBf16 = types.f32ToBf16;
+pub const bf16ToF32 = types.bf16ToF32;

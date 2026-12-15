@@ -1,111 +1,141 @@
-//! Single-CB Compute Encoder & CommandBuffer wrapper with strict 31-buffer slot guards,
-//! inline `setBytes` fast path, explicit buffer barriers, and `MTLSharedEvent` synchronization.
+//! Backend-Agnostic CommandBuffer & Compute Encoder wrapper over `backend.VTable`.
+//! Supports optional zero-boilerplate `ReplayGraph` capture (`attachRecorder`) so any sequence
+//! of `ops.*` and `custom_kernel.dispatch` calls both executes AND records into a replayable graph!
 
-const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
-const c = device.c;
+const hal = @import("backend/backend.zig");
+const replay_mod = @import("replay.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Pipeline = device.Pipeline;
-const SharedEvent = device.SharedEvent;
+const Event = device.Event;
+const ReplayGraph = replay_mod.ReplayGraph;
 
-pub const GpuTiming = struct {
-    start_s: f64 = 0.0,
-    end_s: f64 = 0.0,
-
-    pub fn elapsedMs(self: GpuTiming) f64 {
-        if (self.end_s <= self.start_s) return 0.0;
-        return (self.end_s - self.start_s) * 1000.0;
-    }
-};
+pub const GpuTiming = hal.Timing;
 
 pub const CommandBuffer = struct {
+    vt: *const hal.VTable,
     raw: ?*anyopaque,
 
-    pub fn begin(queue: device.Queue, unretained: bool) Error!CommandBuffer {
-        const raw = c.qs_cmdbuf_begin(queue.raw, if (unretained) 1 else 0) orelse
-            return Error.CommandBufferBeginFailed;
-        return .{ .raw = raw };
+    pub fn begin(stream: device.Stream, unretained: bool) Error!CommandBuffer {
+        const raw = try stream.vt.cmdBegin(stream.raw, unretained);
+        return .{ .vt = stream.vt, .raw = raw };
     }
 
-    /// Encode a GPU-side wait on `ev` before opening the compute encoder (zero CPU stall!).
-    pub fn waitSharedEvent(self: CommandBuffer, ev: SharedEvent, value: u64) Error!void {
+    pub fn waitSharedEvent(self: CommandBuffer, ev: Event, value: u64) Error!void {
+        if (ev.vt != self.vt) return Error.UnsupportedOperation;
         const raw = self.raw orelse return Error.CommandBufferBeginFailed;
-        if (c.qs_cmdbuf_wait_shared_event(raw, ev.raw, value) != 0) {
-            return Error.SharedEventOpFailed;
-        }
+        return self.vt.cmdWaitEvent(raw, ev.raw, value);
     }
 
-    /// Encode a GPU-side signal on `ev` after closing the compute encoder (zero CPU stall!).
-    pub fn signalSharedEvent(self: CommandBuffer, ev: SharedEvent, value: u64) Error!void {
+    pub fn signalSharedEvent(self: CommandBuffer, ev: Event, value: u64) Error!void {
+        if (ev.vt != self.vt) return Error.UnsupportedOperation;
         const raw = self.raw orelse return Error.CommandBufferBeginFailed;
-        if (c.qs_cmdbuf_signal_shared_event(raw, ev.raw, value) != 0) {
-            return Error.SharedEventOpFailed;
-        }
+        return self.vt.cmdSignalEvent(raw, ev.raw, value);
     }
 
     pub fn beginCompute(self: CommandBuffer) Error!Encoder {
         const raw = self.raw orelse return Error.CommandBufferBeginFailed;
-        const enc = c.qs_cmdbuf_begin_compute(raw) orelse return Error.EncoderBeginFailed;
-        return .{ .raw = enc };
+        const enc = try self.vt.cmdBeginCompute(raw);
+        return .{ .vt = self.vt, .raw = enc };
     }
 
-    /// Non-blocking async commit; keep `CommandBuffer` to call `wait()` later, or call `release()`.
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.raw orelse return Error.CommandBufferCommitFailed;
-        if (c.qs_cmdbuf_commit(raw) != 0) return Error.CommandBufferCommitFailed;
+        return self.vt.cmdCommitAsync(raw);
     }
 
-    /// Wait for a previously async-committed command buffer, returning GPU timing and releasing it.
     pub fn wait(self: *CommandBuffer) Error!GpuTiming {
         const raw = self.raw orelse return Error.CommandBufferExecutionFailed;
         self.raw = null;
-        var timing: GpuTiming = .{};
-        if (c.qs_cmdbuf_wait(raw, &timing.start_s, &timing.end_s) != 0) {
-            return Error.CommandBufferExecutionFailed;
-        }
-        return timing;
+        return self.vt.cmdWait(raw);
     }
 
-    /// Commit and synchronously wait for completion, returning GPU timing and releasing the handle.
     pub fn commitAndWait(self: *CommandBuffer) Error!GpuTiming {
         const raw = self.raw orelse return Error.CommandBufferCommitFailed;
         self.raw = null;
-        var timing: GpuTiming = .{};
-        if (c.qs_cmdbuf_commit_and_wait(raw, &timing.start_s, &timing.end_s) != 0) {
-            return Error.CommandBufferExecutionFailed;
-        }
-        return timing;
+        return self.vt.cmdCommitAndWait(raw);
     }
 
     pub fn release(self: *CommandBuffer) void {
         if (self.raw) |raw| {
-            c.qs_cmdbuf_release(raw);
+            self.vt.cmdRelease(raw);
             self.raw = null;
         }
     }
 };
 
+const StagedSlot = struct {
+    active: bool = false,
+    kind: replay_mod.BindingKind = .buffer,
+    mtl_buf: ?*anyopaque = null,
+    offset_or_len: usize = 0,
+    patch_id: u16 = 0,
+    bytes_pool_off: u32 = 0,
+};
+
 pub const Encoder = struct {
+    vt: *const hal.VTable,
     raw: ?*anyopaque,
     current_max_tg: u32 = 1024,
     dispatch_count: u32 = 0,
 
-    pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
-        c.qs_encoder_set_pso(self.raw.?, pso.raw);
-        self.current_max_tg = pso.max_tg_threads;
+    // Optional automatic ReplayGraph recorder (zero overhead when null).
+    recorder: ?*ReplayGraph = null,
+    staged_pso: ?Pipeline = null,
+    staged_barrier: bool = false,
+    staged_tgmem_len: usize = 0,
+    staged_tgmem_idx: u32 = 0,
+    staged_slots: [types.MAX_METAL_BUFFERS]StagedSlot = @splat(.{}),
+
+    pub fn attachRecorder(self: *Encoder, graph: ?*ReplayGraph) void {
+        self.recorder = graph;
+        self.staged_barrier = false;
+        self.staged_tgmem_len = 0;
+        self.staged_slots = @splat(.{});
     }
 
-    pub fn setBuffer(self: *Encoder, mtl_buf: *anyopaque, offset: usize, index: u32) Error!void {
+    pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
+        if (self.raw) |raw| {
+            self.vt.encSetKernel(raw, pso.raw);
+            self.current_max_tg = pso.max_tg_threads;
+            if (self.recorder != null) {
+                self.staged_pso = pso;
+            }
+        }
+    }
+
+    pub fn setBuffer(self: *Encoder, buf_handle: *anyopaque, offset: usize, index: u32) Error!void {
+        const raw = self.raw orelse return Error.EncoderBeginFailed;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-        c.qs_encoder_set_buffer(self.raw.?, mtl_buf, offset, index);
+        self.vt.encSetBuffer(raw, buf_handle, offset, index);
+        if (self.recorder != null) {
+            self.staged_slots[index] = .{
+                .active = true,
+                .kind = .buffer,
+                .mtl_buf = buf_handle,
+                .offset_or_len = offset,
+            };
+        }
     }
 
     pub fn setBytes(self: *Encoder, ptr: *const anyopaque, len: usize, index: u32) Error!void {
+        const raw = self.raw orelse return Error.EncoderBeginFailed;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-        if (len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
-        c.qs_encoder_set_bytes(self.raw.?, ptr, len, index);
+        if (len == 0 or len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
+        self.vt.encSetBytes(raw, ptr, len, index);
+        if (self.recorder) |graph| {
+            const bytes: [*]const u8 = @ptrCast(ptr);
+            const pool_off: u32 = @intCast(graph.bytes_pool.items.len);
+            graph.bytes_pool.appendSlice(graph.allocator, bytes[0..len]) catch return Error.OutOfMemory;
+            self.staged_slots[index] = .{
+                .active = true,
+                .kind = .inline_bytes,
+                .offset_or_len = len,
+                .bytes_pool_off = pool_off,
+            };
+        }
     }
 
     pub fn setValue(self: *Encoder, comptime T: type, val: *const T, index: u32) Error!void {
@@ -113,24 +143,107 @@ pub const Encoder = struct {
     }
 
     pub fn setTensor(self: *Encoder, tensor: Tensor, index: u32) Error!void {
+        const raw = self.raw orelse return Error.EncoderBeginFailed;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (tensor.mtl_buf) |b| {
-            c.qs_encoder_set_buffer(self.raw.?, b, tensor.byte_offset, index);
+            self.vt.encSetBuffer(raw, b, tensor.byte_offset, index);
+            if (self.recorder != null) {
+                if (tensor.patch_id) |pid| {
+                    self.staged_slots[index] = .{
+                        .active = true,
+                        .kind = .patch_tensor,
+                        .patch_id = pid,
+                        .offset_or_len = tensor.patch_rel_offset,
+                    };
+                } else {
+                    self.staged_slots[index] = .{
+                        .active = true,
+                        .kind = .buffer,
+                        .mtl_buf = b,
+                        .offset_or_len = tensor.byte_offset,
+                    };
+                }
+            }
         } else if (tensor.inline_ptr) |p| {
             const nb = tensor.nbytes();
-            if (nb > types.MAX_INLINE_BYTES) return Error.InvalidShape;
-            c.qs_encoder_set_bytes(self.raw.?, p, nb, index);
+            if (nb == 0 or nb > types.MAX_INLINE_BYTES) return Error.InvalidShape;
+            self.vt.encSetBytes(raw, p, nb, index);
+            if (self.recorder) |graph| {
+                if (tensor.patch_id) |pid| {
+                    self.staged_slots[index] = .{
+                        .active = true,
+                        .kind = .patch_tensor,
+                        .patch_id = pid,
+                        .offset_or_len = tensor.patch_rel_offset,
+                    };
+                } else {
+                    const bytes: [*]const u8 = @ptrCast(p);
+                    const pool_off: u32 = @intCast(graph.bytes_pool.items.len);
+                    graph.bytes_pool.appendSlice(graph.allocator, bytes[0..nb]) catch return Error.OutOfMemory;
+                    self.staged_slots[index] = .{
+                        .active = true,
+                        .kind = .inline_bytes,
+                        .offset_or_len = nb,
+                        .bytes_pool_off = pool_off,
+                    };
+                }
+            }
         } else {
             return Error.InvalidShape;
         }
     }
 
     pub fn setThreadgroupMemory(self: *Encoder, len: usize, index: u32) void {
-        c.qs_encoder_set_tgmem(self.raw.?, len, index);
+        if (self.raw) |raw| {
+            self.vt.encSetSharedMem(raw, len, index);
+            if (self.recorder != null) {
+                self.staged_tgmem_len = len;
+                self.staged_tgmem_idx = index;
+            }
+        }
     }
 
     pub fn memoryBarrierBuffers(self: *Encoder) void {
-        c.qs_encoder_barrier_buffers(self.raw.?);
+        if (self.raw) |raw| {
+            self.vt.encBarrier(raw);
+            if (self.recorder != null) {
+                self.staged_barrier = true;
+            }
+        }
+    }
+
+    fn flushRecordedCmd(self: *Encoder, grid: [3]u32, tg: [3]u32, use_threadgroups: bool) Error!void {
+        const graph = self.recorder orelse return;
+        const pso = self.staged_pso orelse return Error.EncoderBeginFailed;
+        const binding_start: u32 = @intCast(graph.bindings.items.len);
+        var binding_count: u8 = 0;
+        for (self.staged_slots, 0..) |s, idx| {
+            if (!s.active) continue;
+            graph.bindings.append(graph.allocator, .{
+                .slot = @intCast(idx),
+                .kind = s.kind,
+                .mtl_buf = s.mtl_buf,
+                .offset_or_len = s.offset_or_len,
+                .bytes_pool_off = s.bytes_pool_off,
+                .patch_id = s.patch_id,
+            }) catch return Error.OutOfMemory;
+            binding_count += 1;
+        }
+        graph.cmds.append(graph.allocator, .{
+            .pso = pso,
+            .binding_start = binding_start,
+            .binding_count = binding_count,
+            .barrier_before = self.staged_barrier,
+            .use_threadgroups = use_threadgroups,
+            .grid = grid,
+            .tg = tg,
+            .tgmem_len = self.staged_tgmem_len,
+            .tgmem_idx = self.staged_tgmem_idx,
+        }) catch return Error.OutOfMemory;
+
+        self.staged_barrier = false;
+        self.staged_tgmem_len = 0;
+        self.staged_slots = @splat(.{});
     }
 
     pub fn dispatchThreadgroups(
@@ -138,17 +251,12 @@ pub const Encoder = struct {
         grid_tg: [3]u32,
         tg_threads: [3]u32,
     ) Error!void {
-        const tg_total: u64 = @as(u64, tg_threads[0]) * @as(u64, tg_threads[1]) * @as(u64, tg_threads[2]);
+        const raw = self.raw orelse return Error.EncoderBeginFailed;
+        if (grid_tg[0] == 0 or grid_tg[1] == 0 or grid_tg[2] == 0) return Error.InvalidShape;
+        const tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
-        c.qs_encoder_dispatch_threadgroups(
-            self.raw.?,
-            grid_tg[0],
-            grid_tg[1],
-            grid_tg[2],
-            tg_threads[0],
-            tg_threads[1],
-            tg_threads[2],
-        );
+        self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);
+        try self.flushRecordedCmd(grid_tg, tg_threads, true);
         self.dispatch_count += 1;
     }
 
@@ -157,26 +265,22 @@ pub const Encoder = struct {
         grid_threads: [3]u32,
         tg_threads: [3]u32,
     ) Error!void {
+        const raw = self.raw orelse return Error.EncoderBeginFailed;
+        if (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0) return Error.InvalidShape;
         const cx = @min(tg_threads[0], grid_threads[0]);
         const cy = @min(tg_threads[1], grid_threads[1]);
         const cz = @min(tg_threads[2], grid_threads[2]);
-        const tg_total: u64 = @as(u64, cx) * @as(u64, cy) * @as(u64, cz);
+        const tg_total: u64 = @as(u64, cx) *| @as(u64, cy) *| @as(u64, cz);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
-        c.qs_encoder_dispatch_threads(
-            self.raw.?,
-            grid_threads[0],
-            grid_threads[1],
-            grid_threads[2],
-            tg_threads[0],
-            tg_threads[1],
-            tg_threads[2],
-        );
+        const clamped_tg = [3]u32{ cx, cy, cz };
+        self.vt.encLaunchThreads(raw, grid_threads, clamped_tg);
+        try self.flushRecordedCmd(grid_threads, clamped_tg, false);
         self.dispatch_count += 1;
     }
 
     pub fn end(self: *Encoder) void {
         if (self.raw) |raw| {
-            c.qs_encoder_end(raw);
+            self.vt.encEnd(raw);
             self.raw = null;
         }
     }

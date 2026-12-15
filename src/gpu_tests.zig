@@ -19,18 +19,19 @@ test "gpu: device info & Metal 4.0 NAX capability" {
     defer ctx.deinit();
 
     std.debug.print(
-        "\n[quicksilver] GPU: {s} | Metal {d}.{d} | unified={} | NAX={} | max_buf={d} GiB\n",
+        "\n[quicksilver] GPU: {s} | backend={s} | API {d}.{d} | unified={} | NAX={} | max_buf={d} GiB\n",
         .{
             ctx.dev.info.name(),
-            ctx.dev.info.metalMajor(),
-            ctx.dev.info.metalMinor(),
+            @tagName(ctx.dev.info.backend),
+            ctx.dev.info.apiMajor(),
+            ctx.dev.info.apiMinor(),
             ctx.dev.info.has_unified_memory,
-            ctx.dev.info.supports_nax,
-            ctx.dev.info.max_buffer_length / (1024 * 1024 * 1024),
+            ctx.dev.info.supportsNax(),
+            ctx.dev.info.max_buffer_bytes / (1024 * 1024 * 1024),
         },
     );
     try std.testing.expect(ctx.dev.info.has_unified_memory);
-    try std.testing.expect(ctx.dev.info.max_buffer_length >= 1024 * 1024 * 1024);
+    try std.testing.expect(ctx.dev.info.max_buffer_bytes >= 1024 * 1024 * 1024);
 }
 
 test "gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact" {
@@ -454,7 +455,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
 test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supports_nax) {
+    if (!ctx.dev.info.supportsNax()) {
         std.debug.print("[quicksilver] Skipping NAX MPP test (Metal 4.0 / Apple9+ unavailable)\n", .{});
         return;
     }
@@ -521,4 +522,80 @@ test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)"
             try std.testing.expectApproxEqAbs(exp, c_f[r * 32 + c_idx], 1e-3);
         }
     }
+}
+
+test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-capture" {
+    const m = qs.mlx;
+    const ext = qs.ext;
+
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const shape_tbl = [_]c_int{ 16, 64 };
+    var tbl_data: [16 * 64]u16 = undefined;
+    for (&tbl_data, 0..) |*v, i| v.* = ext.f32ToBf16(@as(f32, @floatFromInt((i % 19) + 1)) * 0.25);
+    const tbl = m.mlx_array_new_data(@ptrCast(&tbl_data), &shape_tbl, 2, .bfloat16);
+    defer _ = m.mlx_array_free(tbl);
+
+    const id_vals = [_]i32{ 3, 7, 1, 15 };
+    const shape_ids = [_]c_int{4};
+    const ids = m.mlx_array_new_data(@ptrCast(&id_vals), &shape_ids, 1, .int32);
+    defer _ = m.mlx_array_free(ids);
+
+    var w_data: [64]u16 = undefined;
+    for (&w_data) |*v| v.* = ext.f32ToBf16(1.0);
+    const shape_w = [_]c_int{64};
+    const w = m.mlx_array_new_data(@ptrCast(&w_data), &shape_w, 1, .bfloat16);
+    defer _ = m.mlx_array_free(w);
+
+    // Eager drop-in mlx_* call chain: take_axis -> fast_rms_norm -> add
+    var emb = m.mlx_array_new();
+    defer _ = m.mlx_array_free(emb);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&emb, tbl, ids, 0, s));
+
+    var normed = m.mlx_array_new();
+    defer _ = m.mlx_array_free(normed);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&normed, emb, w, 1e-6, s));
+
+    var doubled = m.mlx_array_new();
+    defer _ = m.mlx_array_free(doubled);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&doubled, normed, normed, s));
+
+    const n_ptr = m.mlx_array_data_bfloat16(normed).?;
+    const d_ptr = m.mlx_array_data_bfloat16(doubled).?;
+    for (0..4 * 64) |i| {
+        const nv = ext.bf16ToF32(n_ptr[i]);
+        const dv = ext.bf16ToF32(d_ptr[i]);
+        try std.testing.expectApproxEqAbs(nv * 2.0, dv, 0.05);
+    }
+
+    // Batched ext.Session + automatic ReplayGraph capture!
+    const ctx = try m.getContext();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+    var graph = ext.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    enc.attachRecorder(&graph);
+    var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &enc };
+    const prev = m.beginSession(&sess);
+    var s_emb = m.mlx_array_new();
+    var s_norm = m.mlx_array_new();
+    var s_out = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&s_emb, tbl, ids, 0, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&s_norm, s_emb, w, 1e-6, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&s_out, s_norm, s_norm, s));
+    m.endSession(prev);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try std.testing.expectEqual(@as(usize, 3), graph.cmdCount());
+    const so_ptr = m.mlx_array_data_bfloat16(s_out).?;
+    try std.testing.expectEqualSlices(u16, d_ptr[0 .. 4 * 64], so_ptr[0 .. 4 * 64]);
+
+    _ = m.mlx_array_free(s_emb);
+    _ = m.mlx_array_free(s_norm);
+    _ = m.mlx_array_free(s_out);
 }

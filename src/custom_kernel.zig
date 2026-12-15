@@ -1,13 +1,13 @@
-//! 100% MLX `metal_kernel`-compatible CustomKernel wrapper generator & direct Metal dispatcher.
+//! MLX `metal_kernel`-compatible CustomKernel wrapper generator & direct Metal dispatcher.
 //!
-//! Allows every existing TurboNAX (`.metal` + `mpp.metal` NAX) and `qwen4_hint8` custom kernel
-//! body to compile and execute directly on Quicksilver's `MTLComputeCommandEncoder` with ZERO
-//! MSL edits and ZERO MLX dependency.
+//! Allows existing TurboNAX (`.metal` + `mpp.metal` NAX) and `qwen4_hint8` custom kernel
+//! bodies to compile and execute directly on Quicksilver's `Encoder` with zero MSL edits.
 
 const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
+const ops_mod = @import("ops.zig");
 const Error = types.Error;
 const DType = types.DType;
 const MathMode = types.MathMode;
@@ -89,21 +89,43 @@ pub const GeneratedKernel = struct {
     }
 };
 
-fn containsConcat(haystack: []const u8, prefix: []const u8, suffix: []const u8) bool {
-    if (prefix.len + suffix.len > haystack.len) return false;
+fn isIdentChar(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_';
+}
+
+/// Identifier-bounded search for `needle` (prevents `threads_per_threadgroup` matching `dispatch_threads_per_threadgroup`).
+fn containsIdentifier(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |idx| {
+        const before_ok = (idx == 0) or !isIdentChar(haystack[idx - 1]);
+        const end = idx + needle.len;
+        const after_ok = (end == haystack.len) or !isIdentChar(haystack[end]);
+        if (before_ok and after_ok) return true;
+        pos = idx + 1;
+    }
+    return false;
+}
+
+/// Identifier-bounded search for `prefix ++ suffix` (prevents `x_shape` matching `aux_shape`).
+fn containsIdentConcat(haystack: []const u8, prefix: []const u8, suffix: []const u8) bool {
+    const total = prefix.len + suffix.len;
+    if (total == 0 or total > haystack.len) return false;
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, haystack, pos, prefix)) |idx| {
+        const before_ok = (idx == 0) or !isIdentChar(haystack[idx - 1]);
         const after = idx + prefix.len;
-        if (after + suffix.len <= haystack.len and std.mem.eql(u8, haystack[after .. after + suffix.len], suffix)) {
-            return true;
+        const end = after + suffix.len;
+        if (before_ok and end <= haystack.len and std.mem.eql(u8, haystack[after..end], suffix)) {
+            const after_ok = (end == haystack.len) or !isIdentChar(haystack[end]);
+            if (after_ok) return true;
         }
         pos = idx + 1;
     }
     return false;
 }
 
-/// Generate the exact standalone MSL source & mangled kernel entry point for a `KernelDesc`
-/// given concrete input/output tensors and template bindings.
+/// Generate standalone MSL source & mangled entry point for a `KernelDesc`.
 pub fn generateSource(
     allocator: std.mem.Allocator,
     desc: KernelDesc,
@@ -119,16 +141,16 @@ pub fn generateSource(
     errdefer allocator.free(shape_infos);
     for (desc.input_names, 0..) |iname, i| {
         shape_infos[i] = .{
-            .has_shape = containsConcat(desc.source, iname, "_shape"),
-            .has_strides = containsConcat(desc.source, iname, "_strides"),
-            .has_ndim = containsConcat(desc.source, iname, "_ndim"),
+            .has_shape = containsIdentConcat(desc.source, iname, "_shape"),
+            .has_strides = containsIdentConcat(desc.source, iname, "_strides"),
+            .has_ndim = containsIdentConcat(desc.source, iname, "_ndim"),
         };
     }
 
-    // Build deterministic mangled kernel name.
-    var name_buf: std.ArrayListUnmanaged(u8) = .{};
-    defer name_buf.deinit(allocator);
-    const nw = name_buf.writer(allocator);
+    // Build deterministic mangled kernel name using Zig 0.17.1 `std.Io.Writer.Allocating`.
+    var name_aw: std.Io.Writer.Allocating = .init(allocator);
+    defer name_aw.deinit();
+    const nw = &name_aw.writer;
     nw.print("qs_ck_{s}", .{desc.name}) catch return Error.OutOfMemory;
     for (template_args) |ta| {
         switch (ta.value) {
@@ -160,9 +182,9 @@ pub fn generateSource(
     }
 
     // Build full MSL source.
-    var src_buf: std.ArrayListUnmanaged(u8) = .{};
-    errdefer src_buf.deinit(allocator);
-    const sw = src_buf.writer(allocator);
+    var src_aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer src_aw.deinit();
+    const sw = &src_aw.writer;
 
     sw.writeAll(PRELUDE_MSL) catch return Error.OutOfMemory;
     sw.writeAll("\n") catch return Error.OutOfMemory;
@@ -171,9 +193,6 @@ pub fn generateSource(
         sw.writeAll("\n") catch return Error.OutOfMemory;
     }
 
-    // Emit template constants / typedefs directly inside a clean kernel wrapper.
-    // Using `using T = ...;` / `constexpr ...;` at file scope avoids Metal [[host_name]] quirks
-    // while keeping 100% identical semantics to MLX's `template <...>` instantiation!
     for (template_args) |ta| {
         switch (ta.value) {
             .int => |v| sw.print("constant constexpr int {s} = {d};\n", .{ ta.name, v }) catch return Error.OutOfMemory,
@@ -182,20 +201,19 @@ pub fn generateSource(
         }
     }
 
-    sw.print("[[kernel]] void {s}(\n", .{name_buf.items}) catch return Error.OutOfMemory;
+    const fn_name = name_aw.written();
+    sw.print("[[kernel]] void {s}(\n", .{fn_name}) catch return Error.OutOfMemory;
 
-    // Collect used Metal attributes.
     var used_attrs: [METAL_ATTRIBUTES.len]usize = undefined;
     var n_attrs: usize = 0;
     for (METAL_ATTRIBUTES, 0..) |attr, idx| {
-        if (std.mem.indexOf(u8, desc.source, attr.name) != null) {
+        if (containsIdentifier(desc.source, attr.name)) {
             used_attrs[n_attrs] = idx;
             n_attrs += 1;
         }
     }
 
     var buf_idx: u32 = 0;
-    // Inputs.
     for (inputs, 0..) |in_t, i| {
         const iname = desc.input_names[i];
         const loc = if (in_t.elemCount() < MAX_CONSTANT_ARRAY_SIZE) "constant" else "device";
@@ -224,7 +242,6 @@ pub fn generateSource(
         }
     }
 
-    // Outputs.
     for (outputs, 0..) |out_t, i| {
         const oname = desc.output_names[i];
         if (desc.atomic_outputs) {
@@ -252,7 +269,6 @@ pub fn generateSource(
         return Error.BufferSlotOverflow;
     }
 
-    // Attributes.
     for (used_attrs[0..n_attrs], 0..) |attr_idx, i| {
         const attr = METAL_ATTRIBUTES[attr_idx];
         sw.print("  {s} {s} [[{s}]]", .{ attr.msl_type, attr.name, attr.name }) catch return Error.OutOfMemory;
@@ -266,9 +282,9 @@ pub fn generateSource(
     sw.writeAll(desc.source) catch return Error.OutOfMemory;
     sw.writeAll("\n}\n") catch return Error.OutOfMemory;
 
-    const fn_name_z = allocator.dupeZ(u8, name_buf.items) catch return Error.OutOfMemory;
+    const fn_name_z = allocator.dupeZ(u8, fn_name) catch return Error.OutOfMemory;
     errdefer allocator.free(fn_name_z);
-    const source_owned = src_buf.toOwnedSlice(allocator) catch return Error.OutOfMemory;
+    const source_owned = src_aw.toOwnedSlice() catch return Error.OutOfMemory;
 
     return .{
         .fn_name_z = fn_name_z,
@@ -277,9 +293,9 @@ pub fn generateSource(
     };
 }
 
-/// Compile (with caching) and encode a `KernelDesc` directly onto `enc`.
-/// Uses `dispatchThreads` (exact MLX `CustomKernel` grid/threadgroup convention).
-pub fn dispatch(
+/// Compile (with caching) and encode a `KernelDesc` directly onto `enc`, optionally
+/// pre-filling outputs with `init_value` (matches MLX `set_init_value(c, val)`).
+pub fn dispatchWithInit(
     allocator: std.mem.Allocator,
     dev: Device,
     cache: *PipelineCache,
@@ -290,7 +306,15 @@ pub fn dispatch(
     template_args: []const TemplateBinding,
     grid_threads: [3]u32,
     tg_threads: [3]u32,
+    init_value: ?f32,
 ) Error!void {
+    if (init_value) |iv| {
+        for (outputs) |out_t| {
+            try ops_mod.fillAny(dev, cache, enc, out_t, iv);
+        }
+        enc.memoryBarrierBuffers();
+    }
+
     var gen = try generateSource(allocator, desc, inputs, outputs, template_args);
     defer gen.deinit(allocator);
 
@@ -323,4 +347,19 @@ pub fn dispatch(
     }
 
     try enc.dispatchThreads(grid_threads, tg_threads);
+}
+
+pub fn dispatch(
+    allocator: std.mem.Allocator,
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    desc: KernelDesc,
+    inputs: []const Tensor,
+    outputs: []const Tensor,
+    template_args: []const TemplateBinding,
+    grid_threads: [3]u32,
+    tg_threads: [3]u32,
+) Error!void {
+    return dispatchWithInit(allocator, dev, cache, enc, desc, inputs, outputs, template_args, grid_threads, tg_threads, null);
 }

@@ -43,13 +43,13 @@
   <line x1="424" y1="169" x2="494" y2="169" class="arrow" marker-end="url(#ah-blue)" />
 
   <!-- Step 2 -->
-  <rect x="502" y="106" width="396" height="126" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6" />
+  <rect x="502" y="106" width="456" height="126" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6" />
   <circle cx="530" cy="134" r="14" fill="#38bdf8" />
   <text x="525" y="140" class="step-num">2</text>
-  <text x="556" y="140" class="box-title">Open 1 Command Buffer + GPU Wait</text>
-  <text x="522" y="166" class="box-desc">ctx.beginCommandBuffer(unretained=true)</text>
+  <text x="556" y="140" class="box-title">Open Command Buffer, Wait &amp; Compute Encoder</text>
+  <text x="522" y="166" class="box-desc">cb = ctx.beginCommandBuffer(true) // unretained</text>
   <text x="522" y="186" class="box-desc">Optional: cb.waitSharedEvent(ev, v) on GPU</text>
-  <text x="522" y="210" class="box-sub">Zero CPU stall waiting for prior MLX work</text>
+  <text x="522" y="210" class="box-sub">enc = cb.beginCompute()  |  0 CPU stall</text>
 
   <!-- Branch arrows from Step 2 to Step 3 (Cold) and Step 4 (Steady State) -->
   <path d="M 700 232 L 700 264 L 340 264 L 340 292" class="arrow-cold" marker-end="url(#ah-amber)" />
@@ -62,21 +62,21 @@
   <rect x="44" y="298" width="592" height="146" rx="10" fill="#272010" stroke="#f59e0b" stroke-width="1.6" />
   <circle cx="72" cy="326" r="14" fill="#f59e0b" />
   <text x="67" y="332" class="step-num">3</text>
-  <text x="98" y="332" class="box-title">Cold First Step: Compile PSOs &amp; Record ReplayGraph</text>
-  <text x="64" y="358" class="box-desc">Run model layer loop once against static Arena scratch tensors.</text>
-  <text x="64" y="380" class="box-desc">Compile missing MSL/NAX shaders into thread-safe PipelineCache.</text>
-  <text x="64" y="402" class="box-desc">Record every DispatchCmd (PSO, static slots, patch IDs) in ReplayGraph.</text>
-  <text x="64" y="426" class="box-sub">CustomKernel compiles TurboNAX &amp; plugin MSL verbatim</text>
+  <text x="98" y="332" class="box-title">Cold First Step: Execute &amp; Auto-Record ReplayGraph</text>
+  <text x="64" y="358" class="box-desc">Attach enc.attachRecorder(&amp;graph) and run layer loop against Arena.</text>
+  <text x="64" y="380" class="box-desc">Compile missing shaders into PipelineCache &amp; encode Step 1 onto GPU.</text>
+  <text x="64" y="402" class="box-desc">Auto-append each DispatchCmd (PSO, static Arena offsets, patch IDs).</text>
+  <text x="64" y="426" class="box-sub">Step 1 executes live AND records ReplayGraph in one pass</text>
 
   <!-- Step 4 (Warm Path) -->
   <rect x="764" y="298" width="592" height="146" rx="10" fill="#06281e" stroke="#34d399" stroke-width="2.0" />
   <circle cx="792" cy="326" r="14" fill="#34d399" />
   <text x="787" y="332" class="step-num">4</text>
   <text x="818" y="332" class="box-title">Repeat Steps: Zero-Allocation ReplayGraph Encoding</text>
-  <text x="784" y="358" class="box-desc">Skip the model layer loop and MLX DAG construction completely.</text>
+  <text x="784" y="358" class="box-desc">Skip the model layer loop and Arena bump allocation completely.</text>
   <text x="784" y="380" class="box-desc">Call graph.replay(&amp;enc, patch_tensors) over flat DispatchCmd slice.</text>
-  <text x="784" y="402" class="box-desc">Patch only dynamic I/O slots; reuse exact static Arena GPU pages.</text>
-  <text x="784" y="426" class="box-sub">0 heap allocs  |  0 graph walk  |  slot &lt; 31 asserted</text>
+  <text x="784" y="402" class="box-desc">Patch dynamic I/O slots; reuse fixed static Arena GPU offsets.</text>
+  <text x="784" y="426" class="box-sub">0 heap allocs  |  0 graph walk  |  slot &lt; 31 checked</text>
 
   <!-- Merge arrows from Step 3 & Step 4 to Step 5 -->
   <path d="M 340 444 L 340 476 L 540 476 L 540 502" class="arrow-cold" marker-end="url(#ah-amber)" />
@@ -103,7 +103,7 @@
   <text x="758" y="568" class="box-desc">Standalone engine: read token IDs/logits via tensor.hostSlice(...).</text>
   <text x="758" y="590" class="box-desc">Stock mlx-serve plugin: hand buffer back via mlx_array_new_data_managed_payload.</text>
   <text x="758" y="612" class="box-desc">Reset scratch Arena pointer (arena.reset()) for next decode round.</text>
-  <text x="758" y="636" class="box-sub">Bit-for-bit deterministic output  |  0-ULP verified</text>
+  <text x="758" y="636" class="box-sub">Bit-for-bit deterministic design  |  0-ULP target (GPU test queued)</text>
 
   <!-- Footer legend -->
   <text x="44" y="692" class="box-sub" fill="#94a3b8">Legend:   Amber dashed = cold first-hit capture (once per shape)   |   Green solid = steady-state zero-alloc fast path</text>

@@ -36,7 +36,10 @@ kernel void qs_embed_take_bf16(
 
     const device bfloat16_t* src = table + size_t(uid) * size_t(p.H) + h_base;
     const uint copies = p.tile_copies;
-    if (h_base + 8u <= p.H && (p.H & 7u) == 0u) {
+    const bool aligned16 = (h_base + 8u <= p.H) && ((p.H & 7u) == 0u) &&
+                           ((reinterpret_cast<ulong>(table) & 15ul) == 0ul) &&
+                           ((reinterpret_cast<ulong>(out) & 15ul) == 0ul);
+    if (aligned16) {
         const uint4 v = *(const device uint4*)src;
         for (uint c = 0; c < copies; ++c) {
             device bfloat16_t* dst = out + (size_t(m) * size_t(copies) + size_t(c)) * size_t(p.H) + h_base;
@@ -348,7 +351,10 @@ kernel void qs_strided_slice_copy_bf16(
 
     const device bfloat16_t* sp = src + size_t(in_row) * size_t(p.H) + h_base;
     device bfloat16_t* dp = dst + size_t(out_row) * size_t(p.H) + h_base;
-    if (h_base + 8u <= p.H && (p.H & 7u) == 0u) {
+    const bool aligned16 = (h_base + 8u <= p.H) && ((p.H & 7u) == 0u) &&
+                           ((reinterpret_cast<ulong>(sp) & 15ul) == 0ul) &&
+                           ((reinterpret_cast<ulong>(dp) & 15ul) == 0ul);
+    if (aligned16) {
         *(device uint4*)dp = *(const device uint4*)sp;
     } else {
         for (uint k = 0; k < 8u && h_base + k < p.H; ++k) dp[k] = sp[k];
@@ -454,6 +460,112 @@ kernel void qs_fill_u32(
     out[tid] = p.val_u;
 }
 
+kernel void qs_fill_f32(
+    device float* out        [[buffer(0)]],
+    constant QsElemParams& p [[buffer(1)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    out[tid] = p.val_f;
+}
+
+kernel void qs_cast_bf16_to_f32(
+    const device bfloat16_t* src [[buffer(0)]],
+    device float* dst            [[buffer(1)]],
+    constant QsElemParams& p     [[buffer(2)]],
+    uint tid                     [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    dst[tid] = float(src[tid]);
+}
+
+kernel void qs_cast_f32_to_bf16(
+    const device float* src  [[buffer(0)]],
+    device bfloat16_t* dst   [[buffer(1)]],
+    constant QsElemParams& p [[buffer(2)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    dst[tid] = bfloat16_t(src[tid]);
+}
+
+kernel void qs_sigmoid_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsElemParams& p     [[buffer(2)]],
+    uint tid                     [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    const float v = float(src[tid]);
+    dst[tid] = bfloat16_t(1.0f / (1.0f + metal::exp(-v)));
+}
+
+kernel void qs_sigmoid_f32(
+    const device float* src  [[buffer(0)]],
+    device float* dst        [[buffer(1)]],
+    constant QsElemParams& p [[buffer(2)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    dst[tid] = 1.0f / (1.0f + metal::exp(-src[tid]));
+}
+
+struct QsTileParams {
+    uint outer;
+    uint inner;
+    uint reps;
+    uint _pad;
+};
+
+kernel void qs_tile_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsTileParams& p     [[buffer(2)]],
+    uint tid                     [[thread_position_in_grid]]) {
+    const uint total = p.outer * p.reps * p.inner;
+    if (tid >= total) return;
+    const uint in_idx = tid % p.inner;
+    const uint rem = tid / p.inner;
+    const uint o = rem / p.reps;
+    dst[tid] = src[size_t(o) * size_t(p.inner) + size_t(in_idx)];
+}
+
+struct QsStridedCopyParams {
+    uint total;
+    uint ndim;
+    int shape[8];
+    int64_t strides[8];
+};
+
+kernel void qs_copy_strided_bf16(
+    const device bfloat16_t* src       [[buffer(0)]],
+    device bfloat16_t* dst             [[buffer(1)]],
+    constant QsStridedCopyParams& p    [[buffer(2)]],
+    uint tid                           [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    uint rem = tid;
+    int64_t off = 0;
+    for (int d = int(p.ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        off += int64_t(idx) * p.strides[d];
+    }
+    dst[tid] = src[off];
+}
+
+kernel void qs_copy_strided_f32(
+    const device float* src            [[buffer(0)]],
+    device float* dst                  [[buffer(1)]],
+    constant QsStridedCopyParams& p    [[buffer(2)]],
+    uint tid                           [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    uint rem = tid;
+    int64_t off = 0;
+    for (int d = int(p.ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        off += int64_t(idx) * p.strides[d];
+    }
+    dst[tid] = src[off];
+}
+
 // ---------------------------------------------------------------------------
 // 8. Deterministic Dense GQA SDPA (`qs_dense_sdpa_bf16`)
 //    Supports Q [B, HQ, SQ, D], K/V [B, HKV, SK, D] (D <= 256), causal or full.
@@ -488,7 +600,9 @@ kernel void qs_dense_sdpa_bf16(
     const uint gqa = p.HQ / p.HKV;
     const uint hkv = hq / gqa;
     const uint D = p.D;
-    const uint max_k = (p.is_causal != 0u) ? min(p.SK, p.causal_offset + sq + 1u) : p.SK;
+    const uint max_k = (p.is_causal != 0u)
+        ? uint(min(ulong(p.SK), ulong(p.causal_offset) + ulong(sq) + 1ul))
+        : p.SK;
 
     const device bfloat16_t* q_ptr = Q + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
     const device bfloat16_t* k_base = K + ((size_t(b) * p.HKV + hkv) * p.SK * D);
@@ -505,7 +619,7 @@ kernel void qs_dense_sdpa_bf16(
         acc[i] = 0.0f;
     }
 
-    float m_max = -INFINITY;
+    float m_max = 0.0f;
     float l_sum = 0.0f;
 
     for (uint k = 0; k < max_k; ++k) {
@@ -519,8 +633,8 @@ kernel void qs_dense_sdpa_bf16(
         }
         dot = simd_sum(dot) * p.scale;
 
-        const float m_new = metal::max(m_max, dot);
-        const float alpha = (m_max == -INFINITY) ? 0.0f : metal::exp(m_max - m_new);
+        const float m_new = (k == 0u) ? dot : metal::max(m_max, dot);
+        const float alpha = (k == 0u) ? 0.0f : metal::exp(m_max - m_new);
         const float w_k = metal::exp(dot - m_new);
         l_sum = l_sum * alpha + w_k;
         for (uint i = 0; i < n_elem; ++i) {

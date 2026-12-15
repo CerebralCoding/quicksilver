@@ -1,11 +1,17 @@
-//! Quicksilver — Standalone Zig + Public Apple Metal GPU Compute Runtime.
+//! Quicksilver — Standalone Multi-Backend Zig GPU Compute Runtime for LLM Inference.
 //!
-//! Zero MLX dependency. Provides direct `MTLComputeCommandEncoder` dispatch, static bump-pointer
-//! scratch `Arena`, 16 KB zero-copy `WrapCache`, `ReplayGraph`, Metal 4.0 / NAX MPP compilation,
-//! `CustomKernel` (100% MLX `metal_kernel` MSL compatible), and foundation `ops`.
+//! Zero MLX dependency. High-level backend-agnostic API (`Context`, `Device`, `Stream`, `Buffer`,
+//! `Arena`, `Tensor`, `Event`, `Encoder`, `ReplayGraph`, `CustomKernel`, `ops`) backed by a
+//! pluggable Hardware Abstraction Layer (`backend/backend.zig`):
+//!   - Apple Metal 3.2 / 4.0 (NAX MPP) — production backend
+//!   - NVIDIA CUDA (NVRTC / Tensor Cores / CUDA Graphs) — portable VTable contract
+//!   - AMD ROCm / HIP (hipRTC / MFMA / HIP Graphs) — portable VTable contract
 
 const std = @import("std");
 
+pub const backend = @import("backend/backend.zig");
+pub const ext = @import("ext/root.zig");
+pub const mlx = @import("mlx_compat/mlx.zig");
 pub const types = @import("types.zig");
 pub const device = @import("device.zig");
 pub const buffer = @import("buffer.zig");
@@ -15,13 +21,21 @@ pub const custom_kernel = @import("custom_kernel.zig");
 pub const ops = @import("ops.zig");
 pub const replay = @import("replay.zig");
 
+pub const BackendKind = backend.BackendKind;
+pub const MatrixAccel = backend.MatrixAccel;
+pub const MemoryDomain = backend.MemoryDomain;
+pub const KernelLanguage = backend.KernelLanguage;
+pub const KernelBundle = backend.KernelBundle;
+
 pub const Error = types.Error;
 pub const DType = types.DType;
 pub const MathMode = types.MathMode;
 pub const Tensor = types.Tensor;
 pub const Device = device.Device;
 pub const DeviceInfo = device.DeviceInfo;
+pub const Stream = device.Stream;
 pub const Queue = device.Queue;
+pub const Event = device.Event;
 pub const SharedEvent = device.SharedEvent;
 pub const Pipeline = device.Pipeline;
 pub const PipelineCache = device.PipelineCache;
@@ -38,24 +52,28 @@ pub const lastError = device.lastError;
 pub const f32ToBf16 = types.f32ToBf16;
 pub const bf16ToF32 = types.bf16ToF32;
 
-/// Convenience runtime context bundling `Device`, `Queue`, `PipelineCache`, and `WrapCache`.
+/// Convenience runtime context bundling `Device`, `Stream` (`Queue`), `PipelineCache`, and `WrapCache`.
 pub const Context = struct {
     allocator: std.mem.Allocator,
     dev: Device,
-    queue: Queue,
+    queue: Stream,
     pipelines: PipelineCache,
     wraps: WrapCache,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
-        var dev = try Device.initDefault();
+        return initBackend(allocator, backend.defaultVTable().kind);
+    }
+
+    pub fn initBackend(allocator: std.mem.Allocator, kind: BackendKind) Error!Context {
+        var dev = try Device.initBackend(kind);
         errdefer dev.deinit();
-        const queue = try dev.createQueue();
+        const stream = try dev.createStream();
         return .{
             .allocator = allocator,
             .dev = dev,
-            .queue = queue,
+            .queue = stream,
             .pipelines = PipelineCache.init(allocator),
-            .wraps = WrapCache.init(allocator),
+            .wraps = WrapCache.initWithVTable(allocator, dev.vt),
         };
     }
 

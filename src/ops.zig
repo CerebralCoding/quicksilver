@@ -1,17 +1,17 @@
-//! High-level Zig wrappers over `src/metal/qs_ops.metal` foundation kernels.
-//! Replaces all remaining stock MLX compute ops cleanly and deterministically.
+//! High-level backend-agnostic Zig wrappers over Quicksilver foundation compute kernels.
+//! Dispatches through `KernelBundle` (Apple Metal `qs_ops.metal` today; pluggable CUDA/HIP/RDNA).
 
 const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const Error = types.Error;
-const DType = types.DType;
 const Tensor = types.Tensor;
 const Device = device.Device;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
+const KernelBundle = device.KernelBundle;
 
 pub const OPS_MSL = @embedFile("metal/qs_ops.metal");
 
@@ -59,6 +59,20 @@ const QsElemParams = extern struct {
     val_u: u32,
 };
 
+const QsTileParams = extern struct {
+    outer: u32,
+    inner: u32,
+    reps: u32,
+    _pad: u32 = 0,
+};
+
+const QsStridedCopyParams = extern struct {
+    total: u32,
+    ndim: u32,
+    shape: [8]i32,
+    strides: [8]i64,
+};
+
 const QsSdpaParams = extern struct {
     B: u32,
     HQ: u32,
@@ -73,7 +87,12 @@ const QsSdpaParams = extern struct {
 };
 
 fn getOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    return cache.getOrCompile(dev, OPS_MSL, fn_name_z, .fast);
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = OPS_MSL,
+        .math_mode = .fast,
+    };
+    return cache.getOrCompileBundle(dev, bundle);
 }
 
 inline fn ceilDiv(a: u32, b: u32) u32 {
@@ -81,7 +100,6 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
 }
 
 /// Embedding gather (`table [V, H]`, `ids [M] i32` -> `out [M, tile_copies * H]`).
-/// Set `tile_copies = 1` for plain `take_axis`, or `tile_copies = 4` for Qwen4 Seg-0 `take + tile`.
 pub fn embedTakeTile(
     dev: Device,
     cache: *PipelineCache,
@@ -92,10 +110,14 @@ pub fn embedTakeTile(
     tile_copies: u32,
 ) Error!void {
     if (table.ndim != 2 or tile_copies == 0) return Error.InvalidShape;
+    if (ids.dtype != .int32 or out.dtype != table.dtype) return Error.InvalidDType;
     const V: u32 = @intCast(table.shape[0]);
     const H: u32 = @intCast(table.shape[1]);
     const M: u32 = @intCast(ids.elemCount());
+    if (V == 0) return Error.InvalidShape;
     if (M == 0 or H == 0) return;
+    const expected_out = std.math.mul(usize, @as(usize, M), std.math.mul(usize, @as(usize, tile_copies), @as(usize, H)) catch return Error.InvalidShape) catch return Error.InvalidShape;
+    if (out.elemCount() < expected_out) return Error.InvalidShape;
 
     const params: QsEmbedParams = .{ .M = M, .H = H, .V = V, .tile_copies = tile_copies };
     switch (table.dtype) {
@@ -144,9 +166,15 @@ pub fn rmsNorm(
     eps: f32,
 ) Error!void {
     if (x.ndim == 0) return Error.InvalidShape;
+    if (out.dtype != x.dtype) return Error.InvalidDType;
     const H: u32 = @intCast(x.shape[x.ndim - 1]);
     if (H == 0) return Error.InvalidShape;
+    if (weight) |w| {
+        if (w.dtype != x.dtype) return Error.InvalidDType;
+        if (w.elemCount() < H) return Error.InvalidShape;
+    }
     const M: u32 = @intCast(x.elemCount() / H);
+    if (out.elemCount() < x.elemCount()) return Error.InvalidShape;
     if (M == 0) return;
 
     const params: QsRmsNormParams = .{
@@ -169,7 +197,7 @@ pub fn rmsNorm(
     try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 256, 1, 1 });
 }
 
-/// Deterministic BF16 matmul `Y[M, N] = X[M, K] @ W[N, K]^T` (`transpose_b = true`).
+/// Deterministic BF16 matmul `Y[M, N] = X[M, K] @ W[N, K]^T`.
 pub fn bf16GemmNt(
     dev: Device,
     cache: *PipelineCache,
@@ -180,10 +208,15 @@ pub fn bf16GemmNt(
 ) Error!void {
     if (x.dtype != .bfloat16 or w_nk.dtype != .bfloat16 or y.dtype != .bfloat16) return Error.InvalidDType;
     if (x.ndim < 2 or w_nk.ndim != 2) return Error.InvalidShape;
-    const K: u32 = @intCast(w_nk.shape[1]);
     const N: u32 = @intCast(w_nk.shape[0]);
+    const K: u32 = @intCast(w_nk.shape[1]);
+    if (K == 0) return Error.InvalidShape;
+    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
+    if (N == 0) return;
     const M: u32 = @intCast(x.elemCount() / K);
-    if (M == 0 or N == 0 or K == 0) return;
+    if (M == 0) return;
+    const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
+    if (y.elemCount() < expected_y) return Error.InvalidShape;
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
     const pso = try getOpPso(dev, cache, "qs_bf16_gemm_nt");
@@ -195,7 +228,7 @@ pub fn bf16GemmNt(
     try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
-/// Deterministic BF16 matmul `Y[M, N] = X[M, K] @ W[K, N]` (`transpose_b = false`).
+/// Deterministic BF16 matmul `Y[M, N] = X[M, K] @ W[K, N]`.
 pub fn bf16GemmNn(
     dev: Device,
     cache: *PipelineCache,
@@ -208,8 +241,13 @@ pub fn bf16GemmNn(
     if (x.ndim < 2 or w_kn.ndim != 2) return Error.InvalidShape;
     const K: u32 = @intCast(w_kn.shape[0]);
     const N: u32 = @intCast(w_kn.shape[1]);
+    if (K == 0) return Error.InvalidShape;
+    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
+    if (N == 0) return;
     const M: u32 = @intCast(x.elemCount() / K);
-    if (M == 0 or N == 0 or K == 0) return;
+    if (M == 0) return;
+    const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
+    if (y.elemCount() < expected_y) return Error.InvalidShape;
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
     const pso = try getOpPso(dev, cache, "qs_bf16_gemm_nn");
@@ -232,13 +270,22 @@ pub fn q4G64Gemm(
     biases: Tensor,
     y: Tensor,
 ) Error!void {
-    if (x.dtype != .bfloat16 or y.dtype != .bfloat16 or w_q.dtype != .uint32) return Error.InvalidDType;
-    if (w_q.ndim != 2) return Error.InvalidShape;
+    if (x.dtype != .bfloat16 or y.dtype != .bfloat16 or w_q.dtype != .uint32 or
+        scales.dtype != .bfloat16 or biases.dtype != .bfloat16) return Error.InvalidDType;
+    if (x.ndim < 2 or w_q.ndim != 2) return Error.InvalidShape;
     const N: u32 = @intCast(w_q.shape[0]);
     const K: u32 = @as(u32, @intCast(w_q.shape[1])) * 8;
     if (K == 0 or (K % 64) != 0) return Error.InvalidShape;
+    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
+    if (N == 0) return;
     const M: u32 = @intCast(x.elemCount() / K);
-    if (M == 0 or N == 0) return;
+    if (M == 0) return;
+    const ng64: usize = @as(usize, K) / 64;
+    const expected_sb = std.math.mul(usize, @as(usize, N), ng64) catch return Error.InvalidShape;
+    const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
+    if (scales.elemCount() < expected_sb or biases.elemCount() < expected_sb or y.elemCount() < expected_y) {
+        return Error.InvalidShape;
+    }
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
     const pso = try getOpPso(dev, cache, "qs_q4_g64_gemm_bf16");
@@ -265,7 +312,13 @@ pub fn stridedSliceCopyBf16(
     E_d: u32,
     H: u32,
 ) Error!void {
+    if (src.dtype != .bfloat16 or dst.dtype != .bfloat16) return Error.InvalidDType;
+    if (q_start > Q or E_d > Q - q_start) return Error.InvalidShape;
     if (B == 0 or E_d == 0 or H == 0) return;
+    const out_rows = std.math.mul(u32, B, E_d) catch return Error.InvalidShape;
+    const need_src = std.math.mul(usize, @as(usize, B), std.math.mul(usize, @as(usize, Q), @as(usize, H)) catch return Error.InvalidShape) catch return Error.InvalidShape;
+    const need_dst = std.math.mul(usize, @as(usize, out_rows), @as(usize, H)) catch return Error.InvalidShape;
+    if (src.elemCount() < need_src or dst.elemCount() < need_dst) return Error.InvalidShape;
     const params: QsSliceCopyParams = .{ .B = B, .Q = Q, .q_start = q_start, .E_d = E_d, .H = H };
     const pso = try getOpPso(dev, cache, "qs_strided_slice_copy_bf16");
     enc.setPipeline(pso);
@@ -273,7 +326,7 @@ pub fn stridedSliceCopyBf16(
     try enc.setTensor(dst, 1);
     try enc.setValue(QsSliceCopyParams, &params, 2);
     const h_vecs = ceilDiv(H, 8);
-    try enc.dispatchThreads(.{ h_vecs, B * E_d, 1 }, .{ @min(h_vecs, 256), 1, 1 });
+    try enc.dispatchThreads(.{ h_vecs, out_rows, 1 }, .{ @min(h_vecs, 256), 1, 1 });
 }
 
 /// Generic 2-input concatenation along any axis: `[outer, a_dim, inner]` + `[outer, b_dim, inner]`.
@@ -289,8 +342,13 @@ pub fn concatAxis2(
     b_dim: u32,
     inner: u32,
 ) Error!void {
-    const total = outer * (a_dim + b_dim) * inner;
+    if (b.dtype != a.dtype or out.dtype != a.dtype) return Error.InvalidDType;
+    const sum_dim = std.math.add(u32, a_dim, b_dim) catch return Error.InvalidShape;
+    const total = std.math.mul(u32, outer, std.math.mul(u32, sum_dim, inner) catch return Error.InvalidShape) catch return Error.InvalidShape;
     if (total == 0) return;
+    const need_a = std.math.mul(usize, @as(usize, outer), std.math.mul(usize, @as(usize, a_dim), @as(usize, inner)) catch return Error.InvalidShape) catch return Error.InvalidShape;
+    const need_b = std.math.mul(usize, @as(usize, outer), std.math.mul(usize, @as(usize, b_dim), @as(usize, inner)) catch return Error.InvalidShape) catch return Error.InvalidShape;
+    if (a.elemCount() < need_a or b.elemCount() < need_b or out.elemCount() < total) return Error.InvalidShape;
     const params: QsConcatParams = .{ .outer = outer, .a_dim = a_dim, .b_dim = b_dim, .inner = inner };
     const fn_name: [:0]const u8 = switch (a.dtype) {
         .bfloat16 => "qs_concat2_bf16",
@@ -315,7 +373,9 @@ pub fn elemwiseBf16(
     out: Tensor,
     op: enum(u32) { add = 0, mul = 1, silu_mul = 2 },
 ) Error!void {
+    if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
     const count: u32 = @intCast(a.elemCount());
+    if (b.elemCount() != count or out.elemCount() != count) return Error.InvalidShape;
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = @intFromEnum(op), .val_f = 0, .val_u = 0 };
     const pso = try getOpPso(dev, cache, "qs_elemwise_bf16");
@@ -334,6 +394,7 @@ pub fn fillBf16(
     out: Tensor,
     value: f32,
 ) Error!void {
+    if (out.dtype != .bfloat16) return Error.InvalidDType;
     const count: u32 = @intCast(out.elemCount());
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = 0 };
@@ -342,6 +403,160 @@ pub fn fillBf16(
     try enc.setTensor(out, 0);
     try enc.setValue(QsElemParams, &params, 1);
     try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+}
+
+pub fn fillU32(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    out: Tensor,
+    value: u32,
+) Error!void {
+    if (out.dtype != .uint32 and out.dtype != .int32) return Error.InvalidDType;
+    const count: u32 = @intCast(out.elemCount());
+    if (count == 0) return;
+    const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = value };
+    const pso = try getOpPso(dev, cache, "qs_fill_u32");
+    enc.setPipeline(pso);
+    try enc.setTensor(out, 0);
+    try enc.setValue(QsElemParams, &params, 1);
+    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+}
+
+pub fn fillF32(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    out: Tensor,
+    value: f32,
+) Error!void {
+    if (out.dtype != .float32) return Error.InvalidDType;
+    const count: u32 = @intCast(out.elemCount());
+    if (count == 0) return;
+    const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = 0 };
+    const pso = try getOpPso(dev, cache, "qs_fill_f32");
+    enc.setPipeline(pso);
+    try enc.setTensor(out, 0);
+    try enc.setValue(QsElemParams, &params, 1);
+    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+}
+
+pub fn fillAny(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    out: Tensor,
+    value: f32,
+) Error!void {
+    return switch (out.dtype) {
+        .bfloat16 => fillBf16(dev, cache, enc, out, value),
+        .float32 => fillF32(dev, cache, enc, out, value),
+        .uint32, .int32 => fillU32(dev, cache, enc, out, @bitCast(@as(i32, @intFromFloat(value)))),
+        else => Error.InvalidDType,
+    };
+}
+
+pub fn cast(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    const count: u32 = @intCast(src.elemCount());
+    if (dst.elemCount() != count) return Error.InvalidShape;
+    if (count == 0) return;
+    const fn_name: [:0]const u8 = if (src.dtype == .bfloat16 and dst.dtype == .float32)
+        "qs_cast_bf16_to_f32"
+    else if (src.dtype == .float32 and dst.dtype == .bfloat16)
+        "qs_cast_f32_to_bf16"
+    else
+        return Error.InvalidDType;
+    const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
+    const pso = try getOpPso(dev, cache, fn_name);
+    enc.setPipeline(pso);
+    try enc.setTensor(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsElemParams, &params, 2);
+    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+}
+
+pub fn sigmoid(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    if (src.dtype != dst.dtype) return Error.InvalidDType;
+    const count: u32 = @intCast(src.elemCount());
+    if (dst.elemCount() != count) return Error.InvalidShape;
+    if (count == 0) return;
+    const fn_name: [:0]const u8 = switch (src.dtype) {
+        .bfloat16 => "qs_sigmoid_bf16",
+        .float32 => "qs_sigmoid_f32",
+        else => return Error.InvalidDType,
+    };
+    const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
+    const pso = try getOpPso(dev, cache, fn_name);
+    enc.setPipeline(pso);
+    try enc.setTensor(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsElemParams, &params, 2);
+    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+}
+
+pub fn tileBf16(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    outer: u32,
+    inner: u32,
+    reps: u32,
+) Error!void {
+    if (src.dtype != .bfloat16 or dst.dtype != .bfloat16) return Error.InvalidDType;
+    const total = outer * reps * inner;
+    if (total == 0) return;
+    const params: QsTileParams = .{ .outer = outer, .inner = inner, .reps = reps };
+    const pso = try getOpPso(dev, cache, "qs_tile_bf16");
+    enc.setPipeline(pso);
+    try enc.setTensor(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsTileParams, &params, 2);
+    try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+}
+
+pub fn copyStrided(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    if (src.dtype != dst.dtype) return Error.InvalidDType;
+    if (src.ndim == 0 or src.ndim > 8) return Error.InvalidShape;
+    const total: u32 = @intCast(src.elemCount());
+    if (dst.elemCount() != total) return Error.InvalidShape;
+    if (total == 0) return;
+    const fn_name: [:0]const u8 = switch (src.dtype) {
+        .bfloat16 => "qs_copy_strided_bf16",
+        .float32 => "qs_copy_strided_f32",
+        else => return Error.InvalidDType,
+    };
+    const params: QsStridedCopyParams = .{
+        .total = total,
+        .ndim = src.ndim,
+        .shape = src.shape,
+        .strides = src.strides,
+    };
+    const pso = try getOpPso(dev, cache, fn_name);
+    enc.setPipeline(pso);
+    try enc.setTensor(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsStridedCopyParams, &params, 2);
+    try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
 /// Deterministic dense GQA SDPA (`Q [B, HQ, SQ, D]`, `K/V [B, HKV, SK, D]`, `D <= 256`).
@@ -357,7 +572,10 @@ pub fn denseSdpaBf16(
     is_causal: bool,
     causal_offset: u32,
 ) Error!void {
-    if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4) return Error.InvalidShape;
+    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16) {
+        return Error.InvalidDType;
+    }
+    if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4) return Error.InvalidShape;
     const B: u32 = @intCast(q.shape[0]);
     const HQ: u32 = @intCast(q.shape[1]);
     const SQ: u32 = @intCast(q.shape[2]);
@@ -365,6 +583,14 @@ pub fn denseSdpaBf16(
     const HKV: u32 = @intCast(k.shape[1]);
     const SK: u32 = @intCast(k.shape[2]);
     if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
+    if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
+    if (v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1] or v.shape[2] != k.shape[2] or v.shape[3] != k.shape[3]) {
+        return Error.InvalidShape;
+    }
+    if (out.shape[0] != q.shape[0] or out.shape[1] != q.shape[1] or out.shape[2] != q.shape[2] or out.shape[3] != q.shape[3]) {
+        return Error.InvalidShape;
+    }
+    if (B == 0 or HQ == 0 or SQ == 0 or SK == 0) return;
 
     const params: QsSdpaParams = .{
         .B = B,

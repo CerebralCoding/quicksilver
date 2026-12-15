@@ -1,159 +1,162 @@
-//! Quicksilver Device, Queue, SharedEvent, and thread-safe PipelineCache over public Apple Metal.
+//! Quicksilver Backend-Agnostic Device, Stream (Queue), Event (SharedEvent), and PipelineCache.
+//! Routes 100% of GPU calls through `backend.VTable` (Apple Metal today; pluggable CUDA & ROCm/HIP).
 
 const std = @import("std");
 const types = @import("types.zig");
+const hal = @import("backend/backend.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
-pub const c = @cImport({
-    @cInclude("qs_metal.h");
-});
-
-pub const DeviceInfo = struct {
-    name_buf: [128]u8 = @splat(0),
-    name_len: usize = 0,
-    max_buffer_length: u64 = 0,
-    max_recommended_working_set_size: u64 = 0,
-    max_threadgroup_memory_length: u32 = 0,
-    max_threads_per_threadgroup: u32 = 0,
-    language_version: u32 = 0,
-    has_unified_memory: bool = false,
-    supports_nax: bool = false,
-
-    pub fn name(self: *const DeviceInfo) []const u8 {
-        return self.name_buf[0..self.name_len];
-    }
-
-    pub fn metalMajor(self: DeviceInfo) u16 {
-        return @intCast(self.language_version >> 16);
-    }
-
-    pub fn metalMinor(self: DeviceInfo) u16 {
-        return @intCast(self.language_version & 0xffff);
-    }
-};
+pub const BackendKind = hal.BackendKind;
+pub const MatrixAccel = hal.MatrixAccel;
+pub const MemoryDomain = hal.MemoryDomain;
+pub const KernelLanguage = hal.KernelLanguage;
+pub const KernelBundle = hal.KernelBundle;
+pub const DeviceInfo = hal.DeviceInfo;
 
 pub fn lastError() []const u8 {
-    const ptr = c.qs_metal_last_error();
-    if (ptr == null) return "";
-    return std.mem.span(ptr);
+    return hal.defaultVTable().lastError();
+}
+
+pub fn lastErrorFor(vt: *const hal.VTable) []const u8 {
+    return vt.lastError();
 }
 
 pub const Device = struct {
+    vt: *const hal.VTable,
     raw: *anyopaque,
     info: DeviceInfo,
 
     pub fn initDefault() Error!Device {
-        const raw = c.qs_device_default() orelse return Error.NoMetalDevice;
-        var raw_info: c.QsDeviceInfo = undefined;
-        if (c.qs_device_info(raw, &raw_info) != 0) {
-            c.qs_device_release(raw);
-            return Error.DeviceInfoFailed;
-        }
-        var info: DeviceInfo = .{
-            .max_buffer_length = raw_info.max_buffer_length,
-            .max_recommended_working_set_size = raw_info.max_recommended_working_set_size,
-            .max_threadgroup_memory_length = raw_info.max_threadgroup_memory_length,
-            .max_threads_per_threadgroup = raw_info.max_threads_per_threadgroup,
-            .language_version = raw_info.language_version,
-            .has_unified_memory = raw_info.has_unified_memory != 0,
-            .supports_nax = raw_info.supports_nax != 0,
-        };
-        const c_name: [*:0]const u8 = @ptrCast(&raw_info.name);
-        const span = std.mem.span(c_name);
-        const n = @min(span.len, info.name_buf.len);
-        @memcpy(info.name_buf[0..n], span[0..n]);
-        info.name_len = n;
-        return .{ .raw = raw, .info = info };
+        return initWithVTable(hal.defaultVTable());
+    }
+
+    pub fn initBackend(kind: BackendKind) Error!Device {
+        return initWithVTable(hal.getVTable(kind));
+    }
+
+    pub fn initWithVTable(vt: *const hal.VTable) Error!Device {
+        var info: DeviceInfo = .{};
+        const raw = try vt.deviceInitDefault(&info);
+        return .{ .vt = vt, .raw = raw, .info = info };
     }
 
     pub fn deinit(self: *Device) void {
-        c.qs_device_release(self.raw);
+        self.vt.deviceRelease(self.raw);
     }
 
-    pub fn createQueue(self: Device) Error!Queue {
-        const raw = c.qs_queue_create(self.raw) orelse return Error.QueueCreateFailed;
-        return .{ .raw = raw };
+    pub fn createStream(self: Device) Error!Stream {
+        const raw = try self.vt.streamCreate(self.raw);
+        return .{ .vt = self.vt, .raw = raw };
     }
 
-    pub fn createSharedEvent(self: Device) Error!SharedEvent {
-        const raw = c.qs_shared_event_create(self.raw) orelse return Error.SharedEventCreateFailed;
-        return .{ .raw = raw, .owned = true };
+    /// Alias for `createStream` (Metal queue naming convenience).
+    pub fn createQueue(self: Device) Error!Stream {
+        return self.createStream();
     }
 
+    pub fn createEvent(self: Device) Error!Event {
+        const raw = try self.vt.eventCreate(self.raw);
+        return .{ .vt = self.vt, .raw = raw, .owned = true };
+    }
+
+    /// Alias for `createEvent` (Metal SharedEvent naming convenience).
+    pub fn createSharedEvent(self: Device) Error!Event {
+        return self.createEvent();
+    }
+
+    pub fn compileKernel(
+        self: Device,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+    ) Error!Pipeline {
+        const ck = try self.vt.kernelCompile(self.raw, lang, source, fn_name_z, math_mode);
+        return .{
+            .vt = self.vt,
+            .raw = ck.raw,
+            .max_tg_threads = ck.max_threads_per_block,
+            .simd_width = ck.warp_size,
+        };
+    }
+
+    pub fn compileBundle(self: Device, bundle: KernelBundle) Error!Pipeline {
+        const target = bundle.sourceFor(self.vt.kind) orelse return Error.UnsupportedOperation;
+        return self.compileKernel(target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
+    }
+
+    /// Metal convenience wrapper compiling an MSL source string directly.
     pub fn compilePipeline(
         self: Device,
         source: []const u8,
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        var max_tg: u32 = 0;
-        var simd_w: u32 = 0;
-        const pso = c.qs_pipeline_compile(
-            self.raw,
-            source.ptr,
-            source.len,
-            fn_name_z.ptr,
-            @intFromEnum(math_mode),
-            &max_tg,
-            &simd_w,
-        ) orelse return Error.PipelineCompileFailed;
-        return .{
-            .raw = pso,
-            .max_tg_threads = max_tg,
-            .simd_width = simd_w,
-        };
+        return self.compileKernel(.msl, source, fn_name_z, math_mode);
     }
 };
 
-pub const Queue = struct {
+pub const Stream = struct {
+    vt: *const hal.VTable,
     raw: *anyopaque,
 
-    pub fn deinit(self: *Queue) void {
-        c.qs_queue_release(self.raw);
+    pub fn deinit(self: *Stream) void {
+        self.vt.streamRelease(self.raw);
     }
 };
 
-pub const SharedEvent = struct {
+pub const Queue = Stream;
+
+pub const Event = struct {
+    vt: *const hal.VTable,
     raw: *anyopaque,
     owned: bool,
 
-    /// Bridge an external `id<MTLSharedEvent>` pointer (e.g., `HostGpu.event_metal` from stock `mlx-serve`).
-    /// Does NOT take ownership or release the host event.
-    pub fn fromExternal(mtl_shared_event_ptr: usize) Error!SharedEvent {
-        if (mtl_shared_event_ptr == 0) return Error.SharedEventOpFailed;
+    /// Bridge an external native event handle (e.g., `HostGpu.event_metal` `id<MTLSharedEvent>` on stock
+    /// `mlx-serve`, or an external `CUevent` / `hipEvent_t`). Does NOT take ownership.
+    pub fn fromExternal(mtl_or_native_event_ptr: usize) Error!Event {
+        return fromExternalWithVTable(hal.defaultVTable(), mtl_or_native_event_ptr);
+    }
+
+    pub fn fromExternalWithVTable(vt: *const hal.VTable, ptr: usize) Error!Event {
+        if (ptr == 0) return Error.SharedEventOpFailed;
         return .{
-            .raw = @ptrFromInt(mtl_shared_event_ptr),
+            .vt = vt,
+            .raw = @ptrFromInt(ptr),
             .owned = false,
         };
     }
 
-    pub fn deinit(self: *SharedEvent) void {
+    pub fn deinit(self: *Event) void {
         if (self.owned) {
-            c.qs_shared_event_release(self.raw);
+            self.vt.eventRelease(self.raw);
         }
     }
 
-    pub fn signaledValue(self: SharedEvent) u64 {
-        return c.qs_shared_event_value(self.raw);
+    pub fn signaledValue(self: Event) u64 {
+        return self.vt.eventValue(self.raw);
     }
 
-    pub fn signalCpu(self: SharedEvent, value: u64) void {
-        c.qs_shared_event_signal_cpu(self.raw, value);
+    pub fn signalCpu(self: Event, value: u64) void {
+        self.vt.eventSignalCpu(self.raw, value);
     }
 };
 
+pub const SharedEvent = Event;
+
 pub const Pipeline = struct {
+    vt: *const hal.VTable,
     raw: *anyopaque,
     max_tg_threads: u32,
     simd_width: u32,
 
     pub fn deinit(self: *Pipeline) void {
-        c.qs_pipeline_release(self.raw);
+        self.vt.kernelRelease(self.raw);
     }
 };
 
-/// Thread-safe in-memory PSO cache keyed by 64-bit Wyhash of (source, fn_name, math_mode).
+/// Thread-safe in-memory kernel/PSO cache keyed by 64-bit Wyhash of (backend, lang, source, fn_name, math_mode).
 pub const PipelineCache = struct {
     allocator: std.mem.Allocator,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -165,38 +168,42 @@ pub const PipelineCache = struct {
 
     pub fn deinit(self: *PipelineCache) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
         var it = self.map.valueIterator();
         while (it.next()) |p| {
             p.deinit();
         }
         self.map.deinit(self.allocator);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
-    pub fn hashKey(source: []const u8, fn_name: []const u8, math_mode: MathMode) u64 {
-        var h = std.hash.Wyhash.init(0x5153_5053_4f31_0001); // "QSPSO1"
+    pub fn hashKey(kind: BackendKind, lang: KernelLanguage, source: []const u8, fn_name: []const u8, math_mode: MathMode) u64 {
+        var h = std.hash.Wyhash.init(0x5153_5053_4f32_0001); // "QSPSO2"
+        h.update(&.{ @intFromEnum(kind), @intFromEnum(lang), @intCast(@intFromEnum(math_mode)) });
+        const src_len: u64 = source.len;
+        h.update(std.mem.asBytes(&src_len));
         h.update(source);
-        h.update(&.{0xff});
+        const fn_len: u64 = fn_name.len;
+        h.update(std.mem.asBytes(&fn_len));
         h.update(fn_name);
-        h.update(&.{@intCast(@intFromEnum(math_mode))});
         return h.final();
     }
 
-    pub fn getOrCompile(
+    pub fn getOrCompileLang(
         self: *PipelineCache,
         dev: Device,
+        lang: KernelLanguage,
         source: []const u8,
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        const key = hashKey(source, fn_name_z, math_mode);
+        const key = hashKey(dev.vt.kind, lang, source, fn_name_z, math_mode);
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             if (self.map.get(key)) |cached| return cached;
         }
-        // Compile outside the lock so multi-threaded pre-warm doesn't serialize on lock.
-        var compiled = try dev.compilePipeline(source, fn_name_z, math_mode);
+        var compiled = try dev.compileKernel(lang, source, fn_name_z, math_mode);
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         const gop = self.map.getOrPut(self.allocator, key) catch {
@@ -209,6 +216,26 @@ pub const PipelineCache = struct {
         }
         gop.value_ptr.* = compiled;
         return compiled;
+    }
+
+    pub fn getOrCompileBundle(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+    ) Error!Pipeline {
+        const target = bundle.sourceFor(dev.vt.kind) orelse return Error.UnsupportedOperation;
+        return self.getOrCompileLang(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
+    }
+
+    /// MSL convenience entry point (Metal backend).
+    pub fn getOrCompile(
+        self: *PipelineCache,
+        dev: Device,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+    ) Error!Pipeline {
+        return self.getOrCompileLang(dev, .msl, source, fn_name_z, math_mode);
     }
 
     pub fn count(self: *PipelineCache) usize {
