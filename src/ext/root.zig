@@ -20,6 +20,13 @@ pub const encoder = @import("../encoder.zig");
 pub const custom_kernel = @import("../custom_kernel.zig");
 pub const ops = @import("../ops.zig");
 pub const replay = @import("../replay.zig");
+pub const llm = @import("llm.zig");
+pub const kv_pool = @import("kv_pool.zig");
+pub const scheduler = @import("scheduler.zig");
+
+pub const KvPool = kv_pool.KvPool;
+pub const KvPoolConfig = kv_pool.KvPoolConfig;
+pub const DoubleBufferedScheduler = scheduler.DoubleBufferedScheduler;
 
 pub const BackendKind = backend.BackendKind;
 pub const MatrixAccel = backend.MatrixAccel;

@@ -1,0 +1,455 @@
+//! `quicksilver.ext.llm` — High-Level Deterministic LLM Inference Primitives.
+//!
+//! Portable across Metal, CUDA, Direct RDNA HSA-AQL, and HIP via `KernelBundle`.
+//! Covers the exact fused operations every modern LLM engine needs (and MLX lacks):
+//!   - `rmsNormResidual`: fused `x += residual; normed = rms_norm(x, w, eps)`
+//!   - `fusedSwiglu` / `fusedGeglu`: fused split-projection activation
+//!   - `ropePagedKvAppend`: fused QK-RMSNorm + RoPE + in-place Paged KV Cache append
+//!   - `pagedGqaAttention`: deterministic Paged GQA FlashAttention (causal, sliding window, softcap)
+//!   - `moeRouteTopK`: deterministic Softmax / Sigmoid+Bias MoE Top-K router
+//!   - `greedyArgmax`: deterministic parallel `[B, V]` argmax (lowest-index tie breaking)
+//!   - `gdnStep`: fused DeltaNet / GDN in-place recurrent state step
+//!   - `QuantWeight` + `quantLinear`: unified multi-format quantized linear dispatch
+
+const std = @import("std");
+const types = @import("../types.zig");
+const device = @import("../device.zig");
+const encoder = @import("../encoder.zig");
+const ops = @import("../ops.zig");
+const Error = types.Error;
+const Tensor = types.Tensor;
+const Device = device.Device;
+const Pipeline = device.Pipeline;
+const PipelineCache = device.PipelineCache;
+const Encoder = encoder.Encoder;
+const KernelBundle = device.KernelBundle;
+
+pub const LLM_MSL = @embedFile("../metal/qs_llm.metal");
+
+fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = LLM_MSL,
+        .math_mode = .fast,
+    };
+    return cache.getOrCompileBundle(dev, bundle);
+}
+
+const QsRmsResParams = extern struct {
+    M: u32,
+    H: u32,
+    eps: f32,
+    has_weight: u32,
+};
+
+const QsGateUpParams = extern struct {
+    M: u32,
+    I: u32,
+    mode: u32,
+    _pad: u32 = 0,
+};
+
+const QsRopeKvParams = extern struct {
+    M: u32,
+    HQ: u32,
+    HKV: u32,
+    D: u32,
+    rope_dims: u32,
+    traditional: u32,
+    has_qk_norm: u32,
+    eps: f32,
+    log_theta: f32,
+    pos_scale: f32,
+};
+
+const QsPagedAttnParams = extern struct {
+    B: u32,
+    SQ: u32,
+    HQ: u32,
+    HKV: u32,
+    D: u32,
+    page_size: u32,
+    max_pages: u32,
+    is_causal: u32,
+    window_size: u32,
+    scale: f32,
+    softcap: f32,
+    _pad: u32 = 0,
+};
+
+const QsMoeRouteParams = extern struct {
+    M: u32,
+    E: u32,
+    K: u32,
+    use_sigmoid: u32,
+    has_bias: u32,
+    renorm: u32,
+    route_scale: f32,
+    _pad: u32 = 0,
+};
+
+const QsArgmaxParams = extern struct {
+    B: u32,
+    V: u32,
+};
+
+const QsGdnStepParams = extern struct {
+    B: u32,
+    H: u32,
+    DK: u32,
+    DV: u32,
+};
+
+/// Fused residual add + RMSNorm: `x_out = x + residual; normed = rms_norm(x_out, weight, eps)`.
+/// In-place safe when `x_out` aliases `x`.
+pub fn rmsNormResidual(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    residual: Tensor,
+    weight: ?Tensor,
+    x_out: Tensor,
+    normed: Tensor,
+    eps: f32,
+) Error!void {
+    if (x.dtype != .bfloat16 or residual.dtype != .bfloat16 or x_out.dtype != .bfloat16 or normed.dtype != .bfloat16) {
+        return Error.InvalidDType;
+    }
+    if (x.ndim == 0) return Error.InvalidShape;
+    const H: u32 = @intCast(x.shape[x.ndim - 1]);
+    if (H == 0) return Error.InvalidShape;
+    const total = x.elemCount();
+    if (residual.elemCount() != total or x_out.elemCount() != total or normed.elemCount() != total) {
+        return Error.InvalidShape;
+    }
+    if (weight) |w| {
+        if (w.dtype != .bfloat16 or w.elemCount() < H) return Error.InvalidShape;
+    }
+    const M: u32 = @intCast(total / H);
+    if (M == 0) return;
+
+    const params: QsRmsResParams = .{ .M = M, .H = H, .eps = eps, .has_weight = if (weight != null) 1 else 0 };
+    const pso = try getLlmPso(dev, cache, "qs_llm_rmsnorm_residual_bf16");
+    enc.setPipeline(pso);
+    try enc.setTensor(x, 0);
+    try enc.setTensor(residual, 1);
+    try enc.setTensor(weight orelse x, 2);
+    try enc.setTensor(x_out, 3);
+    try enc.setTensor(normed, 4);
+    try enc.setValue(QsRmsResParams, &params, 5);
+    try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 256, 1, 1 });
+}
+
+/// Fused split Gate+Up activation (`gate_up [..., 2*I]` -> `out [..., I]`).
+pub fn fusedGateUp(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    gate_up: Tensor,
+    out: Tensor,
+    kind: enum(u32) { swiglu = 0, geglu = 1 },
+) Error!void {
+    if (gate_up.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
+    if (gate_up.ndim == 0 or out.ndim == 0) return Error.InvalidShape;
+    const two_i: u32 = @intCast(gate_up.shape[gate_up.ndim - 1]);
+    if (two_i == 0 or (two_i & 1) != 0) return Error.InvalidShape;
+    const I = two_i >> 1;
+    const M: u32 = @intCast(gate_up.elemCount() / two_i);
+    if (M == 0) return;
+    const expected_out = std.math.mul(usize, @as(usize, M), @as(usize, I)) catch return Error.InvalidShape;
+    if (out.elemCount() < expected_out) return Error.InvalidShape;
+
+    const params: QsGateUpParams = .{ .M = M, .I = I, .mode = @intFromEnum(kind) };
+    const pso = try getLlmPso(dev, cache, "qs_llm_fused_gate_up_bf16");
+    enc.setPipeline(pso);
+    try enc.setTensor(gate_up, 0);
+    try enc.setTensor(out, 1);
+    try enc.setValue(QsGateUpParams, &params, 2);
+    try enc.dispatchThreads(.{ I, M, 1 }, .{ @min(I, 256), 1, 1 });
+}
+
+pub fn fusedSwiglu(dev: Device, cache: *PipelineCache, enc: *Encoder, gate_up: Tensor, out: Tensor) Error!void {
+    return fusedGateUp(dev, cache, enc, gate_up, out, .swiglu);
+}
+
+pub fn fusedGeglu(dev: Device, cache: *PipelineCache, enc: *Encoder, gate_up: Tensor, out: Tensor) Error!void {
+    return fusedGateUp(dev, cache, enc, gate_up, out, .geglu);
+}
+
+pub const RopeConfig = struct {
+    hq: u32,
+    hkv: u32,
+    head_dim: u32,
+    rope_dims: u32,
+    rope_theta: f64 = 10000.0,
+    pos_scale: f32 = 1.0,
+    traditional: bool = false,
+    eps: f32 = 1e-6,
+};
+
+/// Fused QK-RMSNorm + RoPE + in-place Paged KV Cache append (`qkv [M, (HQ+2*HKV)*D]` -> `q_out [M, HQ, D]`, updates `k_cache`, `v_cache`).
+pub fn ropePagedKvAppend(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    qkv: Tensor,
+    q_norm_w: ?Tensor,
+    k_norm_w: ?Tensor,
+    positions: Tensor,
+    slot_mapping: Tensor,
+    q_out: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    cfg: RopeConfig,
+) Error!void {
+    if (qkv.dtype != .bfloat16 or q_out.dtype != .bfloat16 or k_cache.dtype != .bfloat16 or v_cache.dtype != .bfloat16) {
+        return Error.InvalidDType;
+    }
+    if (positions.dtype != .int32 or slot_mapping.dtype != .int32) return Error.InvalidDType;
+    if (cfg.head_dim == 0 or cfg.head_dim > 256 or cfg.rope_dims > cfg.head_dim or (cfg.rope_dims & 1) != 0) {
+        return Error.InvalidShape;
+    }
+    const M: u32 = @intCast(positions.elemCount());
+    if (M == 0) return;
+    if (slot_mapping.elemCount() < M) return Error.InvalidShape;
+    const has_norm: bool = (q_norm_w != null and k_norm_w != null);
+
+    const params: QsRopeKvParams = .{
+        .M = M,
+        .HQ = cfg.hq,
+        .HKV = cfg.hkv,
+        .D = cfg.head_dim,
+        .rope_dims = cfg.rope_dims,
+        .traditional = if (cfg.traditional) 1 else 0,
+        .has_qk_norm = if (has_norm) 1 else 0,
+        .eps = cfg.eps,
+        .log_theta = @floatCast(@log(cfg.rope_theta)),
+        .pos_scale = cfg.pos_scale,
+    };
+    const pso = try getLlmPso(dev, cache, "qs_llm_rope_paged_kv_bf16");
+    enc.setPipeline(pso);
+    try enc.setTensor(qkv, 0);
+    try enc.setTensor(q_norm_w orelse qkv, 1);
+    try enc.setTensor(k_norm_w orelse qkv, 2);
+    try enc.setTensor(positions, 3);
+    try enc.setTensor(slot_mapping, 4);
+    try enc.setTensor(q_out, 5);
+    try enc.setTensor(k_cache, 6);
+    try enc.setTensor(v_cache, 7);
+    try enc.setValue(QsRopeKvParams, &params, 8);
+    try enc.dispatchThreadgroups(.{ cfg.hq + cfg.hkv, M, 1 }, .{ 32, 1, 1 });
+}
+
+pub const PagedAttnConfig = struct {
+    page_size: u32,
+    scale: f32,
+    is_causal: bool = true,
+    window_size: u32 = 0,
+    softcap: f32 = 0.0,
+};
+
+/// Deterministic Paged GQA FlashAttention (`Q [B, SQ, HQ, D]`, paged `k_cache`/`v_cache` -> `O [B, SQ, HQ, D]`).
+pub fn pagedGqaAttention(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_tables: Tensor,
+    seq_lens: Tensor,
+    out: Tensor,
+    cfg: PagedAttnConfig,
+) Error!void {
+    if (q.dtype != .bfloat16 or k_cache.dtype != .bfloat16 or v_cache.dtype != .bfloat16 or out.dtype != .bfloat16) {
+        return Error.InvalidDType;
+    }
+    if (block_tables.dtype != .int32 or seq_lens.dtype != .int32) return Error.InvalidDType;
+    if (q.ndim != 4 or out.ndim != 4 or block_tables.ndim != 2 or k_cache.ndim != 4) return Error.InvalidShape;
+
+    const B: u32 = @intCast(q.shape[0]);
+    const SQ: u32 = @intCast(q.shape[1]);
+    const HQ: u32 = @intCast(q.shape[2]);
+    const D: u32 = @intCast(q.shape[3]);
+    const HKV: u32 = @intCast(k_cache.shape[2]);
+    const max_pages: u32 = @intCast(block_tables.shape[1]);
+    if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0 or cfg.page_size == 0) return Error.InvalidShape;
+    if (B == 0 or SQ == 0) return;
+
+    const params: QsPagedAttnParams = .{
+        .B = B,
+        .SQ = SQ,
+        .HQ = HQ,
+        .HKV = HKV,
+        .D = D,
+        .page_size = cfg.page_size,
+        .max_pages = max_pages,
+        .is_causal = if (cfg.is_causal) 1 else 0,
+        .window_size = cfg.window_size,
+        .scale = cfg.scale,
+        .softcap = cfg.softcap,
+    };
+    const pso = try getLlmPso(dev, cache, "qs_llm_paged_gqa_attn_bf16");
+    enc.setPipeline(pso);
+    try enc.setTensor(q, 0);
+    try enc.setTensor(k_cache, 1);
+    try enc.setTensor(v_cache, 2);
+    try enc.setTensor(block_tables, 3);
+    try enc.setTensor(seq_lens, 4);
+    try enc.setTensor(out, 5);
+    try enc.setValue(QsPagedAttnParams, &params, 6);
+    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 32, 1, 1 });
+}
+
+pub const MoeRouteConfig = struct {
+    top_k: u32,
+    use_sigmoid: bool = false,
+    renorm: bool = true,
+    route_scale: f32 = 1.0,
+};
+
+/// Deterministic Fused MoE Router (`logits [M, E]` -> `out_ids [M, K] i32`, `out_weights [M, K] f32`).
+pub fn moeRouteTopK(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    logits: Tensor,
+    bias: ?Tensor,
+    out_ids: Tensor,
+    out_weights: Tensor,
+    cfg: MoeRouteConfig,
+) Error!void {
+    if (logits.dtype != .bfloat16 or out_ids.dtype != .int32 or out_weights.dtype != .float32) {
+        return Error.InvalidDType;
+    }
+    if (logits.ndim != 2) return Error.InvalidShape;
+    const M: u32 = @intCast(logits.shape[0]);
+    const E: u32 = @intCast(logits.shape[1]);
+    if (E == 0 or E > 512 or cfg.top_k == 0 or cfg.top_k > 16 or cfg.top_k > E) return Error.InvalidShape;
+    if (M == 0) return;
+
+    const params: QsMoeRouteParams = .{
+        .M = M,
+        .E = E,
+        .K = cfg.top_k,
+        .use_sigmoid = if (cfg.use_sigmoid) 1 else 0,
+        .has_bias = if (bias != null) 1 else 0,
+        .renorm = if (cfg.renorm) 1 else 0,
+        .route_scale = cfg.route_scale,
+    };
+    const pso = try getLlmPso(dev, cache, "qs_llm_moe_route_topk_bf16");
+    enc.setPipeline(pso);
+    try enc.setTensor(logits, 0);
+    try enc.setTensor(bias orelse logits, 1);
+    try enc.setTensor(out_ids, 2);
+    try enc.setTensor(out_weights, 3);
+    try enc.setValue(QsMoeRouteParams, &params, 4);
+    try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 32, 1, 1 });
+}
+
+/// Deterministic Parallel Greedy Argmax (`logits [B, V]` -> `out_ids [B] i32`, `out_vals [B] f32`).
+pub fn greedyArgmax(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    logits: Tensor,
+    out_ids: Tensor,
+    out_vals: Tensor,
+) Error!void {
+    if (out_ids.dtype != .int32 or out_vals.dtype != .float32) return Error.InvalidDType;
+    if (logits.ndim < 2) return Error.InvalidShape;
+    const V: u32 = @intCast(logits.shape[logits.ndim - 1]);
+    if (V == 0) return Error.InvalidShape;
+    const B: u32 = @intCast(logits.elemCount() / V);
+    if (B == 0) return;
+    if (out_ids.elemCount() < B or out_vals.elemCount() < B) return Error.InvalidShape;
+
+    const fn_name: [:0]const u8 = switch (logits.dtype) {
+        .bfloat16 => "qs_llm_greedy_argmax_bf16",
+        .float32 => "qs_llm_greedy_argmax_f32",
+        else => return Error.InvalidDType,
+    };
+    const params: QsArgmaxParams = .{ .B = B, .V = V };
+    const pso = try getLlmPso(dev, cache, fn_name);
+    enc.setPipeline(pso);
+    try enc.setTensor(logits, 0);
+    try enc.setTensor(out_ids, 1);
+    try enc.setTensor(out_vals, 2);
+    try enc.setValue(QsArgmaxParams, &params, 3);
+    try enc.dispatchThreadgroups(.{ B, 1, 1 }, .{ 256, 1, 1 });
+}
+
+/// Fused DeltaNet / GDN single-token recurrent state update (mutates `state [B, H, DV, DK] f32` in-place).
+pub fn gdnStep(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    decay: Tensor,
+    beta: Tensor,
+    state: Tensor,
+    out: Tensor,
+) Error!void {
+    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16 or
+        decay.dtype != .float32 or beta.dtype != .float32 or state.dtype != .float32) return Error.InvalidDType;
+    if (q.ndim != 3 or v.ndim != 3 or state.ndim != 4) return Error.InvalidShape;
+    const B: u32 = @intCast(q.shape[0]);
+    const H: u32 = @intCast(q.shape[1]);
+    const DK: u32 = @intCast(q.shape[2]);
+    const DV: u32 = @intCast(v.shape[2]);
+    if (B == 0 or H == 0 or DK == 0 or DV == 0) return;
+
+    const params: QsGdnStepParams = .{ .B = B, .H = H, .DK = DK, .DV = DV };
+    const pso = try getLlmPso(dev, cache, "qs_llm_gdn_step_bf16");
+    enc.setPipeline(pso);
+    try enc.setTensor(q, 0);
+    try enc.setTensor(k, 1);
+    try enc.setTensor(v, 2);
+    try enc.setTensor(decay, 3);
+    try enc.setTensor(beta, 4);
+    try enc.setTensor(state, 5);
+    try enc.setTensor(out, 6);
+    try enc.setValue(QsGdnStepParams, &params, 7);
+    try enc.dispatchThreadgroups(.{ DV, H, B }, .{ 32, 1, 1 });
+}
+
+/// Unified Multi-Format Quantized Linear Descriptor (single high-level linear interface across formats).
+pub const QuantFormat = enum(u8) {
+    bf16_nt = 0,
+    bf16_nn = 1,
+    q4_g64_affine = 2,
+};
+
+pub const QuantWeight = struct {
+    format: QuantFormat,
+    weight: Tensor,
+    scales: ?Tensor = null,
+    biases: ?Tensor = null,
+};
+
+pub fn quantLinear(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w: QuantWeight,
+    y: Tensor,
+) Error!void {
+    return switch (w.format) {
+        .bf16_nt => ops.bf16GemmNt(dev, cache, enc, x, w.weight, y),
+        .bf16_nn => ops.bf16GemmNn(dev, cache, enc, x, w.weight, y),
+        .q4_g64_affine => ops.q4G64Gemm(
+            dev,
+            cache,
+            enc,
+            x,
+            w.weight,
+            w.scales orelse return Error.InvalidShape,
+            w.biases orelse return Error.InvalidShape,
+            y,
+        ),
+    };
+}

@@ -67,7 +67,9 @@ This layer runs on the host CPU to compile multi-target kernels and replay recor
 - `custom_kernel` (`src/custom_kernel.zig`) generates MLX-compatible Metal Shading Language (MSL) wrappers (`bfloat16_t`, `float16_t`, `Limits<T>`, `elem_to_loc`, identifier-bounded shape/stride params, and 20 Metal attributes). It also handles MLX's `set_init_value` pre-fill via `dispatchWithInit` so `turbonax` and `qwen4_hint8` kernel bodies run without MSL rewrites.
 - `ReplayGraph` (`src/replay.zig`) stores a flat array of `DispatchCmd` records with static buffer slots, inline constants, shared memory sizes, and patchable I/O slot IDs. Calling `enc.attachRecorder(&graph)` records dispatches automatically during step 1, and `graph.replay()` encodes repeat steps with zero allocations.
 
-### Layer 4: Deterministic Compute Primitives (`src/metal/qs_ops.metal`, `src/ops.zig`)
+- `quicksilver.ext.llm` (`src/ext/llm.zig`, `src/metal/qs_llm.metal`), `KvPool` (`src/ext/kv_pool.zig`), and `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) add 8 LLM-specific fused GPU kernels and managers: fused residual-add RMSNorm, fused SwiGLU/GeGLU, fused QK-RMSNorm + RoPE + in-place Paged KV append, deterministic Paged GQA FlashAttention (causal, sliding window, softcap), deterministic Softmax/Sigmoid MoE Top-K router, parallel lowest-index greedy argmax, GDN/DeltaNet recurrent step, paged KV block allocator, and ping-pong async round overlap.
+
+### Layer 4: Deterministic Compute Primitives (`src/metal/qs_ops.metal`, `src/metal/qs_llm.metal`, `src/ops.zig`, `src/ext/llm.zig`)
 
 This layer runs on the GPU. `src/metal/qs_ops.metal` defines 22 deterministic kernels across 8 op groups, exposed through 18 typed Zig wrappers in `src/ops.zig`. The set covers embedding gather with stream replication, root-mean-square normalization (`RMSNorm`), BF16 general matrix multiplication (`GEMM`), and row-invariant 4-bit quantized GEMM (`Q4-G64`, group size 64). It also provides strided 3D slice copy, two-input axis concatenation, elementwise ops, casts, sigmoid, tiling, strided copy, buffer fills, and causal or full Grouped Query Attention (GQA) scaled dot-product attention (`SDPA`).
 
@@ -129,7 +131,7 @@ Quicksilver Phase 1 is written and statically audited (`0` `zig_shadow.py` lint 
 
 ## 7. Roadmap, Main Gaps, and Remedies
 
-Six gaps separate today's Phase 1 runtime from production serving across Apple, NVIDIA, and AMD GPUs. Quicksilver ships in four phases: Phase 1 delivers the core runtime, HAL, MLX-ABI layer, and 22 kernels; Phase 2 bridges the DFlash2 speculative drafter; Phase 3 moves 40-layer Qwen4 trunk decode onto Quicksilver inside stock `mlx-serve`; Phase 4 adds prefill, C/Swift/Python bindings, and live CUDA, Direct RDNA HSA-AQL, and HIP backends.
+Six gaps separate today's Phase 1 runtime from production serving across Apple, NVIDIA, and AMD GPUs. Quicksilver ships in four phases. Phase 1 delivers the core runtime, HAL, drop-in MLX-ABI layer, 22 base kernels, and 8 LLM-specific fused primitives. Phase 2 bridges the DFlash2 speculative drafter. Phase 3 moves 40-layer Qwen4 trunk decode onto Quicksilver inside stock `mlx-serve`. Phase 4 adds prefill, C/Swift/Python bindings, and live CUDA, Direct RDNA HSA-AQL, and HIP backends.
 
 | Gap | Impact | Concrete Remedy |
 |---|---|---|
@@ -138,7 +140,7 @@ Six gaps separate today's Phase 1 runtime from production serving across Apple, 
 | **No high-M tiled NAX BF16 or Q4-G64 GEMM** | Current GEMM kernels use 1 row per threadgroup, underutilizing NAX units at `M = 64..4096`. | Add Metal 4.0 NAX `matmul2d` tiled BF16 and Q4-G64 kernels for `M > 16` in `qs_ops.metal` (Issue 3). |
 | **Plugin session bridge not yet GPU-verified** | `quicksilver_bridge.zig` is written and lint-clean on `feat/quicksilver-metal`, but needs live M5 Ultra parity testing. | Run DFlash2 (Phase 2) and 40-layer trunk decode (Phase 3) 0-ULP parity and live throughput tests on stock `mlx-serve` (Issues 4 and 5). |
 | **CUDA, Direct RDNA HSA-AQL, and HIP backends are stubs** | Only Apple Metal executes live GPU kernels today. | Implement `cuda.zig`, `rdna_hsa.zig`, and `hip.zig` (including `VTable` native graph hooks) on target Linux GPUs (Issue 11). |
-| **Complete C/Swift/Python bindings pending** | `libquicksilver.dylib` exports core `qs_ext_*` and 56 `mlx_*` symbols, but lacks Swift and Python packages. | Finish `include/quicksilver_ext.h` coverage and add thin Swift and Python zero-copy wrappers (Issue 9). |
+| **Complete C/Swift/Python bindings pending** | `libquicksilver.dylib` exports 11 `qs_ext_*` and 55 `mlx_*` C symbols, but lacks Swift and Python packages. | Finish `include/quicksilver_ext.h` coverage and add thin Swift and Python zero-copy wrappers (Issue 9). |
 
 ---
 

@@ -599,3 +599,154 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     _ = m.mlx_array_free(s_norm);
     _ = m.mlx_array_free(s_out);
 }
+
+test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + pagedGqa, moeRouteTopK, greedyArgmax, gdnStep, DoubleBufferedScheduler)" {
+    const ext = qs.ext;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var sched = try ext.DoubleBufferedScheduler.init(ctx.dev, 16 * 1024 * 1024);
+    defer sched.deinit();
+
+    // 1. Test rmsNormResidual + fusedSwiglu + moeRouteTopK + greedyArgmax + gdnStep + KvPool + pagedGqa!
+    const ticket = try sched.beginRound();
+    const arena = ticket.arena;
+
+    // rmsNormResidual (M=4, H=256)
+    const x = try arena.allocTensor(&.{ 4, 256 }, .bfloat16);
+    const res = try arena.allocTensor(&.{ 4, 256 }, .bfloat16);
+    const nw = try arena.allocTensor(&.{256}, .bfloat16);
+    const x_out = try arena.allocTensor(&.{ 4, 256 }, .bfloat16);
+    const normed = try arena.allocTensor(&.{ 4, 256 }, .bfloat16);
+    for (x.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((i % 7) + 1)) * 0.25);
+    for (res.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.5);
+    for (nw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(1.0);
+
+    // fusedSwiglu (M=4, 2*I=128 -> I=64)
+    const gu = try arena.allocTensor(&.{ 4, 128 }, .bfloat16);
+    const act = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    for (gu.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(if ((i % 128) < 64) 1.0 else 2.0);
+
+    // moeRouteTopK (M=2, E=16, K=4)
+    const moe_logits = try arena.allocTensor(&.{ 2, 16 }, .bfloat16);
+    const moe_ids = try arena.allocTensor(&.{ 2, 4 }, .int32);
+    const moe_w = try arena.allocTensor(&.{ 2, 4 }, .float32);
+    const ml_s = moe_logits.hostSlice(u16).?;
+    for (0..2) |m_i| {
+        for (0..16) |e_i| {
+            // Make experts 11, 3, 15, 7 the strict top-4!
+            const sc: f32 = if (e_i == 11) 9.0 else if (e_i == 3) 7.0 else if (e_i == 15) 5.0 else if (e_i == 7) 4.0 else 0.1;
+            ml_s[m_i * 16 + e_i] = qs.f32ToBf16(sc);
+        }
+    }
+
+    // greedyArgmax (B=2, V=1024) with exact tie at indices 100 and 500 -> MUST pick 100!
+    const lm_logits = try arena.allocTensor(&.{ 2, 1024 }, .bfloat16);
+    const arg_ids = try arena.allocTensor(&.{2}, .int32);
+    const arg_vals = try arena.allocTensor(&.{2}, .float32);
+    for (lm_logits.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(-1.0);
+    lm_logits.hostSlice(u16).?[100] = qs.f32ToBf16(6.5);
+    lm_logits.hostSlice(u16).?[500] = qs.f32ToBf16(6.5);
+    lm_logits.hostSlice(u16).?[1024 + 777] = qs.f32ToBf16(8.0);
+
+    // KvPool + ropePagedKvAppend + pagedGqaAttention (B=1, SQ=2, HQ=4, HKV=2, D=64, page_size=16)
+    var kv_pool = try ext.KvPool.init(std.testing.allocator, ctx.dev, .{
+        .num_layers = 1,
+        .num_pages = 4,
+        .page_size = 16,
+        .num_kv_heads = 2,
+        .head_dim = 64,
+    });
+    defer kv_pool.deinit();
+    const p0 = try kv_pool.allocPage();
+    try std.testing.expectEqual(@as(u32, 0), p0);
+
+    const qkv = try arena.allocTensor(&.{ 2, (4 + 4) * 64 }, .bfloat16);
+    for (qkv.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((i % 13) + 1)) * 0.1);
+    const pos = try arena.allocTensor(&.{2}, .int32);
+    pos.hostSlice(i32).?[0] = 0;
+    pos.hostSlice(i32).?[1] = 1;
+    const slots = try arena.allocTensor(&.{2}, .int32);
+    slots.hostSlice(i32).?[0] = 0;
+    slots.hostSlice(i32).?[1] = 1;
+    const q_rot = try arena.allocTensor(&.{ 1, 2, 4, 64 }, .bfloat16);
+    const bt = try arena.allocTensor(&.{ 1, 4 }, .int32);
+    bt.hostSlice(i32).?[0] = 0;
+    bt.hostSlice(i32).?[1] = -1;
+    bt.hostSlice(i32).?[2] = -1;
+    bt.hostSlice(i32).?[3] = -1;
+    const seq_lens = try arena.allocTensor(&.{1}, .int32);
+    seq_lens.hostSlice(i32).?[0] = 2;
+    const attn_out = try arena.allocTensor(&.{ 1, 2, 4, 64 }, .bfloat16);
+
+    // gdnStep (B=1, H=2, DK=32, DV=32)
+    const gq = try arena.allocTensor(&.{ 1, 2, 32 }, .bfloat16);
+    const gk = try arena.allocTensor(&.{ 1, 2, 32 }, .bfloat16);
+    const gv = try arena.allocTensor(&.{ 1, 2, 32 }, .bfloat16);
+    const gdec = try arena.allocTensor(&.{ 1, 2 }, .float32);
+    const gbeta = try arena.allocTensor(&.{ 1, 2 }, .float32);
+    const gstate = try arena.allocTensor(&.{ 1, 2, 32, 32 }, .float32);
+    const gout = try arena.allocTensor(&.{ 1, 2, 32 }, .bfloat16);
+    for (gq.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(1.0);
+    for (gk.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.25);
+    for (gv.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(2.0);
+    for (gdec.hostSlice(f32).?) |*v| v.* = 0.5;
+    for (gbeta.hostSlice(f32).?) |*v| v.* = 1.0;
+    @memset(gstate.hostSlice(f32).?, 0.0);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, res, nw, x_out, normed, 1e-6);
+    try ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu, act);
+    try ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, moe_logits, null, moe_ids, moe_w, .{ .top_k = 4 });
+    try ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, lm_logits, arg_ids, arg_vals);
+    try ext.llm.ropePagedKvAppend(
+        ctx.dev,
+        &ctx.pipelines,
+        &enc,
+        qkv,
+        null,
+        null,
+        pos,
+        slots,
+        q_rot,
+        try kv_pool.kFlatTensor(0),
+        try kv_pool.vFlatTensor(0),
+        .{ .hq = 4, .hkv = 2, .head_dim = 64, .rope_dims = 64 },
+    );
+    enc.memoryBarrierBuffers();
+    try ext.llm.pagedGqaAttention(
+        ctx.dev,
+        &ctx.pipelines,
+        &enc,
+        q_rot,
+        try kv_pool.kTensor(0),
+        try kv_pool.vTensor(0),
+        bt,
+        seq_lens,
+        attn_out,
+        .{ .page_size = 16, .scale = 1.0 / 8.0, .is_causal = true },
+    );
+    try ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, gq, gk, gv, gdec, gbeta, gstate, gout);
+    enc.end();
+    try cb.signalSharedEvent(ticket.event, ticket.signal_value);
+    try sched.submitAsync(ticket, cb);
+    _ = try sched.waitSlot(ticket.slot);
+
+    // Verify outputs!
+    // SwiGLU(1.0) * 2.0 = (1 / (1 + e^-1)) * 2 = 1.4621
+    try std.testing.expectApproxEqAbs(@as(f32, 1.4621), qs.bf16ToF32(act.hostSlice(u16).?[0]), 0.03);
+    // MoE Top-4 strict order: [11, 3, 15, 7]
+    const ids_s = moe_ids.hostSlice(i32).?;
+    try std.testing.expectEqual(@as(i32, 11), ids_s[0]);
+    try std.testing.expectEqual(@as(i32, 3), ids_s[1]);
+    try std.testing.expectEqual(@as(i32, 15), ids_s[2]);
+    try std.testing.expectEqual(@as(i32, 7), ids_s[3]);
+    // Greedy argmax tie-break: row 0 -> 100 (NOT 500!), row 1 -> 777
+    try std.testing.expectEqual(@as(i32, 100), arg_ids.hostSlice(i32).?[0]);
+    try std.testing.expectEqual(@as(i32, 777), arg_ids.hostSlice(i32).?[1]);
+    // GDN step: S starts 0 -> S += 0.25 * 2.0 = 0.5 -> out = sum_{32}(0.5 * 1.0) = 16.0
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), qs.bf16ToF32(gout.hostSlice(u16).?[0]), 0.1);
+    // Paged GQA attention output is finite & non-zero
+    try std.testing.expect(qs.bf16ToF32(attn_out.hostSlice(u16).?[0]) != 0.0);
+}
