@@ -179,9 +179,9 @@ fn parseQuotedString(a: Allocator, raw: []const u8) ParseError![]u8 {
     return out.toOwnedSlice(a) catch return ParseError.OutOfMemory;
 }
 
-fn splitTopLevelComma(input: []const u8) struct { items_buf: [64][]const u8, len: usize } {
-    var res: [64][]const u8 = undefined;
-    var len: usize = 0;
+fn splitTopLevelComma(a: Allocator, input: []const u8) !std.ArrayListUnmanaged([]const u8) {
+    var res: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer res.deinit(a);
     var start: usize = 0;
     var in_d = false;
     var in_s = false;
@@ -210,19 +210,13 @@ fn splitTopLevelComma(input: []const u8) struct { items_buf: [64][]const u8, len
             if (depth > 0) depth -= 1;
         } else if (c == ',' and depth == 0) {
             const seg = std.mem.trim(u8, input[start..i], " \t\r\n");
-            if (seg.len > 0 and len < res.len) {
-                res[len] = seg;
-                len += 1;
-            }
+            if (seg.len > 0) try res.append(a, seg);
             start = i + 1;
         }
     }
     const tail = std.mem.trim(u8, input[start..], " \t\r\n");
-    if (tail.len > 0 and len < res.len) {
-        res[len] = tail;
-        len += 1;
-    }
-    return .{ .items_buf = res, .len = len };
+    if (tail.len > 0) try res.append(a, tail);
+    return res;
 }
 
 fn parseValue(a: Allocator, raw_in: []const u8) ParseError!Value {
@@ -242,9 +236,11 @@ fn parseValue(a: Allocator, raw_in: []const u8) ParseError!Value {
             arr.deinit(a);
         }
         if (inner.len > 0) {
-            const split = splitTopLevelComma(inner);
-            for (split.items_buf[0..split.len]) |elem| {
+            var split = splitTopLevelComma(a, inner) catch return ParseError.OutOfMemory;
+            defer split.deinit(a);
+            for (split.items) |elem| {
                 const s = try parseQuotedString(a, elem);
+                errdefer a.free(s);
                 try arr.append(a, s);
             }
         }
@@ -263,20 +259,55 @@ fn parseValue(a: Allocator, raw_in: []const u8) ParseError!Value {
             tbl.deinit(a);
         }
         if (inner.len > 0) {
-            const split = splitTopLevelComma(inner);
-            for (split.items_buf[0..split.len]) |pair| {
+            var split = splitTopLevelComma(a, inner) catch return ParseError.OutOfMemory;
+            defer split.deinit(a);
+            for (split.items) |pair| {
                 const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return ParseError.InvalidToml;
                 const k = std.mem.trim(u8, pair[0..eq], " \t\r\n\"'");
-                const v = try parseValue(a, pair[eq + 1 ..]);
-                const kd = try a.dupe(u8, k);
-                errdefer a.free(kd);
-                try tbl.put(a, kd, v);
+                var v = try parseValue(a, pair[eq + 1 ..]);
+                errdefer v.deinit(a);
+                if (tbl.getPtr(k)) |existing| {
+                    existing.deinit(a);
+                    existing.* = v;
+                } else {
+                    const kd = try a.dupe(u8, k);
+                    errdefer a.free(kd);
+                    try tbl.put(a, kd, v);
+                }
             }
         }
         return .{ .inline_table = tbl };
     }
     const iv = std.fmt.parseInt(i64, raw, 10) catch return ParseError.InvalidToml;
     return .{ .int = iv };
+}
+
+fn countUnquotedBracketDelta(s: []const u8) i32 {
+    var delta: i32 = 0;
+    var in_str = false;
+    var quote: u8 = 0;
+    var esc = false;
+    for (s) |c| {
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\' and quote == '"') {
+                esc = true;
+            } else if (c == quote) {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            in_str = true;
+            quote = c;
+        } else if (c == '[') {
+            delta += 1;
+        } else if (c == ']') {
+            delta -= 1;
+        }
+    }
+    return delta;
 }
 
 pub fn parse(allocator: Allocator, text: []const u8) ParseError!Document {
@@ -298,11 +329,10 @@ pub fn parse(allocator: Allocator, text: []const u8) ParseError!Document {
         if (pending_key) |pk| {
             try acc.append(allocator, ' ');
             try acc.appendSlice(allocator, clean);
-            for (clean) |c| {
-                if (c == '[') open_brackets += 1 else if (c == ']') open_brackets -= 1;
-            }
+            open_brackets += countUnquotedBracketDelta(clean);
             if (open_brackets <= 0) {
-                const val = try parseValue(allocator, acc.items);
+                var val = try parseValue(allocator, acc.items);
+                errdefer val.deinit(allocator);
                 try cur_section.put(allocator, pk, val);
                 pending_key = null;
                 acc.clearRetainingCapacity();
@@ -325,10 +355,7 @@ pub fn parse(allocator: Allocator, text: []const u8) ParseError!Document {
 
         // Handle multi-line array values.
         if (rhs[0] == '[') {
-            var depth: i32 = 0;
-            for (rhs) |c| {
-                if (c == '[') depth += 1 else if (c == ']') depth -= 1;
-            }
+            const depth = countUnquotedBracketDelta(rhs);
             if (depth > 0) {
                 pending_key = key;
                 acc.clearRetainingCapacity();
@@ -338,7 +365,8 @@ pub fn parse(allocator: Allocator, text: []const u8) ParseError!Document {
             }
         }
 
-        const val = try parseValue(allocator, rhs);
+        var val = try parseValue(allocator, rhs);
+        errdefer val.deinit(allocator);
         try cur_section.put(allocator, key, val);
     }
 

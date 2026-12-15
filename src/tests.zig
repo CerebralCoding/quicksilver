@@ -295,3 +295,47 @@ test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {
     try std.testing.expectEqual(@as(c_int, 13), @intFromEnum(qs.mlx.mlx_dtype.complex64));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(qs.mlx.mlx_optional_int));
 }
+
+test "weights: SafetensorsFile.parseBuffer valid BF16/F32 and malformed bounds rejection" {
+    const hdr =
+        \\{"__metadata__":{"format":"pt"},"w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}
+    ;
+    var raw: [512]u8 align(std.heap.page_size_min) = @splat(0);
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8 .. 8 + hdr.len], hdr);
+    const base = 8 + hdr.len;
+    // Write recognizable bytes in w (8 bytes) and b (8 bytes).
+    raw[base + 0] = 0x80;
+    raw[base + 1] = 0x3F;
+    raw[base + 8] = 0x00;
+    raw[base + 11] = 0x40;
+
+    var sf = try qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. base + 16], false);
+    defer sf.deinit(null);
+    try std.testing.expectEqual(@as(usize, 2), sf.tensorCount());
+
+    const w_meta = sf.getMeta("w").?;
+    try std.testing.expectEqual(qs.DType.bfloat16, w_meta.dtype);
+    try std.testing.expectEqual(@as(u8, 2), w_meta.ndim);
+    try std.testing.expectEqual(@as(i32, 2), w_meta.shape[0]);
+    try std.testing.expectEqual(@as(i32, 2), w_meta.shape[1]);
+    const w_bytes = sf.getBytes("w").?;
+    try std.testing.expectEqual(@as(usize, 8), w_bytes.len);
+    try std.testing.expectEqual(@as(u8, 0x80), w_bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0x3F), w_bytes[1]);
+
+    // Truncated payload must be rejected with InvalidShape.
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. base + 12], false),
+    );
+
+    // Mismatched byte span vs shape*dtype must be rejected.
+    const bad_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}";
+    std.mem.writeInt(u64, raw[0..8], bad_hdr.len, .little);
+    @memcpy(raw[8 .. 8 + bad_hdr.len], bad_hdr);
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. 8 + bad_hdr.len + 8], false),
+    );
+}

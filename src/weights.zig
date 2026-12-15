@@ -129,20 +129,23 @@ pub const SafetensorsFile = struct {
 
     /// Open and `mmap(PROT_READ, MAP_PRIVATE)` a `.safetensors` file on disk with zero copy.
     pub fn open(allocator: Allocator, path: []const u8) Error!SafetensorsFile {
-        const path_z = allocator.dupeZ(u8, path) catch return Error.OutOfMemory;
+        const path_z = allocator.dupeSentinel(u8, path, 0) catch return Error.OutOfMemory;
         defer allocator.free(path_z);
 
-        const fd = std.posix.openatZ(std.posix.AT.FDCWD, path_z, .{ .ACCMODE = .RDONLY }, 0) catch return Error.BufferWrapFailed;
-        defer std.posix.close(fd);
+        const fd = std.posix.openatZ(std.posix.AT.FDCWD, path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return Error.BufferWrapFailed;
+        defer _ = std.c.close(fd);
 
-        const st = std.posix.fstat(fd) catch return Error.BufferWrapFailed;
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return Error.BufferWrapFailed;
+        // Verify regular file before calling mmap (directories/pipes return EINVAL -> panic).
+        if ((st.mode & std.c.S.IFMT) != std.c.S.IFREG) return Error.InvalidShape;
         if (st.size < 8) return Error.InvalidShape;
         const file_len: usize = std.math.cast(usize, st.size) orelse return Error.InvalidShape;
 
         const mapped = std.posix.mmap(
             null,
             file_len,
-            std.posix.PROT.READ,
+            .{ .READ = true },
             .{ .TYPE = .PRIVATE },
             fd,
             0,
@@ -170,6 +173,8 @@ pub const SafetensorsFile = struct {
         if (self.is_mmap and self.data.len > 0) {
             std.posix.munmap(self.data);
         }
+        self.data = &.{};
+        self.is_mmap = false;
     }
 
     pub fn tensorCount(self: *const SafetensorsFile) usize {

@@ -79,6 +79,44 @@ pub const SourceKind = enum {
     }
 };
 
+/// Validates safe single-component names (dep names, runtime versions, filenames):
+/// non-empty, ASCII `[A-Za-z0-9._-]`, not `.`/`..`, no `..`, not starting with `-`.
+pub fn isSafeName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    if (s[0] == '-' or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
+    if (std.mem.indexOf(u8, s, "..") != null) return false;
+    for (s) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
+    }
+    return true;
+}
+
+/// Validates safe relative paths inside a repo/store (no leading `/` or `-`, no `\`, no control chars, no `.`/`..` components).
+pub fn isSafeRelPath(p: []const u8) bool {
+    if (p.len == 0 or p[0] == '/' or p[0] == '-') return false;
+    for (p) |c| {
+        if (c == '\\' or c < 0x20 or c == 0x7f) return false;
+    }
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+/// Validates safe Git/HTTPS URLs (rejects leading `-`, whitespace/control chars, and `ext::` helper RCE).
+pub fn isSafeGitUrl(u: []const u8) bool {
+    if (u.len == 0 or u[0] == '-') return false;
+    for (u) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
+    return std.mem.startsWith(u8, u, "https://") or
+        std.mem.startsWith(u8, u, "http://") or
+        std.mem.startsWith(u8, u, "ssh://") or
+        std.mem.startsWith(u8, u, "git://") or
+        std.mem.startsWith(u8, u, "git@");
+}
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -140,13 +178,20 @@ pub const Manifest = struct {
     deps: std.ArrayListUnmanaged(DepSpec) = .empty,
 
     pub fn initDefault(allocator: Allocator, pkg_name: []const u8) !Manifest {
+        const name_dup = try allocator.dupe(u8, pkg_name);
+        errdefer allocator.free(name_dup);
+        const ver_dup = try allocator.dupe(u8, "0.1.0");
+        errdefer allocator.free(ver_dup);
+        const qs_dup = try allocator.dupe(u8, "main");
+        errdefer allocator.free(qs_dup);
+        const repo_dup = try allocator.dupe(u8, DEFAULT_QS_REPO);
         return .{
             .allocator = allocator,
-            .name = try allocator.dupe(u8, pkg_name),
-            .version = try allocator.dupe(u8, "0.1.0"),
+            .name = name_dup,
+            .version = ver_dup,
             .toolchain = .{
-                .quicksilver = try allocator.dupe(u8, "main"),
-                .repo = try allocator.dupe(u8, DEFAULT_QS_REPO),
+                .quicksilver = qs_dup,
+                .repo = repo_dup,
             },
         };
     }
@@ -201,12 +246,14 @@ pub const Manifest = struct {
 
         if (doc.getSection("package")) |pkg| {
             if (pkg.getString("name")) |n| {
+                const dup_n = try allocator.dupe(u8, n);
                 allocator.free(m.name);
-                m.name = try allocator.dupe(u8, n);
+                m.name = dup_n;
             }
             if (pkg.getString("version")) |v| {
+                const dup_v = try allocator.dupe(u8, v);
                 allocator.free(m.version);
-                m.version = try allocator.dupe(u8, v);
+                m.version = dup_v;
             }
             if (pkg.getString("description")) |d| {
                 m.description = try allocator.dupe(u8, d);
@@ -216,10 +263,15 @@ pub const Manifest = struct {
         if (doc.getSection("toolchain")) |tc| {
             const qs_ver = tc.getString("quicksilver") orelse "main";
             const repo = tc.getString("repo") orelse DEFAULT_QS_REPO;
+            const qs_d = try allocator.dupe(u8, qs_ver);
+            errdefer allocator.free(qs_d);
+            const repo_d = try allocator.dupe(u8, repo);
+            errdefer allocator.free(repo_d);
+            const sha_d = if (tc.getString("sha256")) |h| try allocator.dupe(u8, h) else null;
             m.toolchain = .{
-                .quicksilver = try allocator.dupe(u8, qs_ver),
-                .repo = try allocator.dupe(u8, repo),
-                .sha256 = if (tc.getString("sha256")) |h| try allocator.dupe(u8, h) else null,
+                .quicksilver = qs_d,
+                .repo = repo_d,
+                .sha256 = sha_d,
             };
         }
 
@@ -227,10 +279,11 @@ pub const Manifest = struct {
             var it = sc.entries.iterator();
             while (it.next()) |kv| {
                 const cmd = kv.value_ptr.asString() orelse continue;
-                try m.scripts.append(allocator, .{
-                    .name = try allocator.dupe(u8, kv.key_ptr.*),
-                    .cmd = try allocator.dupe(u8, cmd),
-                });
+                const sn = try allocator.dupe(u8, kv.key_ptr.*);
+                errdefer allocator.free(sn);
+                const sc_cmd = try allocator.dupe(u8, cmd);
+                errdefer allocator.free(sc_cmd);
+                try m.scripts.append(allocator, .{ .name = sn, .cmd = sc_cmd });
             }
         }
 
@@ -380,6 +433,7 @@ fn parseDepFromEntries(
     default_kind: DepKind,
     entries: *const std.StringArrayHashMapUnmanaged(toml.Value),
 ) !DepSpec {
+    if (!isSafeName(name)) return error.InvalidName;
     var dep: DepSpec = .{
         .name = try a.dupe(u8, name),
         .kind = default_kind,
@@ -424,13 +478,16 @@ fn parseDepFromEntries(
 }
 
 fn sanitizeName(a: Allocator, raw: []const u8) ![]u8 {
-    var trimmed = std.mem.trimRight(u8, raw, "/");
+    var trimmed = std.mem.trimEnd(u8, raw, "/");
     if (std.mem.endsWith(u8, trimmed, ".git")) trimmed = trimmed[0 .. trimmed.len - 4];
     const base = if (std.mem.lastIndexOfScalar(u8, trimmed, '/')) |idx| trimmed[idx + 1 ..] else trimmed;
+    if (base.len == 0) return error.InvalidName;
     var out = try a.alloc(u8, base.len);
+    errdefer a.free(out);
     for (base, 0..) |c, i| {
         out[i] = if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') std.ascii.toLower(c) else '_';
     }
+    if (!isSafeName(out)) return error.InvalidName;
     return out;
 }
 
@@ -453,20 +510,22 @@ pub fn parseShorthandSpec(
         spec = spec[0..hash_idx];
     }
 
+    if (explicit_name) |en| {
+        if (!isSafeName(en)) return error.InvalidName;
+    }
+
     if (std.mem.startsWith(u8, spec, "hf://")) {
         const rest = spec["hf://".len..];
         const at = std.mem.lastIndexOfScalar(u8, rest, '@');
         const repo = if (at) |i| rest[0..i] else rest;
         const rev = if (at) |i| rest[i + 1 ..] else "main";
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, repo);
-        return .{
-            .name = nm,
-            .kind = explicit_kind orelse .weight,
-            .source = .hf,
-            .repo = try a.dupe(u8, repo),
-            .rev = try a.dupe(u8, rev),
-            .sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null,
-        };
+        var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .weight, .source = .hf };
+        errdefer dep.deinit(a);
+        dep.repo = try a.dupe(u8, repo);
+        dep.rev = try a.dupe(u8, rev);
+        dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
+        return dep;
     }
 
     if (std.mem.startsWith(u8, spec, "github:")) {
@@ -475,54 +534,48 @@ pub fn parseShorthandSpec(
         const repo = if (at) |i| rest[0..i] else rest;
         const rev = if (at) |i| rest[i + 1 ..] else "main";
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, repo);
-        return .{
-            .name = nm,
-            .kind = explicit_kind orelse .kernel,
-            .source = .github,
-            .repo = try a.dupe(u8, repo),
-            .rev = try a.dupe(u8, rev),
-            .sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null,
-        };
+        var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .kernel, .source = .github };
+        errdefer dep.deinit(a);
+        dep.repo = try a.dupe(u8, repo);
+        dep.rev = try a.dupe(u8, rev);
+        dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
+        return dep;
     }
 
     if (std.mem.startsWith(u8, spec, "git+")) {
         const rest = spec["git+".len..];
-        const at = std.mem.lastIndexOfScalar(u8, rest, '@');
-        // Avoid splitting SSH `git@host:...` user prefix.
-        const has_rev = if (at) |i| (std.mem.indexOfScalar(u8, rest[i..], '/') == null) else false;
-        const url = if (has_rev) rest[0..at.?] else rest;
-        const rev = if (has_rev) rest[at.? + 1 ..] else "HEAD";
+        const scheme_end = if (std.mem.indexOf(u8, rest, "://")) |si| si + 3 else 0;
+        const first_slash = std.mem.indexOfScalarPos(u8, rest, scheme_end, '/') orelse rest.len;
+        const rev_at = if (first_slash < rest.len) std.mem.indexOfScalarPos(u8, rest, first_slash, '@') else null;
+        const url = if (rev_at) |i| rest[0..i] else rest;
+        const rev = if (rev_at) |i| rest[i + 1 ..] else "HEAD";
+        if (!isSafeGitUrl(url)) return error.InvalidSpec;
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, url);
-        return .{
-            .name = nm,
-            .kind = explicit_kind orelse .kernel,
-            .source = .git,
-            .url = try a.dupe(u8, url),
-            .rev = try a.dupe(u8, rev),
-            .sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null,
-        };
+        var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .kernel, .source = .git };
+        errdefer dep.deinit(a);
+        dep.url = try a.dupe(u8, url);
+        dep.rev = try a.dupe(u8, rev);
+        dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
+        return dep;
     }
 
     if (std.mem.startsWith(u8, spec, "path:")) {
         const p = spec["path:".len..];
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, p);
-        return .{
-            .name = nm,
-            .kind = explicit_kind orelse .lib,
-            .source = .path,
-            .path = try a.dupe(u8, p),
-        };
+        var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .lib, .source = .path };
+        errdefer dep.deinit(a);
+        dep.path = try a.dupe(u8, p);
+        return dep;
     }
 
     if (std.mem.startsWith(u8, spec, "https://") or std.mem.startsWith(u8, spec, "http://")) {
+        if (!isSafeGitUrl(spec)) return error.InvalidSpec;
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, spec);
-        return .{
-            .name = nm,
-            .kind = explicit_kind orelse .asset,
-            .source = .url,
-            .url = try a.dupe(u8, spec),
-            .sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null,
-        };
+        var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .asset, .source = .url };
+        errdefer dep.deinit(a);
+        dep.url = try a.dupe(u8, spec);
+        dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
+        return dep;
     }
 
     return error.InvalidSpec;
@@ -585,13 +638,21 @@ pub const Lockfile = struct {
             const tbl = kv.value_ptr;
             const kind = DepKind.fromString(tbl.getString("kind") orelse "asset") orelse .asset;
             const source = SourceKind.fromString(tbl.getString("source") orelse "url") orelse .url;
+            const n_d = try allocator.dupe(u8, name);
+            errdefer allocator.free(n_d);
+            const r_d = try allocator.dupe(u8, tbl.getString("resolved") orelse "");
+            errdefer allocator.free(r_d);
+            const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse "");
+            errdefer allocator.free(ip_d);
+            const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse "");
+            errdefer allocator.free(s_d);
             try lf.entries.append(allocator, .{
-                .name = try allocator.dupe(u8, name),
+                .name = n_d,
                 .kind = kind,
                 .source = source,
-                .resolved = try allocator.dupe(u8, tbl.getString("resolved") orelse ""),
-                .install_path = try allocator.dupe(u8, tbl.getString("install_path") orelse ""),
-                .sha256 = try allocator.dupe(u8, tbl.getString("sha256") orelse ""),
+                .resolved = r_d,
+                .install_path = ip_d,
+                .sha256 = s_d,
             });
         }
         return lf;

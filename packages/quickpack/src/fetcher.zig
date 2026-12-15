@@ -28,11 +28,11 @@ fn formatHex32(digest: [32]u8) [64]u8 {
 
 /// Computes streaming SHA-256 of a single file using constant 64 KiB memory (safe for 50 GB weights!).
 pub fn sha256File(allocator: Allocator, path: []const u8) ![64]u8 {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
 
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, path_z, .{ .ACCMODE = .RDONLY }, 0) catch return FetchError.IoFailed;
-    defer std.posix.close(fd);
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return FetchError.IoFailed;
+    defer _ = std.c.close(fd);
 
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var buf: [65536]u8 = undefined;
@@ -47,9 +47,9 @@ pub fn sha256File(allocator: Allocator, path: []const u8) ![64]u8 {
 }
 
 /// Computes a deterministic SHA-256 tree digest over either a single file or a directory
-/// (sorted relative paths + file SHA-256s, skipping `.git`).
+/// (sorted relative paths + file SHA-256s, skipping `.git` and symlinks).
 pub fn sha256Path(allocator: Allocator, path: []const u8) ![64]u8 {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
 
     const dir_opt = std.c.opendir(path_z.ptr);
@@ -63,7 +63,7 @@ pub fn sha256Path(allocator: Allocator, path: []const u8) ![64]u8 {
         for (files.items) |f| allocator.free(f);
         files.deinit(allocator);
     }
-    try collectFilesRec(allocator, path, "", &files);
+    try collectFilesRec(allocator, path, "", &files, 0);
     std.mem.sort([]u8, files.items, {}, struct {
         fn lessThan(_: void, a: []u8, b: []u8) bool {
             return std.mem.lessThan(u8, a, b);
@@ -90,9 +90,11 @@ fn collectFilesRec(
     root: []const u8,
     rel_prefix: []const u8,
     out: *std.ArrayListUnmanaged([]u8),
+    depth: usize,
 ) !void {
+    if (depth > 64) return;
     const full_dir = if (rel_prefix.len == 0)
-        try allocator.dupeZ(u8, root)
+        try allocator.dupeSentinel(u8, root, 0)
     else
         try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, rel_prefix }, 0);
     defer allocator.free(full_dir);
@@ -101,22 +103,31 @@ fn collectFilesRec(
     defer _ = std.c.closedir(dir);
 
     while (std.c.readdir(dir)) |ent| {
+        // Skip symlinks to prevent directory-cycle infinite recursion.
+        if (ent.type == std.c.DT.LNK) continue;
         const name = std.mem.sliceTo(&ent.name, 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".git")) continue;
         const child_rel = if (rel_prefix.len == 0)
             try allocator.dupe(u8, name)
         else
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, name });
+        var transferred = false;
+        defer if (!transferred) allocator.free(child_rel);
 
         const child_full = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, child_rel }, 0);
         defer allocator.free(child_full);
 
-        if (std.c.opendir(child_full.ptr)) |sub| {
+        if (ent.type == std.c.DT.DIR) {
+            try collectFilesRec(allocator, root, child_rel, out, depth + 1);
+        } else if (ent.type == std.c.DT.REG) {
+            try out.append(allocator, child_rel);
+            transferred = true;
+        } else if (std.c.opendir(child_full.ptr)) |sub| {
             _ = std.c.closedir(sub);
-            defer allocator.free(child_rel);
-            try collectFilesRec(allocator, root, child_rel, out);
+            try collectFilesRec(allocator, root, child_rel, out, depth + 1);
         } else {
             try out.append(allocator, child_rel);
+            transferred = true;
         }
     }
 }
@@ -192,11 +203,13 @@ fn matchesAnyPattern(patterns: []const []u8, path: []const u8) bool {
 }
 
 /// Installs one dependency into `.quickpack/<kind>/<name>` and returns its `LockEntry`.
+/// Enforces path/argument safety and verifies `dep.sha256` BEFORE executing `build_cmd` or wiring plugins.
 pub fn installDep(
     allocator: Allocator,
     io: std.Io,
     dep: *const manifest.DepSpec,
 ) !manifest.LockEntry {
+    if (!manifest.isSafeName(dep.name)) return FetchError.MissingSourceField;
     const cwd = std.Io.Dir.cwd();
     const install_rel = try dep.installRelPath(allocator);
     errdefer allocator.free(install_rel);
@@ -207,40 +220,55 @@ pub fn installDep(
     cwd.createDirPath(io, manifest.STORE_DIR ++ "/plugins") catch return FetchError.IoFailed;
     cwd.createDirPath(io, manifest.STORE_DIR ++ "/bin") catch return FetchError.IoFailed;
 
-    var resolved: []u8 = undefined;
-    errdefer allocator.free(resolved);
+    var resolved: ?[]u8 = null;
+    errdefer if (resolved) |r| allocator.free(r);
+    var url_dest_file: ?[]u8 = null;
+    defer if (url_dest_file) |df| allocator.free(df);
+    // Clean up partially downloaded or hash-mismatched installs on any error.
+    errdefer cwd.deleteTree(io, install_rel) catch {};
 
     switch (dep.source) {
         .path => {
             const src_p = dep.path orelse return FetchError.MissingSourceField;
+            if (src_p.len == 0 or src_p[0] == '-') return FetchError.MissingSourceField;
             cwd.deleteTree(io, install_rel) catch {};
-            try runCmd(io, &.{ "cp", "-R", src_p, install_rel }, .inherit);
+            try runCmd(io, &.{ "cp", "-R", "--", src_p, install_rel }, .inherit);
             resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
         },
         .url => {
             const url = dep.url orelse return FetchError.MissingSourceField;
+            if (!(std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) or !manifest.isSafeGitUrl(url)) {
+                return FetchError.MissingSourceField;
+            }
             cwd.deleteTree(io, install_rel) catch {};
             cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
-            const base_name = if (std.mem.lastIndexOfScalar(u8, url, '/')) |i| url[i + 1 ..] else "asset.bin";
+            const raw_base = if (std.mem.lastIndexOfScalar(u8, url, '/')) |i| url[i + 1 ..] else "asset.bin";
+            const base_name = if (manifest.isSafeName(raw_base)) raw_base else "asset.bin";
             const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
-            defer allocator.free(dest_file);
-            try runCmd(io, &.{ "curl", "-fL", "--retry", "3", "-o", dest_file, url }, .inherit);
+            url_dest_file = dest_file;
+            try runCmd(io, &.{ "curl", "-fL", "--retry", "3", "-o", dest_file, "--", url }, .inherit);
             resolved = try allocator.dupe(u8, url);
         },
         .github, .git => {
             const git_url = if (dep.source == .github) blk_g: {
                 const repo = dep.repo orelse return FetchError.MissingSourceField;
+                if (!manifest.isSafeRelPath(repo)) return FetchError.MissingSourceField;
                 break :blk_g try std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{repo});
             } else try allocator.dupe(u8, dep.url orelse return FetchError.MissingSourceField);
             defer allocator.free(git_url);
+            if (!manifest.isSafeGitUrl(git_url)) return FetchError.MissingSourceField;
 
-            const rev = dep.rev orelse "main";
+            const rev = dep.rev orelse "HEAD";
+            if (rev.len == 0 or rev[0] == '-') return FetchError.MissingSourceField;
             cwd.deleteTree(io, install_rel) catch {};
-            try runCmd(io, &.{ "git", "clone", "--depth", "1", git_url, install_rel }, .inherit);
-            if (!std.mem.eql(u8, rev, "HEAD") and !std.mem.eql(u8, rev, "main")) {
-                // Fetch specific tag/branch/SHA cleanly.
-                runCmd(io, &.{ "git", "-C", install_rel, "fetch", "--depth", "1", "origin", rev }, .inherit) catch {};
-                try runCmd(io, &.{ "git", "-C", install_rel, "checkout", "FETCH_HEAD" }, .inherit);
+            try runCmd(io, &.{ "git", "clone", "--depth", "1", "--", git_url, install_rel }, .inherit);
+            if (!std.mem.eql(u8, rev, "HEAD")) {
+                if (runCmd(io, &.{ "git", "-C", install_rel, "fetch", "--depth", "1", "origin", "--", rev }, .inherit)) {
+                    try runCmd(io, &.{ "git", "-C", install_rel, "checkout", "--detach", "FETCH_HEAD" }, .inherit);
+                } else |_| {
+                    try runCmd(io, &.{ "git", "-C", install_rel, "fetch", "--unshallow", "origin" }, .inherit);
+                    try runCmd(io, &.{ "git", "-C", install_rel, "checkout", "--detach", rev }, .inherit);
+                }
             }
             const rev_out = try runCmdCapture(allocator, io, &.{ "git", "-C", install_rel, "rev-parse", "HEAD" });
             defer allocator.free(rev_out);
@@ -250,11 +278,14 @@ pub fn installDep(
         .hf => {
             const repo = dep.repo orelse return FetchError.MissingSourceField;
             const rev = dep.rev orelse "main";
+            if (!manifest.isSafeRelPath(repo) or rev.len == 0 or rev[0] == '-' or std.mem.indexOfAny(u8, rev, "?# \t\r\n") != null) {
+                return FetchError.MissingSourceField;
+            }
             cwd.deleteTree(io, install_rel) catch {};
             cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
 
-            // Query Hugging Face tree API for the file list at `rev`.
-            const api_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/api/models/{s}/tree/{s}", .{ repo, rev });
+            // Query Hugging Face recursive tree API for the file list at `rev`.
+            const api_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/api/models/{s}/tree/{s}?recursive=true", .{ repo, rev });
             defer allocator.free(api_url);
 
             var curl_args: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -266,7 +297,7 @@ pub fn installDep(
                 auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
                 try curl_args.appendSlice(allocator, &.{ "-H", auth_hdr.? });
             }
-            try curl_args.append(allocator, api_url);
+            try curl_args.appendSlice(allocator, &.{ "--", api_url });
 
             const tree_json = try runCmdCapture(allocator, io, curl_args.items);
             defer allocator.free(tree_json);
@@ -282,6 +313,7 @@ pub fn installDep(
                 const p_val = item.object.get("path") orelse continue;
                 if (p_val != .string) continue;
                 const fpath = p_val.string;
+                if (!manifest.isSafeRelPath(fpath)) return FetchError.IoFailed;
                 if (!matchesAnyPattern(dep.files.items, fpath)) continue;
 
                 const dl_url = try std.fmt.allocPrint(allocator, "https://huggingface.co/{s}/resolve/{s}/{s}", .{ repo, rev, fpath });
@@ -295,18 +327,33 @@ pub fn installDep(
                 defer dl_args.deinit(allocator);
                 try dl_args.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "-o", out_path });
                 if (auth_hdr) |ah| try dl_args.appendSlice(allocator, &.{ "-H", ah });
-                try dl_args.append(allocator, dl_url);
+                try dl_args.appendSlice(allocator, &.{ "--", dl_url });
                 try runCmd(io, dl_args.items, .inherit);
             }
             resolved = try std.fmt.allocPrint(allocator, "hf://{s}@{s}", .{ repo, rev });
         },
     }
 
-    // Optional build command (e.g. compiling a kernel plugin with `zig build -Doptimize=ReleaseFast`).
+    // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
+    // For direct `.url` downloads, accept either the downloaded file's raw SHA-256 or the directory tree hash.
+    const pre_digest = try sha256Path(allocator, install_rel);
+    if (dep.sha256) |expected| {
+        var matched = std.ascii.eqlIgnoreCase(expected, &pre_digest);
+        if (!matched) {
+            if (url_dest_file) |df| {
+                const file_digest = try sha256File(allocator, df);
+                if (std.ascii.eqlIgnoreCase(expected, &file_digest)) matched = true;
+            }
+        }
+        if (!matched) {
+            std.debug.print("qpk: SHA-256 mismatch for '{s}': expected {s}, got {s}\n", .{ dep.name, expected, pre_digest });
+            return FetchError.HashMismatch;
+        }
+    }
+
+    // Optional build command executed with safe `cwd` (zero shell interpolation of `install_rel`!).
     if (dep.build_cmd) |bcmd| {
-        const sub_cmd = try std.fmt.allocPrint(allocator, "cd '{s}' && {s}", .{ install_rel, bcmd });
-        defer allocator.free(sub_cmd);
-        try runCmd(io, &.{ "/bin/sh", "-c", sub_cmd }, .inherit);
+        try runCmd(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel });
     }
 
     // Auto-wire compiled `.dylib` / `.so` plugins from `kind = "kernel"` packages into `.quickpack/plugins/`.
@@ -314,22 +361,19 @@ pub fn installDep(
         try wireKernelPlugins(allocator, io, install_rel);
     }
 
-    // Compute and verify deterministic SHA-256 digest!
-    const digest = try sha256Path(allocator, install_rel);
-    if (dep.sha256) |expected| {
-        if (!std.ascii.eqlIgnoreCase(expected, &digest)) {
-            std.debug.print("qpk: SHA-256 mismatch for '{s}': expected {s}, got {s}\n", .{ dep.name, expected, digest });
-            return FetchError.HashMismatch;
-        }
-    }
+    // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`).
+    const final_digest = if (dep.build_cmd != null) try sha256Path(allocator, install_rel) else pre_digest;
+    const name_dup = try allocator.dupe(u8, dep.name);
+    errdefer allocator.free(name_dup);
+    const sha_dup = try allocator.dupe(u8, &final_digest);
 
     return .{
-        .name = try allocator.dupe(u8, dep.name),
+        .name = name_dup,
         .kind = dep.kind,
         .source = dep.source,
-        .resolved = resolved,
+        .resolved = resolved.?,
         .install_path = install_rel,
-        .sha256 = try allocator.dupe(u8, &digest),
+        .sha256 = sha_dup,
     };
 }
 
@@ -340,14 +384,15 @@ fn wireKernelPlugins(allocator: Allocator, io: std.Io, install_rel: []const u8) 
         for (files.items) |f| allocator.free(f);
         files.deinit(allocator);
     }
-    try collectFilesRec(allocator, install_rel, "", &files);
+    try collectFilesRec(allocator, install_rel, "", &files, 0);
     for (files.items) |rel| {
         if (!std.mem.endsWith(u8, rel, suffix)) continue;
         const base = if (std.mem.lastIndexOfScalar(u8, rel, '/')) |i| rel[i + 1 ..] else rel;
+        if (!manifest.isSafeName(base)) continue;
         const src = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
         defer allocator.free(src);
         const dst = try std.fmt.allocPrint(allocator, "{s}/plugins/{s}", .{ manifest.STORE_DIR, base });
         defer allocator.free(dst);
-        runCmd(io, &.{ "cp", "-f", src, dst }, .inherit) catch {};
+        try runCmd(io, &.{ "cp", "-f", "--", src, dst }, .inherit);
     }
 }

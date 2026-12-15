@@ -75,6 +75,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
+    const qq_mod = b.addModule("quick_quant", .{
+        .root_source_file = b.path("packages/quick-quant/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quick-draft + quick-batch + quickpack.
     const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quick-draft, quick-batch, and quickpack");
@@ -116,6 +123,22 @@ pub fn build(b: *std.Build) void {
         .root_module = qb_test_mod,
     });
     test_step.dependOn(&b.addRunArtifact(qb_tests).step);
+
+    const qq_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quick-quant/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quick_quant", .module = qq_mod },
+        },
+    });
+    const qq_tests = b.addTest(.{
+        .name = "quick-quant-test",
+        .root_module = qq_test_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(qq_tests).step);
 
     const qpk_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickpack/src/tests.zig"),
@@ -184,4 +207,22 @@ pub fn build(b: *std.Build) void {
     });
     const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
     qpk_step.dependOn(&b.addInstallArtifact(qpk_exe, .{}).step);
+
+    // Quick-Quant (`qquant`) CLI binary (`zig build qquant` -> `zig-out/bin/qquant`).
+    const qquant_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quick-quant/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quick_quant", .module = qq_mod },
+        },
+    });
+    const qquant_exe = b.addExecutable(.{
+        .name = "qquant",
+        .root_module = qquant_mod,
+    });
+    const qquant_step = b.step("qquant", "Build the Quick-Quant (`qquant`) quantization & conversion CLI");
+    qquant_step.dependOn(&b.addInstallArtifact(qquant_exe, .{}).step);
 }

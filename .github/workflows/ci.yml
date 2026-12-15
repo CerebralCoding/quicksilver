@@ -22,7 +22,7 @@ jobs:
 
       - name: Static checks (zero @cImport)
         run: |
-          if grep -rn "@cImport" src/ build.zig; then
+          if grep -rn "@cImport(" src/ packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
@@ -38,10 +38,13 @@ jobs:
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
           nm -gU zig-out/lib/libquicksilver.dylib | grep -E "(_qs_ext_|_mlx_)" | head -n 40
 
-      - name: Build Quickpack (`qpk`) CLI
+      - name: Build Quickpack (`qpk`) & Quick-Quant (`qquant`) CLIs
         run: |
           zig build qpk -Doptimize=ReleaseFast
           ./zig-out/bin/qpk --version
+          zig build qquant -Doptimize=ReleaseFast
+          ./zig-out/bin/qquant formats
+          ./zig-out/bin/qquant bench
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast

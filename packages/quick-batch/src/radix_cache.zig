@@ -127,6 +127,7 @@ pub const RadixPrefixCache = struct {
                 .last_access_tick = now,
                 .alive = true,
             });
+            errdefer _ = self.nodes.pop();
             try self.nodes.items[cur].children.append(self.allocator, new_id);
             inserted += 1;
             cur = new_id;
@@ -134,10 +135,11 @@ pub const RadixPrefixCache = struct {
         return .{ .leaf_node = cur, .inserted_pages = inserted };
     }
 
-    /// Pin all nodes from `leaf_node` up to root so they cannot be evicted while in-flight.
+    /// Pin all alive nodes from `leaf_node` up to root so they cannot be evicted while in-flight.
     pub fn pinChain(self: *RadixPrefixCache, leaf_node: u32) void {
         var cur = leaf_node;
         while (cur != 0 and cur < self.nodes.items.len) {
+            if (!self.nodes.items[cur].alive) break;
             self.nodes.items[cur].pin_count += 1;
             cur = self.nodes.items[cur].parent;
         }
@@ -173,13 +175,14 @@ pub const RadixPrefixCache = struct {
                     }
                 }
                 if (has_alive_child) continue;
-                if (n.last_access_tick < best_tick) {
+                if (best_idx == null or n.last_access_tick < best_tick) {
                     best_tick = n.last_access_tick;
                     best_idx = @intCast(idx);
                 }
             }
             const vic_id = best_idx orelse break;
             const vic = &self.nodes.items[vic_id];
+            const parent_id = vic.parent;
             vic.alive = false;
             if (vic.page_id) |pid| {
                 out_freed_pages[evicted] = pid;
@@ -188,6 +191,16 @@ pub const RadixPrefixCache = struct {
             if (vic.tokens.len > 0) {
                 self.allocator.free(vic.tokens);
                 vic.tokens = &.{};
+            }
+            vic.children.deinit(self.allocator);
+            vic.children = .empty;
+            // Remove `vic_id` from parent's children list so lookups don't degrade over time.
+            const p_children = &self.nodes.items[parent_id].children;
+            for (p_children.items, 0..) |cid, ci| {
+                if (cid == vic_id) {
+                    _ = p_children.swapRemove(ci);
+                    break;
+                }
             }
         }
         return evicted;

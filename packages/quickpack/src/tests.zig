@@ -120,3 +120,31 @@ test "quickpack.fetcher: wildcard glob matching" {
     try std.testing.expect(fetcher.globMatch("config.json", "config.json"));
     try std.testing.expect(fetcher.globMatch("model-?????.safetensors", "model-00001.safetensors"));
 }
+
+test "quickpack.manifest: path traversal and git argument-injection validators" {
+    // Dependency / version names.
+    try std.testing.expect(manifest.isSafeName("qwen4_hint4l"));
+    try std.testing.expect(manifest.isSafeName("v0.1.0-rc1"));
+    try std.testing.expect(!manifest.isSafeName(""));
+    try std.testing.expect(!manifest.isSafeName("."));
+    try std.testing.expect(!manifest.isSafeName(".."));
+    try std.testing.expect(!manifest.isSafeName("-badflag"));
+    try std.testing.expect(!manifest.isSafeName("../escape"));
+    try std.testing.expect(!manifest.isSafeName("a/b"));
+
+    // Relative paths inside repo / `.quickpack/`.
+    try std.testing.expect(manifest.isSafeRelPath(".quickpack/weights/qwen4"));
+    try std.testing.expect(manifest.isSafeRelPath("model-00001.safetensors"));
+    try std.testing.expect(!manifest.isSafeRelPath("/etc/passwd"));
+    try std.testing.expect(!manifest.isSafeRelPath("../outside"));
+    try std.testing.expect(!manifest.isSafeRelPath("a/../b"));
+    try std.testing.expect(!manifest.isSafeRelPath("a\\b"));
+    try std.testing.expect(!manifest.isSafeRelPath("-dash"));
+
+    // Git / HTTPS URLs.
+    try std.testing.expect(manifest.isSafeGitUrl("https://github.com/davidtai/quicksilver.git"));
+    try std.testing.expect(manifest.isSafeGitUrl("ssh://git@myserver.local/ml/kernels.git"));
+    try std.testing.expect(!manifest.isSafeGitUrl("--upload-pack=evil"));
+    try std.testing.expect(!manifest.isSafeGitUrl("file:///etc/passwd"));
+    try std.testing.expect(!manifest.isSafeGitUrl("https://evil.com/repo\nfoo"));
+}

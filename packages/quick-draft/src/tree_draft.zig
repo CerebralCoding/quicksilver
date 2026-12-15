@@ -87,7 +87,7 @@ pub const SpecTree = struct {
         if (out_tokens.len < self.len or out_positions.len < self.len) return TreeError.InvalidShape;
         for (0..self.len) |i| {
             out_tokens[i] = self.nodes[i].token_id;
-            out_positions[i] = base_pos + @as(i32, self.nodes[i].depth);
+            out_positions[i] = std.math.add(i32, base_pos, @as(i32, self.nodes[i].depth)) catch return TreeError.InvalidShape;
         }
         return self.len;
     }
@@ -97,7 +97,7 @@ pub const SpecTree = struct {
     pub fn buildTreeAttentionMask(self: *const SpecTree, out_mask_u8: []u8) TreeError!void {
         const n = self.len;
         if (n == 0) return TreeError.EmptyTree;
-        if (out_mask_u8.len < n * n) return TreeError.InvalidShape;
+        if (n > MAX_TREE_NODES or out_mask_u8.len < n * n) return TreeError.InvalidShape;
         for (0..n) |i| {
             const am = self.nodes[i].ancestor_mask;
             const row = out_mask_u8[i * n .. (i + 1) * n];
@@ -170,9 +170,11 @@ pub fn verifyGreedy(tree: *const SpecTree, target_argmax: []const i32) TreeError
     return res;
 }
 
-/// Deterministic speculative (stochastic) tree verification using standard Leviathan/Chen
+/// Deterministic speculative (stochastic) tree verification using SpecInfer sequential
 /// rejection sampling with pre-drawn uniform numbers `u_draws[0..tree.len]` in `[0, 1)`:
-/// - `target_child_prob[child]` = `p_target(child.token_id | parent)`
+/// - `target_child_prob[child]` = target probability `p_target(child.token_id | parent)` conditioned
+///   on prior siblings having been rejected (for linear chains or mutually-disjoint token siblings,
+///   this is the standard Leviathan/Chen `p_target(token | parent)`).
 /// - `fallback_tokens[node]` = token sampled from residual distribution `norm(max(0, p_target - p_draft))`
 ///   at `node` when no child is accepted.
 pub fn verifySpeculative(
@@ -196,10 +198,13 @@ pub fn verifySpeculative(
         for (cur + 1..tree.len) |ci| {
             const node = tree.nodes[ci];
             if (node.parent != cur) continue;
-            const q = @max(node.draft_prob, 1e-12);
-            const p = @max(target_child_prob[ci], 0.0);
+            const raw_q = if (std.math.isFinite(node.draft_prob)) node.draft_prob else 0.0;
+            const raw_p = if (std.math.isFinite(target_child_prob[ci])) target_child_prob[ci] else 0.0;
+            const raw_u = if (std.math.isFinite(u_draws[ci])) u_draws[ci] else 1.0;
+            const q = @max(raw_q, 1e-12);
+            const p = @max(raw_p, 0.0);
             const accept_prob = @min(1.0, p / q);
-            if (u_draws[ci] < accept_prob) {
+            if (raw_u < accept_prob) {
                 accepted_child = @intCast(ci);
                 break;
             }

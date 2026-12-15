@@ -105,14 +105,17 @@ fn cmdAdd(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     defer m.deinit();
 
     var dep = try manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind);
-    errdefer dep.deinit(allocator);
+    var dep_owned = true;
+    errdefer if (dep_owned) dep.deinit(allocator);
     if (explicit_sha) |h| {
+        const dup = try allocator.dupe(u8, h);
         if (dep.sha256) |old| allocator.free(old);
-        dep.sha256 = try allocator.dupe(u8, h);
+        dep.sha256 = dup;
     }
     if (explicit_build) |bc| {
+        const dup = try allocator.dupe(u8, bc);
         if (dep.build_cmd) |old| allocator.free(old);
-        dep.build_cmd = try allocator.dupe(u8, bc);
+        dep.build_cmd = dup;
     }
 
     const dep_name = try allocator.dupe(u8, dep.name);
@@ -120,6 +123,7 @@ fn cmdAdd(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
 
     _ = m.removeDep(dep.name);
     try m.deps.append(allocator, dep);
+    dep_owned = false;
     try writeManifest(allocator, io, &m);
     std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 
@@ -167,9 +171,12 @@ fn cmdInstall(allocator: std.mem.Allocator, io: std.Io, filter_names: []const []
             if (!want) continue;
         }
         std.debug.print("qpk: installing [{s}] {s} ({s})...\n", .{ d.kind.sectionPrefix(), d.name, d.source.asString() });
-        const lock_ent = try fetcher.installDep(allocator, io, d);
+        var lock_ent = try fetcher.installDep(allocator, io, d);
+        var lock_owned = true;
+        errdefer if (lock_owned) lock_ent.deinit(allocator);
         std.debug.print("qpk: installed {s} -> {s} (sha256={s})\n", .{ lock_ent.name, lock_ent.install_path, lock_ent.sha256[0..16] });
         try lf.upsert(lock_ent);
+        lock_owned = false;
         installed += 1;
     }
 
@@ -188,6 +195,10 @@ fn cmdVerify(allocator: std.mem.Allocator, io: std.Io) !void {
 
     var ok: usize = 0;
     for (lf.entries.items) |e| {
+        if (!std.mem.startsWith(u8, e.install_path, manifest.STORE_DIR ++ "/") or !manifest.isSafeRelPath(e.install_path)) {
+            std.debug.print("qpk verify: FAIL {s}: unsafe install_path '{s}'\n", .{ e.name, e.install_path });
+            return error.InvalidPath;
+        }
         const got = try fetcher.sha256Path(allocator, e.install_path);
         if (!std.ascii.eqlIgnoreCase(e.sha256, &got)) {
             std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, e.install_path, e.sha256, got });
@@ -272,7 +283,7 @@ pub fn main(init: std.process.Init) !void {
 
     var arg_list: std.ArrayListUnmanaged([]const u8) = .empty;
     defer arg_list.deinit(gpa);
-    var it = try init.minimal.args.initAllocator(gpa);
+    var it = try init.minimal.args.iterateAllocator(gpa);
     defer it.deinit();
     while (it.next()) |a| {
         try arg_list.append(gpa, a);

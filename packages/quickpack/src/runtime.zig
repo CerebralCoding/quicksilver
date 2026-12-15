@@ -29,9 +29,10 @@ pub fn activeRuntimeDir(allocator: Allocator) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/current", .{h});
 }
 
-fn runShell(io: std.Io, argv: []const []const u8) !void {
+fn runProc(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) !void {
     var child = try std.process.spawn(io, .{
         .argv = argv,
+        .cwd = cwd,
         .stdin = .ignore,
         .stdout = .inherit,
         .stderr = .inherit,
@@ -51,6 +52,7 @@ pub fn installVersion(
     version: []const u8,
     repo_url: []const u8,
 ) ![]u8 {
+    if (!manifest.isSafeName(version) or !manifest.isSafeGitUrl(repo_url)) return error.InvalidArgs;
     const root = try toolchainsRoot(allocator);
     defer allocator.free(root);
     const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, version });
@@ -59,28 +61,33 @@ pub fn installVersion(
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, root) catch {};
     cwd.deleteTree(io, dest) catch {};
+    errdefer cwd.deleteTree(io, dest) catch {};
 
     std.debug.print("qpk: installing Quicksilver runtime '{s}' from {s}...\n", .{ version, repo_url });
-    try runShell(io, &.{ "git", "clone", "--depth", "1", repo_url, dest });
-    if (!std.mem.eql(u8, version, "main") and !std.mem.eql(u8, version, "latest")) {
-        runShell(io, &.{ "git", "-C", dest, "fetch", "--depth", "1", "origin", version }) catch {};
-        try runShell(io, &.{ "git", "-C", dest, "checkout", "FETCH_HEAD" });
+    try runProc(io, &.{ "git", "clone", "--depth", "1", "--", repo_url, dest }, .inherit);
+    if (!std.mem.eql(u8, version, "latest")) {
+        if (runProc(io, &.{ "git", "-C", dest, "fetch", "--depth", "1", "origin", "--", version }, .inherit)) {
+            try runProc(io, &.{ "git", "-C", dest, "checkout", "--detach", "FETCH_HEAD" }, .inherit);
+        } else |_| {
+            try runProc(io, &.{ "git", "-C", dest, "fetch", "--unshallow", "origin" }, .inherit);
+            try runProc(io, &.{ "git", "-C", dest, "checkout", "--detach", version }, .inherit);
+        }
     }
 
-    // Build `libquicksilver` (`-Dexport-mlx-abi=true`) and `qpk` into `<dest>/zig-out/`.
-    const build_cmd = try std.fmt.allocPrint(
-        allocator,
-        "cd '{s}' && zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true && zig build qpk -Doptimize=ReleaseFast && mkdir -p bin lib && cp -f zig-out/bin/qpk bin/qpk && cp -f zig-out/lib/libquicksilver.* lib/",
-        .{dest},
-    );
-    defer allocator.free(build_cmd);
-    try runShell(io, &.{ "/bin/sh", "-c", build_cmd });
+    // Build `libquicksilver` (`-Dexport-mlx-abi=true`) and `qpk` directly via argv (zero shell interpolation!).
+    const dest_cwd: std.process.Child.Cwd = .{ .path = dest };
+    try runProc(io, &.{ "zig", "build", "lib", "-Doptimize=ReleaseFast", "-Dexport-mlx-abi=true" }, dest_cwd);
+    try runProc(io, &.{ "zig", "build", "qpk", "-Doptimize=ReleaseFast" }, dest_cwd);
+    try runProc(io, &.{ "mkdir", "-p", "bin", "lib" }, dest_cwd);
+    try runProc(io, &.{ "cp", "-f", "--", "zig-out/bin/qpk", "bin/qpk" }, dest_cwd);
+    try runProc(io, &.{ "/bin/sh", "-c", "cp -f zig-out/lib/libquicksilver.* lib/" }, dest_cwd);
     std.debug.print("qpk: installed Quicksilver '{s}' at {s}\n", .{ version, dest });
     return dest;
 }
 
 /// Switches `~/.quickpack/current` (and `.quickpack/runtime` if inside a project) to `version`.
 pub fn useVersion(allocator: Allocator, io: std.Io, version: []const u8) !void {
+    if (!manifest.isSafeName(version)) return error.InvalidArgs;
     const root = try toolchainsRoot(allocator);
     defer allocator.free(root);
     const target = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, version });
@@ -88,18 +95,14 @@ pub fn useVersion(allocator: Allocator, io: std.Io, version: []const u8) !void {
     const current_link = try activeRuntimeDir(allocator);
     defer allocator.free(current_link);
 
-    const cmd = try std.fmt.allocPrint(allocator, "ln -sfn '{s}' '{s}'", .{ target, current_link });
-    defer allocator.free(cmd);
-    try runShell(io, &.{ "/bin/sh", "-c", cmd });
+    const cwd = std.Io.Dir.cwd();
+    _ = cwd.statFile(io, target, .{}) catch return error.VersionNotInstalled;
+    try runProc(io, &.{ "ln", "-sfn", "--", target, current_link }, .inherit);
 
     // Also pin `.quickpack/runtime` if `.quickpack` exists in cwd.
-    const proj_cmd = try std.fmt.allocPrint(
-        allocator,
-        "if [ -d '{s}' ]; then ln -sfn '{s}' '{s}/runtime'; fi",
-        .{ manifest.STORE_DIR, target, manifest.STORE_DIR },
-    );
-    defer allocator.free(proj_cmd);
-    runShell(io, &.{ "/bin/sh", "-c", proj_cmd }) catch {};
+    if (cwd.statFile(io, manifest.STORE_DIR, .{})) |_| {
+        runProc(io, &.{ "ln", "-sfn", "--", target, manifest.STORE_DIR ++ "/runtime" }, .inherit) catch {};
+    } else |_| {}
     std.debug.print("qpk: active Quicksilver runtime -> {s} ({s})\n", .{ version, target });
 }
 
@@ -107,7 +110,7 @@ pub fn useVersion(allocator: Allocator, io: std.Io, version: []const u8) !void {
 pub fn listVersions(allocator: Allocator) !void {
     const root = try toolchainsRoot(allocator);
     defer allocator.free(root);
-    const root_z = try allocator.dupeZ(u8, root);
+    const root_z = try allocator.dupeSentinel(u8, root, 0);
     defer allocator.free(root_z);
 
     const dir = std.c.opendir(root_z.ptr) orelse {

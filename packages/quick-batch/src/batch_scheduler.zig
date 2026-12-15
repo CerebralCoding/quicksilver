@@ -68,7 +68,9 @@ pub const BatchScheduler = struct {
     lane_owner: []?u64,
 
     pub fn init(allocator: Allocator, cfg: BatchSchedulerConfig) !BatchScheduler {
-        if (cfg.max_batch_size == 0 or cfg.max_prefill_chunk_tokens == 0) return error.InvalidShape;
+        if (cfg.max_batch_size == 0 or cfg.max_batch_size > std.math.maxInt(u16) or cfg.max_prefill_chunk_tokens == 0) {
+            return error.InvalidShape;
+        }
         const lane_owner = try allocator.alloc(?u64, cfg.max_batch_size);
         @memset(lane_owner, null);
         return .{
@@ -158,16 +160,19 @@ pub const BatchScheduler = struct {
             }
         }
 
+        const prefill = try pre_list.toOwnedSlice(allocator);
+        errdefer allocator.free(prefill);
+        const decode = try dec_list.toOwnedSlice(allocator);
         return .{
-            .prefill = try pre_list.toOwnedSlice(allocator),
-            .decode = try dec_list.toOwnedSlice(allocator),
+            .prefill = prefill,
+            .decode = decode,
         };
     }
 
     pub fn commitPrefill(self: *BatchScheduler, request_id: u64, tokens_processed: usize) void {
         for (self.requests.items) |*req| {
             if (req.request_id != request_id or req.phase != .prefilling) continue;
-            req.prefilled_tokens = @min(req.prompt_len, req.prefilled_tokens + tokens_processed);
+            req.prefilled_tokens = @min(req.prompt_len, req.prefilled_tokens +| tokens_processed);
             if (req.prefilled_tokens >= req.prompt_len) {
                 req.phase = .decoding;
             }
@@ -176,22 +181,23 @@ pub const BatchScheduler = struct {
     }
 
     pub fn commitDecode(self: *BatchScheduler, request_id: u64, accepted_tokens: usize, hit_eos: bool) void {
-        for (self.requests.items) |*req| {
+        for (self.requests.items, 0..) |*req, idx| {
             if (req.request_id != request_id or req.phase != .decoding) continue;
-            req.generated_tokens += accepted_tokens;
+            req.generated_tokens +|= accepted_tokens;
             if (hit_eos or req.generated_tokens >= req.max_new_tokens) {
                 req.phase = .finished;
                 if (req.lane) |l| {
                     self.releaseLane(l);
                     req.lane = null;
                 }
+                _ = self.requests.orderedRemove(idx);
             }
             return;
         }
     }
 
     pub fn cancel(self: *BatchScheduler, request_id: u64) bool {
-        for (self.requests.items) |*req| {
+        for (self.requests.items, 0..) |*req, idx| {
             if (req.request_id != request_id) continue;
             if (req.phase == .finished or req.phase == .cancelled) return false;
             req.phase = .cancelled;
@@ -199,6 +205,7 @@ pub const BatchScheduler = struct {
                 self.releaseLane(l);
                 req.lane = null;
             }
+            _ = self.requests.orderedRemove(idx);
             return true;
         }
         return false;

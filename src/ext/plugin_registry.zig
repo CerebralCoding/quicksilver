@@ -342,7 +342,7 @@ pub const PluginRegistry = struct {
                 existing.deinit = desc.deinit;
                 existing.owner_handle = tls_loading_handle;
             } else {
-                const name_z = self.allocator.dupeZ(u8, name_slice) catch return Error.OutOfMemory;
+                const name_z = self.allocator.dupeSentinel(u8, name_slice, 0) catch return Error.OutOfMemory;
                 errdefer self.allocator.free(name_z);
                 const entry: OpEntry = .{
                     .name_z = name_z,
@@ -504,7 +504,7 @@ pub const PluginRegistry = struct {
     /// Any ops registered by a failing plugin are rolled back BEFORE `dlclose`.
     pub fn loadPlugin(self: *PluginRegistry, path: []const u8) Error!void {
         if (path.len == 0) return Error.InvalidShape;
-        const path_z = self.allocator.dupeZ(u8, path) catch return Error.OutOfMemory;
+        const path_z = self.allocator.dupeSentinel(u8, path, 0) catch return Error.OutOfMemory;
         defer self.allocator.free(path_z);
 
         const p_path = self.allocator.dupe(u8, path) catch return Error.OutOfMemory;
@@ -575,7 +575,7 @@ pub const PluginRegistry = struct {
     /// Returns the number of plugins successfully loaded.
     pub fn loadPluginsFromDir(self: *PluginRegistry, dir_path: []const u8) usize {
         const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
-        const dir_z = self.allocator.dupeZ(u8, dir_path) catch return 0;
+        const dir_z = self.allocator.dupeSentinel(u8, dir_path, 0) catch return 0;
         defer self.allocator.free(dir_z);
 
         const dir = std.c.opendir(dir_z.ptr) orelse return 0;

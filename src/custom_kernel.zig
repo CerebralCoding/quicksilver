@@ -282,7 +282,7 @@ pub fn generateSource(
     sw.writeAll(desc.source) catch return Error.OutOfMemory;
     sw.writeAll("\n}\n") catch return Error.OutOfMemory;
 
-    const fn_name_z = allocator.dupeZ(u8, fn_name) catch return Error.OutOfMemory;
+    const fn_name_z = allocator.dupeSentinel(u8, fn_name, 0) catch return Error.OutOfMemory;
     errdefer allocator.free(fn_name_z);
     const source_owned = src_aw.toOwnedSlice() catch return Error.OutOfMemory;
 

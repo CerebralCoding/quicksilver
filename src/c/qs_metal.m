@@ -4,6 +4,9 @@
 // - Strictly lazy MTLCreateSystemDefaultDevice() (never runs at load / headless CI).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <unistd.h>
+#include <stdlib.h>
 
 #include "qs_metal.h"
 
@@ -180,6 +183,55 @@ QS_HIDDEN size_t qs_buffer_length(void* buf) {
     return (size_t)[b length];
 }
 
+static NSString* resolve_pso_cache_dir(void) {
+    const char* disable = getenv("QUICKSILVER_PSO_CACHE");
+    if (disable != NULL && strcmp(disable, "0") == 0) return nil;
+    const char* custom = getenv("QUICKSILVER_PSO_CACHE_DIR");
+    if (custom != NULL && custom[0] != '\0') {
+        return [NSString stringWithUTF8String:custom];
+    }
+    const char* home = getenv("HOME");
+    if (home == NULL || home[0] == '\0') return nil;
+    return [NSString stringWithFormat:@"%s/.cache/quicksilver/pso", home];
+}
+
+static NSString* compute_pso_cache_key(
+    id<MTLDevice> d,
+    MTLLanguageVersion lang_ver,
+    int math_mode,
+    const char* fn_name,
+    const char* source,
+    size_t source_len) {
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const char* dev_nm = d.name ? d.name.UTF8String : "AppleGPU";
+    CC_SHA256_Update(&ctx, dev_nm, (CC_LONG)strlen(dev_nm));
+    uint32_t lv = (uint32_t)lang_ver;
+    int32_t mm = (int32_t)math_mode;
+    CC_SHA256_Update(&ctx, &lv, sizeof(lv));
+    CC_SHA256_Update(&ctx, &mm, sizeof(mm));
+    CC_SHA256_Update(&ctx, fn_name, (CC_LONG)strlen(fn_name));
+    CC_SHA256_Update(&ctx, "\0", 1);
+    const uint8_t* p = (const uint8_t*)source;
+    size_t rem = source_len;
+    while (rem > 0) {
+        CC_LONG chunk = (rem > 0x40000000u) ? 0x40000000u : (CC_LONG)rem;
+        CC_SHA256_Update(&ctx, p, chunk);
+        p += chunk;
+        rem -= (size_t)chunk;
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    static const char kHex[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        hex[i * 2] = kHex[(digest[i] >> 4) & 0xF];
+        hex[i * 2 + 1] = kHex[digest[i] & 0xF];
+    }
+    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+    return [NSString stringWithUTF8String:hex];
+}
+
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,
     const char* source,
@@ -200,7 +252,8 @@ QS_HIDDEN void* qs_pipeline_compile(
             return NULL;
         }
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-        opts.languageVersion = detect_metal_version();
+        MTLLanguageVersion lang_ver = detect_metal_version();
+        opts.languageVersion = lang_ver;
         if (@available(macOS 15, *)) {
             if (math_mode == QS_MATH_PRECISE) {
                 opts.mathMode = MTLMathModeSafe;
@@ -234,11 +287,63 @@ QS_HIDDEN void* qs_pipeline_compile(
             return NULL;
         }
 
-        err = nil;
-        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithFunction:fn error:&err];
+        id<MTLComputePipelineState> pso = nil;
+        NSString* cache_dir = resolve_pso_cache_dir();
+        NSString* archive_path = nil;
+        if (cache_dir != nil) {
+            NSString* key = compute_pso_cache_key(d, lang_ver, math_mode, fn_name, source, source_len);
+            archive_path = [cache_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mtlbarchive", key]];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
+                MTLBinaryArchiveDescriptor* bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+                bdesc.url = [NSURL fileURLWithPath:archive_path];
+                NSError* berr = nil;
+                id<MTLBinaryArchive> bin = [d newBinaryArchiveWithDescriptor:bdesc error:&berr];
+                if (bin != nil) {
+                    MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+                    pdesc.computeFunction = fn;
+                    pdesc.binaryArchives = @[bin];
+                    NSError* hitErr = nil;
+                    pso = [d newComputePipelineStateWithDescriptor:pdesc
+                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                        reflection:nil
+                                                             error:&hitErr];
+                }
+            }
+        }
+
         if (pso == nil) {
-            set_err_ns("newComputePipelineStateWithFunction failed", err);
-            return NULL;
+            err = nil;
+            MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+            pdesc.computeFunction = fn;
+            pso = [d newComputePipelineStateWithDescriptor:pdesc
+                                                   options:MTLPipelineOptionNone
+                                                reflection:nil
+                                                     error:&err];
+            if (pso == nil) {
+                set_err_ns("newComputePipelineStateWithDescriptor failed", err);
+                return NULL;
+            }
+            // Best-effort atomic disk archive write (never fails pipeline creation in read-only sandboxes).
+            if (cache_dir != nil && archive_path != nil) {
+                NSFileManager* fm = [NSFileManager defaultManager];
+                NSError* mkErr = nil;
+                if ([fm createDirectoryAtPath:cache_dir withIntermediateDirectories:YES attributes:nil error:&mkErr]) {
+                    MTLBinaryArchiveDescriptor* wdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+                    NSError* werr = nil;
+                    id<MTLBinaryArchive> wbin = [d newBinaryArchiveWithDescriptor:wdesc error:&werr];
+                    if (wbin != nil && [wbin addComputePipelineFunctionsWithDescriptor:pdesc error:&werr]) {
+                        NSString* tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%p", archive_path, (int)getpid(), (void*)pso];
+                        NSURL* tmp_url = [NSURL fileURLWithPath:tmp_path];
+                        if ([wbin serializeToURL:tmp_url error:&werr]) {
+                            if (rename(tmp_path.UTF8String, archive_path.UTF8String) != 0) {
+                                unlink(tmp_path.UTF8String);
+                            }
+                        } else {
+                            unlink(tmp_path.UTF8String);
+                        }
+                    }
+                }
+            }
         }
         if (out_max_tg_threads != NULL) {
             *out_max_tg_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
