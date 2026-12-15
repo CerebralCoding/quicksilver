@@ -17,7 +17,7 @@ const runtime_mod = @import("runtime.zig");
 const Allocator = std.mem.Allocator;
 
 fn toEnvIdent(allocator: Allocator, name: []const u8) ![]u8 {
-    var out = try allocator.alloc(u8, name.len);
+    const out = try allocator.alloc(u8, name.len);
     for (name, 0..) |c, i| {
         out[i] = if (std.ascii.isAlphanumeric(c)) std.ascii.toUpper(c) else '_';
     }

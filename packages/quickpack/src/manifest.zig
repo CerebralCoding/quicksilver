@@ -222,7 +222,7 @@ pub fn defaultHostEndpoint() []const u8 {
 
 pub fn normalizeEndpointAlloc(allocator: Allocator, raw: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    var lower = try allocator.alloc(u8, trimmed.len);
+    const lower = try allocator.alloc(u8, trimmed.len);
     errdefer allocator.free(lower);
     for (trimmed, 0..) |c, i| {
         lower[i] = std.ascii.toLower(c);
@@ -312,7 +312,7 @@ fn writeSortedEntrypoints(
     const n = map.count();
     if (n == 0) return;
 
-    var keys = try allocator.alloc([]const u8, n);
+    const keys = try allocator.alloc([]const u8, n);
     defer allocator.free(keys);
     var idx: usize = 0;
     var it = map.iterator();
@@ -612,7 +612,7 @@ pub const Manifest = struct {
         }
 
         if (self.scripts.items.len > 0) {
-            var order = try allocator.alloc(usize, self.scripts.items.len);
+            const order = try allocator.alloc(usize, self.scripts.items.len);
             defer allocator.free(order);
             for (order, 0..) |*slot, i| slot.* = i;
             std.mem.sort(usize, order, self.scripts.items, struct {
@@ -787,7 +787,7 @@ fn sanitizeName(a: Allocator, raw: []const u8) ![]u8 {
     if (std.mem.endsWith(u8, trimmed, ".git")) trimmed = trimmed[0 .. trimmed.len - 4];
     const base = if (std.mem.lastIndexOfScalar(u8, trimmed, '/')) |idx| trimmed[idx + 1 ..] else trimmed;
     if (base.len == 0) return error.InvalidName;
-    var out = try a.alloc(u8, base.len);
+    const out = try a.alloc(u8, base.len);
     errdefer a.free(out);
     for (base, 0..) |c, i| {
         out[i] = if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') std.ascii.toLower(c) else '_';
@@ -1001,7 +1001,7 @@ pub const Lockfile = struct {
             return aw.toOwnedSlice();
         }
 
-        var order = try allocator.alloc(usize, self.entries.items.len);
+        const order = try allocator.alloc(usize, self.entries.items.len);
         defer allocator.free(order);
         for (order, 0..) |*slot, i| slot.* = i;
         std.mem.sort(usize, order, self.entries.items, struct {

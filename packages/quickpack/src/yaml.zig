@@ -1197,7 +1197,7 @@ fn writeValueRec(w: *std.Io.Writer, allocator: Allocator, val: *const Value, ind
 
 fn writeMapEntries(w: *std.Io.Writer, allocator: Allocator, m: *const Map, indent: usize) SerializeError!void {
     const n = m.count();
-    var keys = try allocator.alloc([]const u8, n);
+    const keys = try allocator.alloc([]const u8, n);
     defer allocator.free(keys);
     var idx: usize = 0;
     var it = m.entries.iterator();
