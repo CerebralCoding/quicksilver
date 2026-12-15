@@ -26,7 +26,10 @@ let package = Package(
         .target(
             name: "Quicksilver",
             dependencies: ["CQuicksilver"],
-            path: "Sources/Quicksilver"
+            path: "Sources/Quicksilver",
+            linkerSettings: [
+                .linkedLibrary("quicksilver"),
+            ]
         ),
         .testTarget(
             name: "QuicksilverTests",
