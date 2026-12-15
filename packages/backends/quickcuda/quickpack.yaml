@@ -1,0 +1,23 @@
+package:
+  name: quickcuda
+  version: 0.1.0
+  kind: backend
+  description: "NVIDIA CUDA Driver API / NVRTC / CUgraph GPU Backend Extension for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquickcuda.so
+    symbol: qs_backend_plugin_init
+    build: zig build quickcuda -Doptimize=ReleaseFast
+  cuda:
+    library: zig-out/lib/libquickcuda.so
+    symbol: qs_backend_plugin_init
+    build: zig build quickcuda -Doptimize=ReleaseFast
+    target: nvidia-cuda
+
+scripts:
+  build: zig build quickcuda -Doptimize=ReleaseFast

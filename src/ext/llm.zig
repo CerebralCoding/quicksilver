@@ -1,6 +1,6 @@
 //! `quicksilver.ext.llm` — High-Level Deterministic LLM Inference Primitives.
 //!
-//! Portable across Metal, CUDA, Direct RDNA HSA-AQL, and HIP via `KernelBundle`.
+//! Portable across Metal, CUDA, Direct RDNA 4 HSA-AQL, and HIP via `KernelBundle`.
 //! Covers the exact fused operations every modern LLM engine needs (and MLX lacks):
 //!   - `rmsNormResidual`: fused `x += residual; normed = rms_norm(x, w, eps)`
 //!   - `fusedSwiglu` / `fusedGeglu`: fused split-projection activation

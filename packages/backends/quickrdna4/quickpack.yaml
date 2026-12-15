@@ -1,0 +1,24 @@
+package:
+  name: quickrdna4
+  version: 0.1.0
+  kind: backend
+  description: "Direct AMD RDNA 4 (GFX12: gfx1200/gfx1201) /dev/kfd HSA-AQL + HSACO GPU Backend Extension for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquickrdna4.so
+    symbol: qs_backend_plugin_init
+    build: zig build quickrdna4 -Doptimize=ReleaseFast
+  rdna4:
+    library: zig-out/lib/libquickrdna4.so
+    symbol: qs_backend_plugin_init
+    build: zig build quickrdna4 -Doptimize=ReleaseFast
+    target: amdgcn-amdhsa
+    arch: gfx1201
+
+scripts:
+  build: zig build quickrdna4 -Doptimize=ReleaseFast

@@ -133,12 +133,55 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     try std.testing.expectEqual(qs.KernelLanguage.msl, bundle.sourceFor(.metal).?.lang);
     try std.testing.expectEqual(qs.KernelLanguage.cuda_c, bundle.sourceFor(.cuda).?.lang);
     try std.testing.expectEqual(qs.KernelLanguage.hip_c, bundle.sourceFor(.hip).?.lang);
-    try std.testing.expectEqual(qs.KernelLanguage.hsaco, bundle.sourceFor(.rdna_hsa).?.lang);
+    try std.testing.expectEqual(qs.KernelLanguage.hsaco, bundle.sourceFor(.rdna4_hsa).?.lang);
+
+    // Canonical endpoint names & strict RDNA 4 parsing (reject generic "rdna" / "rdna3").
+    try std.testing.expectEqualStrings("metal", qs.BackendKind.metal.endpointName());
+    try std.testing.expectEqualStrings("cuda", qs.BackendKind.cuda.endpointName());
+    try std.testing.expectEqualStrings("hip", qs.BackendKind.hip.endpointName());
+    try std.testing.expectEqualStrings("rdna4", qs.BackendKind.rdna4_hsa.endpointName());
+    try std.testing.expectEqual(@as(?qs.BackendKind, .metal), qs.BackendKind.fromEndpointName("metal"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, .cuda), qs.BackendKind.fromEndpointName("cuda"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, .hip), qs.BackendKind.fromEndpointName("hip"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, .rdna4_hsa), qs.BackendKind.fromEndpointName("rdna4"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, .rdna4_hsa), qs.BackendKind.fromEndpointName("rdna4_hsa"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), qs.BackendKind.fromEndpointName("rdna"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), qs.BackendKind.fromEndpointName("rdna3"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), qs.BackendKind.fromEndpointName(""));
+    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(qs.MatrixAccel.amd_rdna4_wmma));
 
     // Non-native stub backends cleanly return UnsupportedOperation without crashing.
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.cuda));
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.hip));
-    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.rdna_hsa));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.rdna4_hsa));
+}
+
+test "backend.rdna4_hsa: strict GFX12 ISA guard accepts RDNA 4 and rejects RDNA 1-3.5 / CDNA" {
+    const rdna4 = qs.backend.rdna4_hsa;
+    try std.testing.expectEqualStrings("gfx1201", rdna4.DEFAULT_MCPU);
+    try std.testing.expectEqual(@as(u32, 32), rdna4.WAVE_SIZE);
+    try std.testing.expectEqual(@as(u32, 64 * 1024), rdna4.LDS_BYTES_PER_CU);
+    try std.testing.expect(rdna4.SUPPORTS_DYNAMIC_VGPR);
+
+    try std.testing.expect(rdna4.isSupportedRdna4Isa("gfx1200"));
+    try std.testing.expect(rdna4.isSupportedRdna4Isa("gfx1201"));
+    try std.testing.expect(rdna4.isSupportedRdna4Isa("gfx1202"));
+    try std.testing.expect(rdna4.isSupportedRdna4Isa("gfx120x"));
+    try std.testing.expect(rdna4.isSupportedRdna4Isa("gfx12"));
+    try std.testing.expect(rdna4.isSupportedRdna4Isa("gfx1201:xnack-"));
+
+    // Explicitly reject RDNA 1/2/3/3.5 and CDNA ISAs.
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx1010"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx1030"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx1100"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx1101"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx1151"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx90a"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx942"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa(""));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx1201:"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("gfx12000"));
+    try std.testing.expect(!rdna4.isSupportedRdna4Isa("GFX1201"));
 }
 
 test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/determinism guards, deinit" {
@@ -217,7 +260,7 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
     bad_arity.num_inputs = 0;
     try std.testing.expectError(qs.Error.InvalidShape, reg.invokeOp("acme.add_one", &bad_arity));
     var bad_be = ctx;
-    bad_be.backend_kind = @intFromEnum(ext.BackendKind.rdna_hsa);
+    bad_be.backend_kind = @intFromEnum(ext.BackendKind.rdna4_hsa);
     try std.testing.expectError(qs.Error.BackendUnavailable, reg.invokeOp("acme.add_one", &bad_be));
 
     // Re-entrant composite op invoking another registered op must not deadlock.
@@ -289,6 +332,87 @@ test "ext.plugin_registry: register, invoke, re-entrant compose, arity/backend/d
     try std.testing.expectEqual(@as(usize, 128), outs[0].patch_rel_offset);
 }
 
+test "ext.plugin_registry: per-backend and hierarchical endpoint symbol resolution" {
+    const ext = qs.ext;
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqualStrings("qs_plugin_init_metal", ext.initSymbolForBackend(.metal));
+    try std.testing.expectEqualStrings("qs_plugin_init_cuda", ext.initSymbolForBackend(.cuda));
+    try std.testing.expectEqualStrings("qs_plugin_init_hip", ext.initSymbolForBackend(.hip));
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", ext.initSymbolForBackend(.rdna4_hsa));
+
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_metal", ext.shutdownSymbolForBackend(.metal));
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_cuda", ext.shutdownSymbolForBackend(.cuda));
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_hip", ext.shutdownSymbolForBackend(.hip));
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4", ext.shutdownSymbolForBackend(.rdna4_hsa));
+
+    const cpu_init = try ext.initSymbolForEndpoint(allocator, "cpu");
+    defer allocator.free(cpu_init);
+    try std.testing.expectEqualStrings("qs_plugin_init_cpu", cpu_init);
+
+    const nax_init = try ext.initSymbolForEndpoint(allocator, "metal-nax");
+    defer allocator.free(nax_init);
+    try std.testing.expectEqualStrings("qs_plugin_init_metal_nax", nax_init);
+
+    const nax_shut = try ext.shutdownSymbolForEndpoint(allocator, "metal-nax");
+    defer allocator.free(nax_shut);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_metal_nax", nax_shut);
+
+    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, ""));
+    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "Metal-NAX"));
+    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "-metal"));
+    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal-"));
+    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal--nax"));
+    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "rdna4_-gfx1201"));
+    try std.testing.expectError(qs.Error.InvalidShape, ext.initSymbolForEndpoint(allocator, "metal/nax"));
+
+    // Hierarchical fallback chain: rdna4-gfx1201 -> rdna4 -> default
+    const cands = try ext.resolveEndpointCandidates(allocator, "rdna4-gfx1201");
+    defer ext.freeEndpointCandidates(allocator, cands);
+    try std.testing.expectEqual(@as(usize, 3), cands.len);
+    try std.testing.expectEqualStrings("rdna4-gfx1201", cands[0].endpoint);
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4_gfx1201", cands[0].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4_gfx1201", cands[0].shutdown_symbol);
+    try std.testing.expectEqualStrings("rdna4", cands[1].endpoint);
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", cands[1].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4", cands[1].shutdown_symbol);
+    try std.testing.expectEqualStrings("default", cands[2].endpoint);
+    try std.testing.expectEqualStrings("qs_plugin_init", cands[2].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown", cands[2].shutdown_symbol);
+
+    // Single-level endpoint: metal -> default
+    const m_cands = try ext.resolveEndpointCandidates(allocator, "metal");
+    defer ext.freeEndpointCandidates(allocator, m_cands);
+    try std.testing.expectEqual(@as(usize, 2), m_cands.len);
+    try std.testing.expectEqualStrings("metal", m_cands[0].endpoint);
+    try std.testing.expectEqualStrings("qs_plugin_init_metal", m_cands[0].init_symbol);
+    try std.testing.expectEqualStrings("default", m_cands[1].endpoint);
+    try std.testing.expectEqualStrings("qs_plugin_init", m_cands[1].init_symbol);
+
+    // 3-level hierarchy: metal-apple10-nax -> metal-apple10 -> metal -> default
+    const deep = try ext.resolveEndpointCandidates(allocator, "metal-apple10-nax");
+    defer ext.freeEndpointCandidates(allocator, deep);
+    try std.testing.expectEqual(@as(usize, 4), deep.len);
+    try std.testing.expectEqualStrings("qs_plugin_init_metal_apple10_nax", deep[0].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_init_metal_apple10", deep[1].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_init_metal", deep[2].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_init", deep[3].init_symbol);
+
+    // Headless loader guard paths (invalid args / nonexistent library).
+    var reg = ext.PluginRegistry.init(allocator);
+    defer reg.deinit();
+    var inspect_buf: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), reg.pluginEndpoint(0, &inspect_buf));
+    try std.testing.expectEqual(@as(?[]const u8, null), reg.pluginEntrySymbol(0, &inspect_buf));
+
+    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginWithEntrypoint("/nonexistent.dylib", "", null));
+    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginWithEntrypoint("/nonexistent.dylib", "qs_plugin_init", ""));
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginWithEntrypoint("/nonexistent/qs_missing.dylib", "qs_plugin_init_rdna4", null));
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginForBackend("/nonexistent/qs_missing.dylib", .rdna4_hsa));
+    try std.testing.expectError(qs.Error.InvalidShape, reg.loadPluginForEndpoint("/nonexistent/qs_missing.dylib", "INVALID!"));
+    try std.testing.expectError(qs.Error.PluginLoadFailed, reg.loadPluginForEndpoint("/nonexistent/qs_missing.dylib", "rdna4-gfx1201"));
+}
+
 test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {
     try std.testing.expectEqual(@as(c_int, 11), @intFromEnum(qs.mlx.mlx_dtype.float64));
     try std.testing.expectEqual(@as(c_int, 12), @intFromEnum(qs.mlx.mlx_dtype.bfloat16));
@@ -344,18 +468,28 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     const reg = qs.BackendRegistry;
     const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "quickmetal", "0.1.0");
     const cuda_c = reg.exportZigVTable(&qs.backend.cuda.vtable, "quickcuda", "0.1.0");
-    const rdna_c = reg.exportZigVTable(&qs.backend.rdna_hsa.vtable, "quickrdna", "0.1.0");
+    const rdna4_c = reg.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "quickrdna4", "0.1.0");
     const hip_c = reg.exportZigVTable(&qs.backend.hip.vtable, "quickhip", "0.1.0");
 
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), metal_c.struct_size);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.metal)), metal_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.cuda)), cuda_c.kind);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.rdna_hsa)), rdna_c.kind);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.rdna4_hsa)), rdna4_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.hip)), hip_c.kind);
-    try std.testing.expectEqualStrings("quickrdna", std.mem.span(rdna_c.name));
+    try std.testing.expectEqualStrings("quickrdna4", std.mem.span(rdna4_c.name));
+
+    // Backend filename discovery accepts quickrdna4 and rejects generic quickrdna.
+    try std.testing.expect(reg.isBackendLibFilename("libquickrdna4.dylib", ".dylib"));
+    try std.testing.expect(reg.isBackendLibFilename("libquickrdna4.so", ".so"));
+    try std.testing.expect(reg.isBackendLibFilename("quickrdna4.dylib", ".dylib"));
+    try std.testing.expect(reg.isBackendLibFilename("quickrdna4.so", ".so"));
+    try std.testing.expect(reg.isBackendLibFilename("libquickmetal.dylib", ".dylib"));
+    try std.testing.expect(!reg.isBackendLibFilename("libquickrdna.dylib", ".dylib"));
+    try std.testing.expect(!reg.isBackendLibFilename("libquickrdna.so", ".so"));
+    try std.testing.expect(!reg.isBackendLibFilename("libquickstream.dylib", ".dylib"));
 
     // In-process VTable override & lookup.
-    qs.registerBackendVTable(&qs.backend.rdna_hsa.vtable);
-    try std.testing.expect(reg.isDynamicallyLoaded(.rdna_hsa));
-    try std.testing.expectEqual(qs.BackendKind.rdna_hsa, qs.backend.getVTable(.rdna_hsa).kind);
+    qs.registerBackendVTable(&qs.backend.rdna4_hsa.vtable);
+    try std.testing.expect(reg.isDynamicallyLoaded(.rdna4_hsa));
+    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, qs.backend.getVTable(.rdna4_hsa).kind);
 }

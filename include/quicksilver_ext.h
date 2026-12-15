@@ -11,12 +11,15 @@
 extern "C" {
 #endif
 
+#ifndef QS_BACKEND_KIND_DEFINED
+#define QS_BACKEND_KIND_DEFINED
 typedef enum QsBackendKind {
     QS_BACKEND_METAL = 0,
     QS_BACKEND_CUDA = 1,
     QS_BACKEND_HIP = 2,
-    QS_BACKEND_RDNA_HSA = 3,
+    QS_BACKEND_RDNA4_HSA = 3,
 } QsBackendKind;
+#endif
 
 // Matches `quicksilver.DType` (`QsTensorView.dtype`, distinct from `mlx_dtype` where bfloat16 = 12).
 typedef enum QsDType {
@@ -36,18 +39,18 @@ typedef enum QsDType {
 
 #define QS_PLUGIN_ABI_VERSION 1u
 
-#define QS_BACKEND_MASK_METAL    (1u << 0)
-#define QS_BACKEND_MASK_CUDA     (1u << 1)
-#define QS_BACKEND_MASK_HIP      (1u << 2)
-#define QS_BACKEND_MASK_RDNA_HSA (1u << 3)
-#define QS_BACKEND_MASK_ALL      (QS_BACKEND_MASK_METAL | QS_BACKEND_MASK_CUDA | QS_BACKEND_MASK_HIP | QS_BACKEND_MASK_RDNA_HSA)
+#define QS_BACKEND_MASK_METAL (1u << 0)
+#define QS_BACKEND_MASK_CUDA  (1u << 1)
+#define QS_BACKEND_MASK_HIP   (1u << 2)
+#define QS_BACKEND_MASK_RDNA4 (1u << 3)
+#define QS_BACKEND_MASK_ALL   (QS_BACKEND_MASK_METAL | QS_BACKEND_MASK_CUDA | QS_BACKEND_MASK_HIP | QS_BACKEND_MASK_RDNA4)
 
 #define QS_OP_FLAG_DETERMINISTIC  (1u << 0)
 #define QS_OP_FLAG_INPLACE        (1u << 1)
 #define QS_OP_FLAG_REPLAYABLE     (1u << 2)
 #define QS_OP_FLAG_ALLOW_OVERRIDE (1u << 3)
 
-// Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA_HSA`).
+// Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA4_HSA`).
 int qs_ext_init_backend(int backend_kind);
 void qs_ext_shutdown(void);
 const char* qs_ext_last_error(void);
@@ -146,6 +149,12 @@ size_t qs_ext_op_count(void);
 
 // Dynamic plugin discovery & lifecycle (`.dylib` on macOS, `.so` on Linux).
 int qs_ext_load_plugin(const char* path);
+// Load a plugin using an explicit init symbol (and optional NULL-able shutdown symbol).
+int qs_ext_load_plugin_entrypoint(const char* path, const char* init_symbol, const char* shutdown_symbol);
+// Load a plugin trying `qs_plugin_init_<backend>` (`metal`, `cuda`, `hip`, `rdna4`), falling back to `qs_plugin_init`.
+int qs_ext_load_plugin_for_backend(const char* path, int backend_kind);
+// Load a plugin resolving hierarchical endpoint symbols (e.g. `rdna4-gfx1201` -> `qs_plugin_init_rdna4_gfx1201` -> `qs_plugin_init_rdna4` -> `qs_plugin_init`).
+int qs_ext_load_plugin_for_endpoint(const char* path, const char* endpoint);
 size_t qs_ext_load_plugins_dir(const char* dir_path);
 size_t qs_ext_load_plugins_env(void);
 size_t qs_ext_plugin_count(void);

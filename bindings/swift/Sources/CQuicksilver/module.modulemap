@@ -1,0 +1,5 @@
+module CQuicksilver [system] {
+    header "../../../../include/quicksilver.h"
+    link "quicksilver"
+    export *
+}

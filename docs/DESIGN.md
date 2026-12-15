@@ -6,7 +6,7 @@
 
 ## Summary
 
-Quicksilver is a standalone Zig GPU compute runtime built as a drop-in alternative to MLX for large language model (LLM) inference. MLX rebuilds a C++ computation graph and allocates scratch buffers on every decode step, which adds CPU dispatch overhead during high-batch serving. Quicksilver removes the lazy graph layer and encodes compute dispatches directly into GPU streams using static scratch arenas and a replayable command list. It exposes two public namespaces: `quicksilver.mlx` matches the `mlx-c` C ABI for easy swapping, while `quicksilver.ext` adds static arenas, graph replay, GPU events, and fused LLM ops. A hardware abstraction layer (`backend.VTable`) separates high-level code from vendor runtimes so the same engine can target Apple Metal, NVIDIA CUDA, AMD HIP, and direct AMD RDNA HSA-AQL queues. We have built the Phase 1 core runtime, 22 deterministic GPU kernels, 56 drop-in `mlx_*` C ABI functions, and unit and GPU test suites. Remote Apple M5 Ultra GPU verification, full model migration (Phases 2 through 4), and live CUDA/AMD backends remain pending.
+Quicksilver is a standalone Zig GPU compute runtime built as a drop-in alternative to MLX for large language model (LLM) inference. MLX rebuilds a C++ computation graph and allocates scratch buffers on every decode step, which adds CPU dispatch overhead during high-batch serving. Quicksilver removes the lazy graph layer and encodes compute dispatches directly into GPU streams using static scratch arenas and a replayable command list. It exposes two public namespaces: `quicksilver.mlx` matches the `mlx-c` C ABI for easy swapping, while `quicksilver.ext` adds static arenas, graph replay, GPU events, and fused LLM ops. A hardware abstraction layer (`backend.VTable`) separates high-level code from vendor runtimes so the same engine can target Apple Metal, NVIDIA CUDA, AMD HIP, and direct AMD RDNA 4 (GFX12) HSA-AQL queues. We have built the Phase 1 core runtime, 22 deterministic GPU kernels, 56 drop-in `mlx_*` C ABI functions, and unit and GPU test suites. Remote Apple M5 Ultra GPU verification, full model migration (Phases 2 through 4), and live CUDA/AMD backends remain pending.
 
 ---
 
@@ -44,10 +44,10 @@ This layer runs on the host CPU and maps one portable `VTable` (`src/backend/bac
 |---|---|---|---|
 | **Apple Metal** (`metal.zig`, `qs_metal.{h,m}`) | Apple Silicon M1–M5 Ultra (unified memory) | Public `Metal.framework` and `Foundation.framework`; flat CPU replay into 1 `MTLCommandBuffer` | Phase 1 built |
 | **NVIDIA CUDA** (`cuda.zig`) | NVIDIA RTX, Hopper, Blackwell | `libcuda` Driver API, NVRTC (`PTX`), and `CUgraph` (Phase 4 `VTable` hook) | Contract built; live impl Phase 4 |
-| **Direct AMD RDNA HSA-AQL** (`rdna_hsa.zig`) | AMD RDNA 3, RDNA 3.5 (Strix Halo APU), RDNA 4, CDNA | `/dev/kfd` or `libhsa-runtime64` AQL packet ring and LLVM `HSACO` binaries (zero ROCm userspace bloat; Phase 4 `VTable` hook) | Contract built; live impl Phase 4 |
-| **AMD ROCm / HIP** (`hip.zig`) | Existing ROCm servers (CDNA MI300X and RDNA) | `libamdhip64` Driver API, `hipRTC` (`HSACO`), and `hipGraph_t` (Phase 4 `VTable` hook) | Contract built; live impl Phase 4 |
+| **Direct AMD RDNA 4 HSA-AQL** (`rdna4_hsa.zig`, `quickrdna4`) | AMD RDNA 4 (GFX12: `gfx1200`/`gfx1201`) | `/dev/kfd` or `libhsa-runtime64` AQL packet ring and LLVM `HSACO` binaries (`-mcpu=gfx1201`, Wave32, 64 KiB LDS/CU, RDNA 4 WMMA v2, dynamic VGPR; zero ROCm userspace bloat; Phase 4 `VTable` hook) | Contract built; live impl Phase 4 |
+| **AMD ROCm / HIP** (`hip.zig`, `quickhip`) | Existing ROCm servers (CDNA MI300X and RDNA) | `libamdhip64` Driver API, `hipRTC` (`HSACO`), and `hipGraph_t` (Phase 4 `VTable` hook) | Contract built; live impl Phase 4 |
 
-RDNA is AMD's GPU hardware architecture (Wave32 native, with unified memory on Strix Halo APUs), while ROCm/HIP is AMD's userspace stack. Supporting `rdna_hsa` alongside `hip` lets Quicksilver drive RDNA AQL queues directly without heavy ROCm dependencies while preserving compatibility with existing ROCm servers.
+RDNA 4 (GFX12: `gfx1200`/`gfx1201`) is AMD's Wave32 GPU architecture with RDNA 4 WMMA v2 (FP8/BF16/FP16/INT8), 64 KiB LDS/CU, and dynamic VGPR allocation, while ROCm/HIP is AMD's general userspace stack. Supporting `rdna4_hsa` (`quickrdna4`) alongside `hip` lets Quicksilver drive RDNA 4 AQL queues directly without heavy ROCm dependencies while preserving `hip` for CDNA and older RDNA ROCm servers.
 
 ### Layer 2: Core Zig Runtime (`src/types.zig`, `src/device.zig`, `src/buffer.zig`, `src/arena.zig`, `src/encoder.zig`)
 
@@ -79,12 +79,12 @@ This layer runs on the GPU. `src/metal/qs_ops.metal` defines 22 deterministic ke
 
 Six engineering rules make Quicksilver suitable as a portable LLM inference runtime across Apple, NVIDIA, and AMD GPUs.
 
-1. Direct encoding plus `ReplayGraph` removes runtime DAG overhead. Today, `ReplayGraph` loops over a flat command slice on the CPU into one `MTLCommandBuffer` on Metal. In Phase 4, the optional `VTable` graph hooks map that same recorded list to `CUgraph` on CUDA, `hipGraph_t` on HIP, and a pre-baked AQL ring on RDNA HSA.
+1. Direct encoding plus `ReplayGraph` removes runtime DAG overhead. Today, `ReplayGraph` loops over a flat command slice on the CPU into one `MTLCommandBuffer` on Metal. In Phase 4, the optional `VTable` graph hooks map that same recorded list to `CUgraph` on CUDA, `hipGraph_t` on HIP, and a pre-baked AQL ring on RDNA 4 HSA.
 2. Static scratch arenas eliminate per-step allocator churn. Placing transient layer activations in `Arena` reuses the same physical GPU pages across every transformer layer with zero allocator locks.
 3. Separate writable wrap and read-only inline paths prevent silent faults. On Apple Silicon, `wrapTensor` always produces a writable `MTLBuffer`, while `wrapReadOnlyInline` binds immutable 1 to 4,096 byte metadata through `setBytes` to avoid guard-page faults.
 4. Deterministic math prevents decode drift. Every reduction kernel in `qs_ops.metal` accumulates in FP32 with fixed loop order and zero floating-point atomics. GEMM kernels reduce with `simd_shuffle_xor` butterfly trees, `RMSNorm` and `SDPA` use `simd_sum`, and `qs_q4_g64_gemm_bf16` is strictly row-invariant across batch sizes.
 5. Hardware timeline events allow zero-stall incremental adoption. Stock unpatched `mlx-serve` provides `HostGpu.event_metal(ctx, start, &ev)` (returning an `id<MTLSharedEvent>` in `Event.object`) alongside `HostGpu.wait` and `HostGpu.signal`. Quicksilver bridges that handle via `Event.fromExternal` so MLX and Quicksilver synchronize on the GPU timeline without stalling the CPU.
-6. Kernels query hardware capabilities from `DeviceInfo` instead of hardcoding them. `DeviceInfo` reports `warp_size` (32 on Metal, CUDA, and RDNA; 64 on CDNA), `has_unified_memory`, and `matrix_accel` (`apple_nax`, `nvidia_wmma`, `amd_wmma`, `amd_mfma`).
+6. Kernels query hardware capabilities from `DeviceInfo` instead of hardcoding them. `DeviceInfo` reports `warp_size` (32 on Metal, CUDA, and RDNA 4; 64 on CDNA), `has_unified_memory`, and `matrix_accel` (`apple_nax`, `nvidia_wmma`, `amd_rdna4_wmma`, `amd_mfma`).
 
 ---
 
@@ -109,9 +109,9 @@ The shipping Metal backend targets Apple Silicon Macs with unified memory. Intel
 
 | Requirement | Apple Metal Baseline | Apple Metal NAX Tier (Primary) | Planned CUDA / AMD Tier |
 |---|---|---|---|
-| **Hardware** | Apple M1 (Apple7), M2 (Apple8), M3/M4 (Apple9) | Apple M5, M5 Max, M5 Ultra (Apple10, GPU gen >= 17) | NVIDIA RTX/Hopper/Blackwell; AMD RDNA 3/3.5/4 or CDNA |
-| **OS / Driver** | macOS 15+ (Metal 3.2); macOS 26+ (Metal 4.0 MPP simdgroup on Apple9) | macOS 26.2+ (Metal 4.0/4.1 hardware NAX) | Linux/Windows `libcuda`; Linux `/dev/kfd` HSA or ROCm |
-| **Matrix Ops** | `simdgroup_matrix` (and MPP simdgroup on Apple9) | `MetalPerformancePrimitives` hardware NAX `matmul2d` | Tensor Cores (`WMMA`/`WGMMA`); RDNA `WMMA` / CDNA `MFMA` |
+| **Hardware** | Apple M1 (Apple7), M2 (Apple8), M3/M4 (Apple9) | Apple M5, M5 Max, M5 Ultra (Apple10, GPU gen >= 17) | NVIDIA RTX/Hopper/Blackwell; AMD RDNA 4 (GFX12) or CDNA (HIP) |
+| **OS / Driver** | macOS 15+ (Metal 3.2); macOS 26+ (Metal 4.0 MPP simdgroup on Apple9) | macOS 26.2+ (Metal 4.0/4.1 hardware NAX) | Linux/Windows `libcuda`; Linux `/dev/kfd` HSA (RDNA 4) or ROCm |
+| **Matrix Ops** | `simdgroup_matrix` (and MPP simdgroup on Apple9) | `MetalPerformancePrimitives` hardware NAX `matmul2d` | Tensor Cores (`WMMA`/`WGMMA`); RDNA 4 `WMMA v2` / CDNA `MFMA` |
 | **Toolchain** | Zig 0.17.1 + public `Metal` and `Foundation` | Zig 0.17.1 + macOS 26 SDK | Zig 0.17.1 + NVRTC / LLVM AMDGPU (`HSACO`) |
 
 ---
@@ -131,7 +131,7 @@ Quicksilver Phase 1 is written and statically audited (`0` `zig_shadow.py` lint 
 
 ## 7. Roadmap, Main Gaps, and Remedies
 
-Six gaps separate today's Phase 1 runtime from production serving across Apple, NVIDIA, and AMD GPUs. Quicksilver ships in four phases. Phase 1 delivers the core runtime, HAL, drop-in MLX-ABI layer, 22 base kernels, and 8 LLM-specific fused primitives. Phase 2 bridges the DFlash2 speculative drafter. Phase 3 moves 40-layer Qwen4 trunk decode onto Quicksilver inside stock `mlx-serve`. Phase 4 adds prefill, C/Swift/Python bindings, and live CUDA, Direct RDNA HSA-AQL, and HIP backends.
+Six gaps separate today's Phase 1 runtime from production serving across Apple, NVIDIA, and AMD GPUs. Quicksilver ships in four phases. Phase 1 delivers the core runtime, HAL, drop-in MLX-ABI layer, 22 base kernels, and 8 LLM-specific fused primitives. Phase 2 bridges the DFlash2 speculative drafter. Phase 3 moves 40-layer Qwen4 trunk decode onto Quicksilver inside stock `mlx-serve`. Phase 4 adds prefill, C/Swift/Python bindings, and live CUDA, Direct RDNA 4 (GFX12) HSA-AQL, and HIP backends.
 
 | Gap | Impact | Concrete Remedy |
 |---|---|---|
@@ -139,7 +139,7 @@ Six gaps separate today's Phase 1 runtime from production serving across Apple, 
 | **No on-disk `MTLBinaryArchive` PSO cache** | Cold server restarts recompile MSL shaders, raising first-request time to first token (TTFT). | Add `MTLBinaryArchive` disk caching in `qs_metal.m` keyed by device, OS build, and source hash (Issue 3). |
 | **No high-M tiled NAX BF16 or Q4-G64 GEMM** | Current GEMM kernels use 1 row per threadgroup, underutilizing NAX units at `M = 64..4096`. | Add Metal 4.0 NAX `matmul2d` tiled BF16 and Q4-G64 kernels for `M > 16` in `qs_ops.metal` (Issue 3). |
 | **Plugin session bridge not yet GPU-verified** | `quicksilver_bridge.zig` is written and lint-clean on `feat/quicksilver-metal`, but needs live M5 Ultra parity testing. | Run DFlash2 (Phase 2) and 40-layer trunk decode (Phase 3) 0-ULP parity and live throughput tests on stock `mlx-serve` (Issues 4 and 5). |
-| **CUDA, Direct RDNA HSA-AQL, and HIP backends are stubs** | Only Apple Metal executes live GPU kernels today. | Implement `cuda.zig`, `rdna_hsa.zig`, and `hip.zig` (including `VTable` native graph hooks) on target Linux GPUs (Issue 11). |
+| **CUDA, Direct RDNA 4 HSA-AQL, and HIP backends are stubs** | Only Apple Metal executes live GPU kernels today. | Implement `cuda.zig`, `rdna4_hsa.zig`, and `hip.zig` (including `VTable` native graph hooks) on target Linux GPUs (Issue 11). |
 | **Complete C/Swift/Python bindings pending** | `libquicksilver.dylib` exports 11 `qs_ext_*` and 55 `mlx_*` C symbols, but lacks Swift and Python packages. | Finish `include/quicksilver_ext.h` coverage and add thin Swift and Python zero-copy wrappers (Issue 9). |
 
 ---
@@ -190,7 +190,7 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 | `src/root.zig` | Public library root re-exporting `ext`, `mlx`, `backend`, and `Context`. |
 | `src/ext/root.zig` | Public `quicksilver.ext` namespace exposing modern LLM serving extensions beyond MLX. |
 | `src/mlx_compat/mlx.zig`, `c_abi.zig`, `include/quicksilver_ext.h` | Drop-in `mlx-c` ABI layer (56 `callconv(.c)` `mlx_*` functions) and exportable `qs_ext_*` C ABI. |
-| `src/backend/backend.zig`, `metal.zig`, `cuda.zig`, `hip.zig`, `rdna_hsa.zig` | Multi-backend `VTable` (including optional native graph hooks), macOS-gated Metal implementation, and CUDA / HIP / Direct RDNA HSA-AQL contracts. |
+| `src/backend/backend.zig`, `metal.zig`, `cuda.zig`, `hip.zig`, `rdna4_hsa.zig` | Multi-backend `VTable` (including optional native graph hooks), macOS-gated Metal implementation, and CUDA / HIP / Direct RDNA 4 (GFX12) HSA-AQL contracts. |
 | `src/c/qs_metal.h`, `src/c/qs_metal.m` | 34 hidden-visibility Obj-C ARC functions over public `<Metal/Metal.h>`. |
 | `src/metal/qs_prelude.h`, `src/metal/qs_ops.metal` | MLX-compatible MSL prelude and 22 deterministic GPU kernels across 8 op groups (`embed_take`, `rms_norm`, `bf16_gemm`, `q4_g64_gemm`, `strided_slice`, `concat2`, `elemwise/fill/cast/sigmoid/tile/copy_strided`, `dense_sdpa`). |
 | `src/types.zig` | Scalar `DType` (packed formats travel as raw `uint32`/`uint8`/`int8` buffers), `Tensor` (`patch_id`, `patch_rel_offset`), and IEEE-754 round-to-nearest-even conversion between float32 and bfloat16. |

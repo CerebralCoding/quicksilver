@@ -39,8 +39,140 @@ pub const QS_PLUGIN_ABI_VERSION: u32 = 1;
 pub const QS_BACKEND_MASK_METAL: u32 = 1 << @intFromEnum(backend.BackendKind.metal);
 pub const QS_BACKEND_MASK_CUDA: u32 = 1 << @intFromEnum(backend.BackendKind.cuda);
 pub const QS_BACKEND_MASK_HIP: u32 = 1 << @intFromEnum(backend.BackendKind.hip);
-pub const QS_BACKEND_MASK_RDNA_HSA: u32 = 1 << @intFromEnum(backend.BackendKind.rdna_hsa);
-pub const QS_BACKEND_MASK_ALL: u32 = QS_BACKEND_MASK_METAL | QS_BACKEND_MASK_CUDA | QS_BACKEND_MASK_HIP | QS_BACKEND_MASK_RDNA_HSA;
+pub const QS_BACKEND_MASK_RDNA4: u32 = 1 << @intFromEnum(backend.BackendKind.rdna4_hsa);
+pub const QS_BACKEND_MASK_ALL: u32 = QS_BACKEND_MASK_METAL | QS_BACKEND_MASK_CUDA | QS_BACKEND_MASK_HIP | QS_BACKEND_MASK_RDNA4;
+
+pub const DEFAULT_INIT_SYMBOL: [:0]const u8 = "qs_plugin_init";
+pub const DEFAULT_SHUTDOWN_SYMBOL: [:0]const u8 = "qs_plugin_shutdown";
+
+/// Canonical backend-specific plugin init symbol (`qs_plugin_init_<backend>`).
+pub fn initSymbolForBackend(kind: backend.BackendKind) [:0]const u8 {
+    return switch (kind) {
+        .metal => "qs_plugin_init_metal",
+        .cuda => "qs_plugin_init_cuda",
+        .hip => "qs_plugin_init_hip",
+        .rdna4_hsa => "qs_plugin_init_rdna4",
+    };
+}
+
+/// Canonical backend-specific plugin shutdown symbol (`qs_plugin_shutdown_<backend>`).
+pub fn shutdownSymbolForBackend(kind: backend.BackendKind) [:0]const u8 {
+    return switch (kind) {
+        .metal => "qs_plugin_shutdown_metal",
+        .cuda => "qs_plugin_shutdown_cuda",
+        .hip => "qs_plugin_shutdown_hip",
+        .rdna4_hsa => "qs_plugin_shutdown_rdna4",
+    };
+}
+
+fn isAsciiAlnumLower(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9');
+}
+
+/// Strict ASCII `[a-z0-9_-]` endpoint validation:
+/// non-empty, <= 128 bytes, every `'-'`-delimited segment non-empty and bounded by `[a-z0-9]`.
+pub fn isValidEndpointName(endpoint: []const u8) bool {
+    if (endpoint.len == 0 or endpoint.len > 128) return false;
+    var seg_start: usize = 0;
+    for (endpoint, 0..) |c, i| {
+        if (c == '-') {
+            if (i == seg_start) return false;
+            if (!isAsciiAlnumLower(endpoint[seg_start]) or !isAsciiAlnumLower(endpoint[i - 1])) return false;
+            seg_start = i + 1;
+        } else if (c == '_') {
+            if (i == seg_start) return false;
+        } else if (!isAsciiAlnumLower(c)) {
+            return false;
+        }
+    }
+    if (seg_start >= endpoint.len) return false;
+    return isAsciiAlnumLower(endpoint[seg_start]) and isAsciiAlnumLower(endpoint[endpoint.len - 1]);
+}
+
+fn formatEndpointSymbol(allocator: Allocator, prefix: []const u8, endpoint: []const u8) Error![:0]u8 {
+    if (!isValidEndpointName(endpoint)) return Error.InvalidShape;
+    const out = allocator.allocSentinel(u8, prefix.len + endpoint.len, 0) catch return Error.OutOfMemory;
+    @memcpy(out[0..prefix.len], prefix);
+    for (endpoint, 0..) |c, i| {
+        out[prefix.len + i] = if (c == '-') '_' else c;
+    }
+    return out;
+}
+
+/// Builds a sanitized endpoint init symbol (`"cpu"` -> `"qs_plugin_init_cpu"`,
+/// `"metal-nax"` -> `"qs_plugin_init_metal_nax"`). Caller owns returned slice.
+pub fn initSymbolForEndpoint(allocator: Allocator, endpoint: []const u8) Error![:0]u8 {
+    return formatEndpointSymbol(allocator, "qs_plugin_init_", endpoint);
+}
+
+/// Builds a sanitized endpoint shutdown symbol (`"metal-nax"` -> `"qs_plugin_shutdown_metal_nax"`).
+/// Caller owns returned slice.
+pub fn shutdownSymbolForEndpoint(allocator: Allocator, endpoint: []const u8) Error![:0]u8 {
+    return formatEndpointSymbol(allocator, "qs_plugin_shutdown_", endpoint);
+}
+
+pub const EntrypointCandidate = struct {
+    endpoint: []const u8,
+    init_symbol: [:0]u8,
+    shutdown_symbol: [:0]u8,
+};
+
+pub fn freeEndpointCandidates(allocator: Allocator, candidates: []EntrypointCandidate) void {
+    for (candidates) |c| {
+        allocator.free(c.init_symbol);
+        allocator.free(c.shutdown_symbol);
+    }
+    allocator.free(candidates);
+}
+
+/// Resolves hierarchical endpoint entry point candidates from most specific to universal fallback:
+/// e.g. `"rdna4-gfx1201"` -> `["qs_plugin_init_rdna4_gfx1201", "qs_plugin_init_rdna4", "qs_plugin_init"]`.
+/// Caller frees with `freeEndpointCandidates`.
+pub fn resolveEndpointCandidates(allocator: Allocator, endpoint: []const u8) Error![]EntrypointCandidate {
+    if (!isValidEndpointName(endpoint)) return Error.InvalidShape;
+    var list: std.ArrayListUnmanaged(EntrypointCandidate) = .empty;
+    errdefer {
+        for (list.items) |c| {
+            allocator.free(c.init_symbol);
+            allocator.free(c.shutdown_symbol);
+        }
+        list.deinit(allocator);
+    }
+
+    var cur = endpoint;
+    while (true) {
+        const init_sym = try initSymbolForEndpoint(allocator, cur);
+        errdefer allocator.free(init_sym);
+        const shut_sym = try shutdownSymbolForEndpoint(allocator, cur);
+        errdefer allocator.free(shut_sym);
+        list.append(allocator, .{
+            .endpoint = cur,
+            .init_symbol = init_sym,
+            .shutdown_symbol = shut_sym,
+        }) catch return Error.OutOfMemory;
+
+        if (std.mem.lastIndexOfScalar(u8, cur, '-')) |dash| {
+            cur = cur[0..dash];
+            if (cur.len == 0) break;
+        } else {
+            break;
+        }
+    }
+
+    {
+        const def_init = allocator.dupeSentinel(u8, DEFAULT_INIT_SYMBOL, 0) catch return Error.OutOfMemory;
+        errdefer allocator.free(def_init);
+        const def_shut = allocator.dupeSentinel(u8, DEFAULT_SHUTDOWN_SYMBOL, 0) catch return Error.OutOfMemory;
+        errdefer allocator.free(def_shut);
+        list.append(allocator, .{
+            .endpoint = "default",
+            .init_symbol = def_init,
+            .shutdown_symbol = def_shut,
+        }) catch return Error.OutOfMemory;
+    }
+
+    return list.toOwnedSlice(allocator) catch return Error.OutOfMemory;
+}
 
 /// Op capability flags (`QsOpDesc.flags`).
 pub const QS_OP_FLAG_DETERMINISTIC: u32 = 1 << 0;
@@ -166,8 +298,16 @@ const LoadedPlugin = struct {
     name: []u8,
     version: []u8,
     vendor: []u8,
+    endpoint: []u8,
+    entry_symbol: []u8,
     backends_mask: u32,
     shutdown: ?QsPluginShutdownFn,
+};
+
+const LookupCandidate = struct {
+    endpoint: []const u8,
+    init_symbol: [:0]const u8,
+    shutdown_symbol: ?[:0]const u8,
 };
 
 extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
@@ -263,6 +403,8 @@ pub const PluginRegistry = struct {
             self.allocator.free(p.name);
             self.allocator.free(p.version);
             self.allocator.free(p.vendor);
+            self.allocator.free(p.endpoint);
+            self.allocator.free(p.entry_symbol);
         }
         detached_plugins.deinit(self.allocator);
     }
@@ -397,6 +539,28 @@ pub const PluginRegistry = struct {
         return self.plugins.items.len;
     }
 
+    /// Thread-safely copies the resolved endpoint name for loaded plugin `index` into `out_buf`.
+    pub fn pluginEndpoint(self: *PluginRegistry, index: usize, out_buf: []u8) ?[]const u8 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (index >= self.plugins.items.len) return null;
+        const ep = self.plugins.items[index].endpoint;
+        const n = @min(ep.len, out_buf.len);
+        @memcpy(out_buf[0..n], ep[0..n]);
+        return out_buf[0..n];
+    }
+
+    /// Thread-safely copies the resolved init entry symbol for loaded plugin `index` into `out_buf`.
+    pub fn pluginEntrySymbol(self: *PluginRegistry, index: usize, out_buf: []u8) ?[]const u8 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (index >= self.plugins.items.len) return null;
+        const sym = self.plugins.items[index].entry_symbol;
+        const n = @min(sym.len, out_buf.len);
+        @memcpy(out_buf[0..n], sym[0..n]);
+        return out_buf[0..n];
+    }
+
     /// Copies up to `out_names.len` registered op name pointers (NUL-terminated) into `out_names`.
     /// Returned pointers remain valid until the op is unregistered or `unloadAll()` is called.
     pub fn listOpNames(self: *PluginRegistry, out_names: [][*:0]const u8) usize {
@@ -503,7 +667,77 @@ pub const PluginRegistry = struct {
     /// and executes its exported `qs_plugin_init(host, out_info)` entry point.
     /// Any ops registered by a failing plugin are rolled back BEFORE `dlclose`.
     pub fn loadPlugin(self: *PluginRegistry, path: []const u8) Error!void {
-        if (path.len == 0) return Error.InvalidShape;
+        return self.loadPluginWithEntrypoint(path, DEFAULT_INIT_SYMBOL, DEFAULT_SHUTDOWN_SYMBOL);
+    }
+
+    /// Dynamically loads a shared library plugin using an explicit `init_symbol_z` entry point
+    /// (and optional `shutdown_symbol_z`, falling back to optional `qs_plugin_shutdown`).
+    /// Preserves all locking, duplicate-load, ABI validation, and rollback invariants.
+    pub fn loadPluginWithEntrypoint(
+        self: *PluginRegistry,
+        path: []const u8,
+        init_symbol_z: [:0]const u8,
+        shutdown_symbol_z: ?[:0]const u8,
+    ) Error!void {
+        if (init_symbol_z.len == 0) return Error.InvalidShape;
+        if (shutdown_symbol_z) |s| {
+            if (s.len == 0) return Error.InvalidShape;
+        }
+        const ep: []const u8 = if (std.mem.eql(u8, init_symbol_z, DEFAULT_INIT_SYMBOL)) "default" else "custom";
+        const candidates = [_]LookupCandidate{
+            .{
+                .endpoint = ep,
+                .init_symbol = init_symbol_z,
+                .shutdown_symbol = shutdown_symbol_z,
+            },
+        };
+        return self.loadPluginWithCandidates(path, &candidates);
+    }
+
+    /// Dynamically loads a shared library plugin for a specific GPU backend:
+    /// first tries `qs_plugin_init_<backend>` (`metal`, `cuda`, `hip`, `rdna4`), and if not
+    /// exported, falls back cleanly to the universal `qs_plugin_init` symbol.
+    pub fn loadPluginForBackend(self: *PluginRegistry, path: []const u8, kind: backend.BackendKind) Error!void {
+        const candidates = [_]LookupCandidate{
+            .{
+                .endpoint = kind.endpointName(),
+                .init_symbol = initSymbolForBackend(kind),
+                .shutdown_symbol = shutdownSymbolForBackend(kind),
+            },
+            .{
+                .endpoint = "default",
+                .init_symbol = DEFAULT_INIT_SYMBOL,
+                .shutdown_symbol = DEFAULT_SHUTDOWN_SYMBOL,
+            },
+        };
+        return self.loadPluginWithCandidates(path, &candidates);
+    }
+
+    /// Dynamically loads a shared library plugin using hierarchical endpoint resolution:
+    /// e.g. `"rdna4-gfx1201"` tries `qs_plugin_init_rdna4_gfx1201` -> `qs_plugin_init_rdna4` -> `qs_plugin_init`;
+    /// `"metal"` tries `qs_plugin_init_metal` -> `qs_plugin_init`.
+    pub fn loadPluginForEndpoint(self: *PluginRegistry, path: []const u8, endpoint: []const u8) Error!void {
+        const resolved = try resolveEndpointCandidates(self.allocator, endpoint);
+        defer freeEndpointCandidates(self.allocator, resolved);
+
+        const lookup = self.allocator.alloc(LookupCandidate, resolved.len) catch return Error.OutOfMemory;
+        defer self.allocator.free(lookup);
+        for (resolved, 0..) |c, i| {
+            lookup[i] = .{
+                .endpoint = c.endpoint,
+                .init_symbol = c.init_symbol,
+                .shutdown_symbol = c.shutdown_symbol,
+            };
+        }
+        return self.loadPluginWithCandidates(path, lookup);
+    }
+
+    fn loadPluginWithCandidates(
+        self: *PluginRegistry,
+        path: []const u8,
+        candidates: []const LookupCandidate,
+    ) Error!void {
+        if (path.len == 0 or candidates.len == 0) return Error.InvalidShape;
         const path_z = self.allocator.dupeSentinel(u8, path, 0) catch return Error.OutOfMemory;
         defer self.allocator.free(path_z);
 
@@ -523,12 +757,29 @@ pub const PluginRegistry = struct {
             }
         }
 
-        const init_sym = dlsym(handle, "qs_plugin_init") orelse return Error.FunctionNotFound;
-        const init_fn: QsPluginInitFn = @ptrCast(@alignCast(init_sym));
-        const shutdown_fn: ?QsPluginShutdownFn = if (dlsym(handle, "qs_plugin_shutdown")) |s|
-            @ptrCast(@alignCast(s))
-        else
-            null;
+        var matched: ?LookupCandidate = null;
+        var init_sym_ptr: ?*anyopaque = null;
+        for (candidates) |cand| {
+            if (dlsym(handle, cand.init_symbol.ptr)) |sym| {
+                matched = cand;
+                init_sym_ptr = sym;
+                break;
+            }
+        }
+        const cand = matched orelse return Error.FunctionNotFound;
+        const init_fn: QsPluginInitFn = @ptrCast(@alignCast(init_sym_ptr.?));
+
+        var shutdown_fn: ?QsPluginShutdownFn = null;
+        if (cand.shutdown_symbol) |shut_sym| {
+            if (dlsym(handle, shut_sym.ptr)) |s| {
+                shutdown_fn = @ptrCast(@alignCast(s));
+            }
+        }
+        if (shutdown_fn == null) {
+            if (dlsym(handle, DEFAULT_SHUTDOWN_SYMBOL.ptr)) |s| {
+                shutdown_fn = @ptrCast(@alignCast(s));
+            }
+        }
 
         const host = self.hostApi();
         var info: QsPluginInfo = .{};
@@ -557,18 +808,26 @@ pub const PluginRegistry = struct {
         errdefer self.allocator.free(p_ver);
         const p_vendor = self.allocator.dupe(u8, if (info.vendor) |vd| std.mem.span(vd) else "unknown") catch return Error.OutOfMemory;
         errdefer self.allocator.free(p_vendor);
+        const p_endpoint = self.allocator.dupe(u8, cand.endpoint) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(p_endpoint);
+        const p_entry_symbol = self.allocator.dupe(u8, cand.init_symbol) catch return Error.OutOfMemory;
+        errdefer self.allocator.free(p_entry_symbol);
 
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        self.plugins.append(self.allocator, .{
-            .handle = handle,
-            .path = p_path,
-            .name = p_name,
-            .version = p_ver,
-            .vendor = p_vendor,
-            .backends_mask = info.supported_backends_mask,
-            .shutdown = shutdown_fn,
-        }) catch return Error.OutOfMemory;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.plugins.append(self.allocator, .{
+                .handle = handle,
+                .path = p_path,
+                .name = p_name,
+                .version = p_ver,
+                .vendor = p_vendor,
+                .endpoint = p_endpoint,
+                .entry_symbol = p_entry_symbol,
+                .backends_mask = info.supported_backends_mask,
+                .shutdown = shutdown_fn,
+            }) catch return Error.OutOfMemory;
+        }
     }
 
     /// Scans `dir_path` for `.dylib` (macOS) or `.so` (Linux) plugin files and loads each one.
@@ -660,4 +919,56 @@ fn hostInvokeOp(registry: ?*anyopaque, name: ?[*:0]const u8, ctx: ?*QsOpContext)
     const c = ctx orelse return -1;
     reg.invokeOp(std.mem.span(nm), c) catch return -1;
     return 0;
+}
+
+test "plugin_registry: backend & endpoint symbol mapping and hierarchical resolution" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqualStrings("qs_plugin_init_metal", initSymbolForBackend(.metal));
+    try std.testing.expectEqualStrings("qs_plugin_init_cuda", initSymbolForBackend(.cuda));
+    try std.testing.expectEqualStrings("qs_plugin_init_hip", initSymbolForBackend(.hip));
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", initSymbolForBackend(.rdna4_hsa));
+
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_metal", shutdownSymbolForBackend(.metal));
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_cuda", shutdownSymbolForBackend(.cuda));
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_hip", shutdownSymbolForBackend(.hip));
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4", shutdownSymbolForBackend(.rdna4_hsa));
+
+    const cpu_sym = try initSymbolForEndpoint(allocator, "cpu");
+    defer allocator.free(cpu_sym);
+    try std.testing.expectEqualStrings("qs_plugin_init_cpu", cpu_sym);
+
+    const nax_sym = try initSymbolForEndpoint(allocator, "metal-nax");
+    defer allocator.free(nax_sym);
+    try std.testing.expectEqualStrings("qs_plugin_init_metal_nax", nax_sym);
+
+    const rdna4_shut = try shutdownSymbolForEndpoint(allocator, "rdna4-gfx1201");
+    defer allocator.free(rdna4_shut);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4_gfx1201", rdna4_shut);
+
+    try std.testing.expectError(Error.InvalidShape, initSymbolForEndpoint(allocator, ""));
+    try std.testing.expectError(Error.InvalidShape, initSymbolForEndpoint(allocator, "Metal"));
+    try std.testing.expectError(Error.InvalidShape, initSymbolForEndpoint(allocator, "-metal"));
+    try std.testing.expectError(Error.InvalidShape, initSymbolForEndpoint(allocator, "metal-"));
+    try std.testing.expectError(Error.InvalidShape, initSymbolForEndpoint(allocator, "a--b"));
+    try std.testing.expectError(Error.InvalidShape, initSymbolForEndpoint(allocator, "../etc"));
+
+    const rdna4_cands = try resolveEndpointCandidates(allocator, "rdna4-gfx1201");
+    defer freeEndpointCandidates(allocator, rdna4_cands);
+    try std.testing.expectEqual(@as(usize, 3), rdna4_cands.len);
+    try std.testing.expectEqualStrings("rdna4-gfx1201", rdna4_cands[0].endpoint);
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4_gfx1201", rdna4_cands[0].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4_gfx1201", rdna4_cands[0].shutdown_symbol);
+    try std.testing.expectEqualStrings("rdna4", rdna4_cands[1].endpoint);
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", rdna4_cands[1].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown_rdna4", rdna4_cands[1].shutdown_symbol);
+    try std.testing.expectEqualStrings("default", rdna4_cands[2].endpoint);
+    try std.testing.expectEqualStrings("qs_plugin_init", rdna4_cands[2].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown", rdna4_cands[2].shutdown_symbol);
+
+    const metal_cands = try resolveEndpointCandidates(allocator, "metal");
+    defer freeEndpointCandidates(allocator, metal_cands);
+    try std.testing.expectEqual(@as(usize, 2), metal_cands.len);
+    try std.testing.expectEqualStrings("qs_plugin_init_metal", metal_cands[0].init_symbol);
+    try std.testing.expectEqualStrings("qs_plugin_init", metal_cands[1].init_symbol);
 }

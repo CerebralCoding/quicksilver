@@ -1,7 +1,7 @@
 // Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 1`).
 //
-// Every GPU engine backend (`quicksilver-metal`, `quicksilver-cuda`, `quicksilver-rdna`,
-// `quicksilver-hip`) compiles as an independent shared library (`.dylib` / `.so`) installed
+// Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
+// `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
 // by `quickpack` (`qpk`) into `.quickpack/backends/` and discovered via `QUICKSILVER_BACKEND_PATH`.
 //
 // A backend extension exports a single C symbol:
@@ -20,19 +20,22 @@ extern "C" {
 
 #define QS_BACKEND_ABI_VERSION 1u
 
+#ifndef QS_BACKEND_KIND_DEFINED
+#define QS_BACKEND_KIND_DEFINED
 typedef enum QsBackendKind {
     QS_BACKEND_METAL = 0,
     QS_BACKEND_CUDA = 1,
     QS_BACKEND_HIP = 2,
-    QS_BACKEND_RDNA_HSA = 3,
+    QS_BACKEND_RDNA4_HSA = 3,
 } QsBackendKind;
+#endif
 
 typedef enum QsMatrixAccel {
     QS_ACCEL_NONE = 0,
     QS_ACCEL_APPLE_SIMDGROUP = 1,
     QS_ACCEL_APPLE_NAX = 2,
     QS_ACCEL_NVIDIA_WMMA = 3,
-    QS_ACCEL_AMD_WMMA = 4,
+    QS_ACCEL_AMD_RDNA4_WMMA = 4,
     QS_ACCEL_AMD_MFMA = 5,
 } QsMatrixAccel;
 
@@ -84,7 +87,7 @@ typedef struct QsBackendTiming {
 typedef struct QsBackendVTable {
     uint32_t struct_size;
     uint8_t kind;          // QsBackendKind
-    const char* name;      // e.g. "quicksilver-metal", "quicksilver-cuda", "quicksilver-rdna", "quicksilver-hip"
+    const char* name;      // e.g. "quickmetal", "quickcuda", "quickrdna4", "quickhip"
     const char* version;   // e.g. "0.1.0"
 
     // Device & Stream lifecycle (returns 0 on success, non-zero on error)

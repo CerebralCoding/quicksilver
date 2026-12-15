@@ -18,6 +18,11 @@ pub const MadviseError = error{
     MadviseFailed,
 };
 
+pub const PlanError = error{
+    DuplicateLayer,
+    OutOfMemory,
+};
+
 pub const WindowError = error{
     InvalidLayer,
     OutOfMemory,
@@ -156,20 +161,46 @@ pub const LayerRange = struct {
     len: usize,
 };
 
+pub const AlignedRange = struct {
+    start: usize,
+    len: usize,
+};
+
+/// Compute the page-aligned byte range for `madvise`:
+/// - `inward = false` (`MADV_WILLNEED`): outward page-alignment covering all touched pages.
+/// - `inward = true` (`MADV_DONTNEED`): strictly inward page-alignment so adjacent layers
+///   sharing boundary pages are never evicted or zeroed (`null` when no full page fits inside).
+pub fn computeMadviseRange(raw_start: usize, len: usize, page_sz: usize, inward: bool) MadviseError!?AlignedRange {
+    if (len == 0) return null;
+    std.debug.assert(page_sz > 0 and std.math.isPowerOfTwo(page_sz));
+    const raw_end = std.math.add(usize, raw_start, len) catch return error.Overflow;
+
+    if (inward) {
+        if (raw_start > std.math.maxInt(usize) - (page_sz - 1)) return null;
+        const start = std.mem.alignForward(usize, raw_start, page_sz);
+        const end = std.mem.alignBackward(usize, raw_end, page_sz);
+        if (start >= end) return null;
+        return .{ .start = start, .len = end - start };
+    } else {
+        const start = std.mem.alignBackward(usize, raw_start, page_sz);
+        if (start == 0) return error.MadviseFailed;
+        if (raw_end > std.math.maxInt(usize) - (page_sz - 1)) return error.Overflow;
+        const end = std.mem.alignForward(usize, raw_end, page_sz);
+        return .{ .start = start, .len = end - start };
+    }
+}
+
 fn issueMadvise(base_ptr: [*]const u8, offset: usize, len: usize, advice: u32) MadviseError!void {
     if (len == 0) return;
 
     const page_sz = std.heap.pageSize();
     const raw_start = std.math.add(usize, @intFromPtr(base_ptr), offset) catch return error.Overflow;
-    const aligned_start = std.mem.alignBackward(usize, raw_start, page_sz);
-    if (aligned_start == 0) return error.MadviseFailed;
-    const delta = raw_start - aligned_start;
-    const raw_span = std.math.add(usize, len, delta) catch return error.Overflow;
-    if (raw_span > std.math.maxInt(usize) - (page_sz - 1)) return error.Overflow;
-    const aligned_len = std.mem.alignForward(usize, raw_span, page_sz);
+    const inward = (advice == std.posix.MADV.DONTNEED);
+    const range = (try computeMadviseRange(raw_start, len, page_sz, inward)) orelse return;
+    if (range.start == 0) return error.MadviseFailed;
 
-    const aligned_ptr: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(aligned_start);
-    const rc = std.c.madvise(aligned_ptr, aligned_len, advice);
+    const aligned_ptr: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(range.start);
+    const rc = std.c.madvise(aligned_ptr, range.len, advice);
     if (rc != 0) return error.MadviseFailed;
 }
 
@@ -187,7 +218,9 @@ pub const LayerPrefetchPlan = struct {
     }
 
     /// Append a layer byte range to the prefetch plan.
-    pub fn addLayer(self: *LayerPrefetchPlan, layer_id: u32, offset: usize, len: usize) Allocator.Error!void {
+    /// Rejects duplicate `layer_id` entries with `error.DuplicateLayer`.
+    pub fn addLayer(self: *LayerPrefetchPlan, layer_id: u32, offset: usize, len: usize) PlanError!void {
+        if (self.rangeForLayer(layer_id) != null) return error.DuplicateLayer;
         try self.ranges.append(self.allocator, .{
             .layer_id = layer_id,
             .offset = offset,
@@ -316,42 +349,82 @@ pub const WindowStreamer = struct {
     /// Advance the streamer to `layer`, returning which layers must be evicted to respect
     /// `max_resident_bytes` and which layers in `[layer, layer + lookahead]` should be prefetched.
     ///
-    /// Invariant: `self.resident_bytes <= self.max_resident_bytes` always holds on return.
+    /// Invariants:
+    /// - `self.resident_bytes <= self.max_resident_bytes` always holds on return.
+    /// - `step.evict` and `step.prefetch` are strictly disjoint.
+    /// - Strong exception safety: on OOM, `self.layers` and `self.resident_bytes` remain unchanged.
     pub fn advanceToLayer(self: *WindowStreamer, layer: u32) WindowError!WindowStep {
         const active_idx = self.findLayerIndex(layer) orelse return error.InvalidLayer;
-        self.active_layer = layer;
-
         const win_end = @min(self.layers.len, active_idx +| self.lookahead +| 1);
 
+        const SimLayer = struct {
+            layer_id: u32,
+            byte_len: usize,
+            resident: bool,
+            last_touch: u64,
+            evicted_this_step: bool = false,
+        };
+
+        const sim = try self.allocator.alloc(SimLayer, self.layers.len);
+        defer self.allocator.free(sim);
+        var init_resident_count: usize = 0;
+        for (self.layers, 0..) |st, idx| {
+            sim[idx] = .{
+                .layer_id = st.layer_id,
+                .byte_len = st.byte_len,
+                .resident = st.resident,
+                .last_touch = st.last_touch,
+            };
+            if (st.resident) init_resident_count += 1;
+        }
+
+        // Reserve output capacities upfront so no allocations happen mid-transition.
         var prefetch_list: std.ArrayListUnmanaged(u32) = .empty;
         errdefer prefetch_list.deinit(self.allocator);
+        try prefetch_list.ensureTotalCapacity(self.allocator, win_end - active_idx);
+
         var evict_list: std.ArrayListUnmanaged(u32) = .empty;
         errdefer evict_list.deinit(self.allocator);
+        try evict_list.ensureTotalCapacity(self.allocator, init_resident_count);
+
+        var next_resident_bytes = self.resident_bytes;
+        var next_tick = self.tick;
 
         // Refresh timestamps for layers already resident inside the active lookahead window.
         for (active_idx..win_end) |idx| {
-            if (self.layers[idx].resident) {
-                self.tick += 1;
-                self.layers[idx].last_touch = self.tick;
+            if (sim[idx].resident) {
+                next_tick += 1;
+                sim[idx].last_touch = next_tick;
             }
         }
 
         // Bring each missing layer in the target window `[active_idx .. win_end)` into residency
         // in priority order (active layer first, then ascending lookahead order).
         for (active_idx..win_end) |target_idx| {
-            if (self.layers[target_idx].resident) continue;
-            const need = self.layers[target_idx].byte_len;
+            if (sim[target_idx].resident or sim[target_idx].evicted_this_step) continue;
+            const need = sim[target_idx].byte_len;
             if (need > self.max_resident_bytes) continue;
+
+            // Pre-check whether higher-priority protected layers in `[active_idx .. target_idx)`
+            // already prevent `target_idx` from fitting, so we never evict non-window layers for
+            // a layer that cannot fit anyway.
+            var protected_bytes: usize = 0;
+            for (active_idx..target_idx) |p_idx| {
+                if (sim[p_idx].resident) {
+                    protected_bytes += sim[p_idx].byte_len;
+                }
+            }
+            if (need > self.max_resident_bytes - protected_bytes) continue;
 
             // Evict resident layers outside `[active_idx .. target_idx]` until `need` fits.
             // Prefer evicting non-window layers in strict LRU order (oldest `last_touch`,
             // lowest index tie-break); if still short for a higher-priority layer, evict
             // farthest lookahead layers (`idx > target_idx`) furthest-first.
-            while (self.resident_bytes +| need > self.max_resident_bytes) {
+            while (need > self.max_resident_bytes - next_resident_bytes) {
                 var victim: ?usize = null;
                 var best_tick: u64 = std.math.maxInt(u64);
 
-                for (self.layers, 0..) |st, idx| {
+                for (sim, 0..) |st, idx| {
                     if (!st.resident) continue;
                     if (idx >= active_idx and idx < win_end) continue;
                     if (victim == null or st.last_touch < best_tick) {
@@ -366,7 +439,7 @@ pub const WindowStreamer = struct {
                     var rev_idx: usize = win_end;
                     while (rev_idx > target_idx + 1) {
                         rev_idx -= 1;
-                        if (self.layers[rev_idx].resident) {
+                        if (sim[rev_idx].resident) {
                             victim = rev_idx;
                             break;
                         }
@@ -374,23 +447,33 @@ pub const WindowStreamer = struct {
                 }
 
                 const vic_idx = victim orelse break;
-                self.layers[vic_idx].resident = false;
-                self.resident_bytes -= self.layers[vic_idx].byte_len;
-                try evict_list.append(self.allocator, self.layers[vic_idx].layer_id);
+                sim[vic_idx].resident = false;
+                sim[vic_idx].evicted_this_step = true;
+                next_resident_bytes -= sim[vic_idx].byte_len;
+                evict_list.appendAssumeCapacity(sim[vic_idx].layer_id);
             }
 
-            if (self.resident_bytes +| need <= self.max_resident_bytes) {
-                self.tick += 1;
-                self.layers[target_idx].resident = true;
-                self.layers[target_idx].last_touch = self.tick;
-                self.resident_bytes += need;
-                try prefetch_list.append(self.allocator, self.layers[target_idx].layer_id);
+            if (need <= self.max_resident_bytes - next_resident_bytes) {
+                next_tick += 1;
+                sim[target_idx].resident = true;
+                sim[target_idx].last_touch = next_tick;
+                next_resident_bytes += need;
+                prefetch_list.appendAssumeCapacity(sim[target_idx].layer_id);
             }
         }
 
         const prefetch_owned = try prefetch_list.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(prefetch_owned);
         const evict_owned = try evict_list.toOwnedSlice(self.allocator);
+
+        // Commit state only after all allocations succeed.
+        for (sim, 0..) |st, idx| {
+            self.layers[idx].resident = st.resident;
+            self.layers[idx].last_touch = st.last_touch;
+        }
+        self.active_layer = layer;
+        self.resident_bytes = next_resident_bytes;
+        self.tick = next_tick;
 
         return .{
             .allocator = self.allocator,
@@ -486,13 +569,27 @@ pub const HotSlabCache = struct {
         return true;
     }
 
+    fn pinnedBytesExcluding(self: *const HotSlabCache, exclude_id: ?u64) usize {
+        var total: usize = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            if (exclude_id) |eid| {
+                if (entry.slab_id == eid) continue;
+            }
+            if (entry.pin_count > 0) {
+                total += entry.byte_size;
+            }
+        }
+        return total;
+    }
+
     /// Evict unpinned slabs in deterministic LRU order (oldest `last_touch`, lowest `slab_id`
-    /// tie-break) until `resident_bytes + need_bytes <= max_bytes` or no unpinned slabs remain.
+    /// tie-break) until `need_bytes <= max_bytes - resident_bytes` or no unpinned slabs remain.
     /// Returns the total bytes freed.
     pub fn evictToFit(self: *HotSlabCache, need_bytes: usize) usize {
         var freed_bytes: usize = 0;
 
-        while (self.resident_bytes +| need_bytes > self.max_bytes) {
+        while (need_bytes > self.max_bytes - self.resident_bytes) {
             var best_id: ?u64 = null;
             var best_tick: u64 = std.math.maxInt(u64);
 
@@ -520,8 +617,11 @@ pub const HotSlabCache = struct {
 
     /// Record an access to `slab_id` of size `byte_size`.
     /// - If already resident: updates LRU timestamp, increments `hits`, returns `.hit`.
-    /// - If absent: increments `misses`, evicts unpinned LRU slabs to make room, inserts and
-    ///   returns `.miss_inserted` (or `.miss_rejected` if `byte_size` cannot fit alongside pinned slabs).
+    ///   If growing cannot fit alongside other pinned slabs, performs zero evictions and keeps
+    ///   the existing size intact.
+    /// - If absent: increments `misses`, verifies `byte_size` can fit alongside pinned slabs
+    ///   before evicting any unpinned LRU slabs, then inserts and returns `.miss_inserted`
+    ///   (or `.miss_rejected` non-destructively if pinned slabs leave insufficient room).
     pub fn touch(self: *HotSlabCache, slab_id: u64, byte_size: usize) Allocator.Error!TouchOutcome {
         self.tick += 1;
         const now = self.tick;
@@ -533,13 +633,22 @@ pub const HotSlabCache = struct {
                 self.resident_bytes -= (existing.byte_size - byte_size);
                 existing.byte_size = byte_size;
             } else if (byte_size > existing.byte_size) {
+                const pinned_other = self.pinnedBytesExcluding(slab_id);
+                if (pinned_other > self.max_bytes or byte_size > self.max_bytes - pinned_other) {
+                    // Cannot fit even after evicting all other unpinned entries; do not evict.
+                    return .hit;
+                }
                 const delta = byte_size - existing.byte_size;
-                // Temporarily guard `existing` from self-eviction during resize.
-                existing.pin_count +|= 1;
+                // Guard `existing` from self-eviction during resize without overflowing `pin_count`.
+                var temp_pinned = false;
+                if (existing.pin_count == 0) {
+                    existing.pin_count = 1;
+                    temp_pinned = true;
+                }
                 _ = self.evictToFit(delta);
                 if (self.entries.getPtr(slab_id)) |still_here| {
-                    if (still_here.pin_count > 0) still_here.pin_count -= 1;
-                    if (self.resident_bytes +| delta <= self.max_bytes) {
+                    if (temp_pinned) still_here.pin_count = 0;
+                    if (delta <= self.max_bytes - self.resident_bytes) {
                         self.resident_bytes += delta;
                         still_here.byte_size = byte_size;
                     }
@@ -551,10 +660,16 @@ pub const HotSlabCache = struct {
         self.misses += 1;
         if (byte_size > self.max_bytes) return .miss_rejected;
 
-        _ = self.evictToFit(byte_size);
-        if (self.resident_bytes +| byte_size > self.max_bytes) return .miss_rejected;
+        const pinned_bytes = self.pinnedBytesExcluding(null);
+        if (pinned_bytes > self.max_bytes or byte_size > self.max_bytes - pinned_bytes) {
+            return .miss_rejected;
+        }
 
-        try self.entries.put(self.allocator, slab_id, .{
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        _ = self.evictToFit(byte_size);
+        if (byte_size > self.max_bytes - self.resident_bytes) return .miss_rejected;
+
+        self.entries.putAssumeCapacity(slab_id, .{
             .slab_id = slab_id,
             .byte_size = byte_size,
             .pin_count = 0,

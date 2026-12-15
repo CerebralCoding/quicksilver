@@ -249,10 +249,10 @@ pub fn build(b: *std.Build) void {
     const qquant_step = b.step("qquant", "Build the Quickquant (`qquant`) quantization & conversion CLI");
     qquant_step.dependOn(&b.addInstallArtifact(qquant_exe, .{}).step);
 
-    // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna|hip>`).
+    // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna4|hip>`).
     // Each builds a standalone shared library (`libquick<name>.{dylib,so}`) installed by `qpk`
     // into `.quickpack/backends/` and dynamically discovered via `QUICKSILVER_BACKEND_PATH`.
-    const backends_step = b.step("backends", "Build all 4 modular GPU backend extensions (quickmetal, quickcuda, quickrdna, quickhip)");
+    const backends_step = b.step("backends", "Build all 4 modular GPU backend extensions (quickmetal, quickcuda, quickrdna4, quickhip)");
     const backend_specs = [_]struct {
         cli: []const u8,
         lib_name: []const u8,
@@ -272,10 +272,10 @@ pub fn build(b: *std.Build) void {
             .desc = "Build the standalone NVIDIA CUDA backend extension (libquickcuda)",
         },
         .{
-            .cli = "quickrdna",
-            .lib_name = "quickrdna",
-            .src = "packages/backends/quickrdna/src/plugin.zig",
-            .desc = "Build the standalone Direct AMD RDNA HSA-AQL backend extension (libquickrdna)",
+            .cli = "quickrdna4",
+            .lib_name = "quickrdna4",
+            .src = "packages/backends/quickrdna4/src/plugin.zig",
+            .desc = "Build the standalone Direct AMD RDNA 4 (GFX12) HSA-AQL backend extension (libquickrdna4)",
         },
         .{
             .cli = "quickhip",

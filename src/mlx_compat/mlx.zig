@@ -1,6 +1,6 @@
 //! `quicksilver.mlx` — Drop-in `mlx-c` ABI-compatible GPU compute runtime over Quicksilver.
 //!
-//! Runs on top of Quicksilver's pluggable HAL (`Metal`, `CUDA`, `HIP`, `Direct RDNA HSA-AQL`)
+//! Runs on top of Quicksilver's pluggable HAL (`Metal`, `CUDA`, `HIP`, `Direct RDNA 4 HSA-AQL`)
 //! with ZERO dependency on Apple's `libmlx` or `libmlxc`.
 //!
 //! Features:

@@ -202,12 +202,44 @@ fn matchesAnyPattern(patterns: []const []u8, path: []const u8) bool {
     return false;
 }
 
+/// Selects the build command to execute for `dep` on `active_endpoint`:
+/// 1. Consumer endpoint-specific `entrypoints:` / `endpoint_overrides:` `.build`
+/// 2. Dependency's own `<store_path>/quickpack.yaml` endpoint-specific `.build`
+/// 3. `dep.build_cmd`
+/// 4. Consumer `default.build`
+/// 5. Dependency's own `default.build`
+pub fn selectBuildCommand(
+    dep: *const manifest.DepSpec,
+    pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+) ?[]const u8 {
+    if (manifest.resolveSpecificEntrypointFromMap(&dep.entrypoints, active_endpoint)) |ep| {
+        if (ep.build) |b| return b;
+    }
+    if (pkg_manifest) |pm| {
+        if (manifest.resolveSpecificEntrypointFromMap(&pm.entrypoints, active_endpoint)) |ep| {
+            if (ep.build) |b| return b;
+        }
+    }
+    if (dep.build_cmd) |b| return b;
+    if (dep.entrypoints.get("default")) |ep| {
+        if (ep.build) |b| return b;
+    }
+    if (pkg_manifest) |pm| {
+        if (pm.entrypoints.get("default")) |ep| {
+            if (ep.build) |b| return b;
+        }
+    }
+    return null;
+}
+
 /// Installs one dependency into `.quickpack/<kind>/<name>` and returns its `LockEntry`.
-/// Enforces path/argument safety and verifies `dep.sha256` BEFORE executing `build_cmd` or wiring plugins.
+/// Enforces path/argument safety and verifies `dep.sha256` BEFORE executing any build command or wiring plugins.
 pub fn installDep(
     allocator: Allocator,
     io: std.Io,
     dep: *const manifest.DepSpec,
+    active_endpoint: []const u8,
 ) !manifest.LockEntry {
     if (!manifest.isSafeName(dep.name)) return FetchError.MissingSourceField;
     const cwd = std.Io.Dir.cwd();
@@ -352,14 +384,18 @@ pub fn installDep(
         }
     }
 
-    // Optional build command executed with safe `cwd` (zero shell interpolation of `install_rel`!).
-    if (dep.build_cmd) |bcmd| {
+    // Check dependency's own `quickpack.yaml` (if present) for endpoint-specific build command,
+    // falling back to `dep.build_cmd` or `default.build`. Executed with safe `cwd` (zero shell interpolation!).
+    var pkg_manifest = manifest.loadDepManifest(allocator, io, install_rel) catch null;
+    defer if (pkg_manifest) |*pm| pm.deinit();
+    const effective_build = selectBuildCommand(dep, if (pkg_manifest) |*pm| pm else null, active_endpoint);
+    if (effective_build) |bcmd| {
         try runCmd(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel });
     }
 
     // Auto-wire compiled `.dylib` / `.so` shared libraries:
-    // - `kind = "kernel"`  -> `.quickpack/plugins/` (`QUICKSILVER_PLUGIN_PATH`)
-    // - `kind = "backend"` -> `.quickpack/backends/` (`QUICKSILVER_BACKEND_PATH`)
+    // - `kind: kernel`  -> `.quickpack/plugins/` (`QUICKSILVER_PLUGIN_PATH`)
+    // - `kind: backend` -> `.quickpack/backends/` (`QUICKSILVER_BACKEND_PATH`)
     if (dep.kind == .kernel) {
         try wireSharedLibs(allocator, io, install_rel, "plugins");
     } else if (dep.kind == .backend) {
@@ -367,7 +403,7 @@ pub fn installDep(
     }
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`).
-    const final_digest = if (dep.build_cmd != null) try sha256Path(allocator, install_rel) else pre_digest;
+    const final_digest = if (effective_build != null) try sha256Path(allocator, install_rel) else pre_digest;
     const name_dup = try allocator.dupe(u8, dep.name);
     errdefer allocator.free(name_dup);
     const sha_dup = try allocator.dupe(u8, &final_digest);

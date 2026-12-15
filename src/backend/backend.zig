@@ -5,7 +5,8 @@
 //! the same LLM engine code runs across:
 //!   - Apple Metal 3.2 / 4.0 (NAX / MetalPerformancePrimitives) on macOS / Apple Silicon
 //!   - NVIDIA CUDA (NVRTC / Tensor Cores / CUDA Graphs) on Linux & Windows (future / pluggable)
-//!   - AMD ROCm / HIP (hipRTC / MFMA / HIP Graphs) on Linux & Strix Halo / MI300X (future / pluggable)
+//!   - AMD ROCm / HIP (hipRTC / MFMA / HIP Graphs) on Linux & MI300X / ROCm hosts (future / pluggable)
+//!   - Direct AMD RDNA 4 (GFX12: `gfx1200`/`gfx1201`, `/dev/kfd` HSA-AQL + HSACO, Wave32 WMMA v2)
 
 const std = @import("std");
 const types = @import("../types.zig");
@@ -16,16 +17,35 @@ pub const BackendKind = enum(u8) {
     metal = 0,
     cuda = 1,
     hip = 2,
-    rdna_hsa = 3, // Direct AMD RDNA/CDNA over /dev/kfd HSA AQL queues + HSACO (zero ROCm bloat)
+    rdna4_hsa = 3, // Direct AMD RDNA 4 (GFX12: gfx1200/gfx1201) over /dev/kfd HSA AQL queues + HSACO
+
+    pub fn endpointName(self: BackendKind) []const u8 {
+        return switch (self) {
+            .metal => "metal",
+            .cuda => "cuda",
+            .hip => "hip",
+            .rdna4_hsa => "rdna4",
+        };
+    }
+
+    /// Parse a canonical backend endpoint name (`"metal"`, `"cuda"`, `"hip"`, `"rdna4"`, `"rdna4_hsa"`).
+    /// Explicitly rejects generic `"rdna"` and older `"rdna3"`.
+    pub fn fromEndpointName(name: []const u8) ?BackendKind {
+        if (std.mem.eql(u8, name, "metal")) return .metal;
+        if (std.mem.eql(u8, name, "cuda")) return .cuda;
+        if (std.mem.eql(u8, name, "hip")) return .hip;
+        if (std.mem.eql(u8, name, "rdna4") or std.mem.eql(u8, name, "rdna4_hsa")) return .rdna4_hsa;
+        return null;
+    }
 };
 
 pub const MatrixAccel = enum(u8) {
     none = 0,
     apple_simdgroup = 1,
-    apple_nax = 2,      // Apple M5 (Apple10) Metal 4.0 MPP matmul2d
-    nvidia_wmma = 3,    // NVIDIA Tensor Cores (WMMA / MMA / WGMMA)
-    amd_wmma = 4,       // AMD RDNA 3 / 3.5 (Strix Halo) / RDNA 4 Wave32 WMMA
-    amd_mfma = 5,       // AMD CDNA (MI300X) Wave64 MFMA
+    apple_nax = 2,        // Apple M5 (Apple10) Metal 4.0 MPP matmul2d
+    nvidia_wmma = 3,      // NVIDIA Tensor Cores (WMMA / MMA / WGMMA)
+    amd_rdna4_wmma = 4,   // AMD RDNA 4 (GFX12) Wave32 WMMA v2 (FP8/BF16/FP16/INT8)
+    amd_mfma = 5,         // AMD CDNA (MI300X) Wave64 MFMA
 };
 
 pub const MemoryDomain = enum(u8) {
@@ -60,7 +80,7 @@ pub const KernelBundle = struct {
             .metal => if (self.msl_source) |s| .{ .lang = .msl, .src = s } else null,
             .cuda => if (self.cuda_source) |s| .{ .lang = .cuda_c, .src = s } else null,
             .hip => if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
-            .rdna_hsa => if (self.hsaco_binary) |b| .{ .lang = .hsaco, .src = b } else if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
+            .rdna4_hsa => if (self.hsaco_binary) |b| .{ .lang = .hsaco, .src = b } else if (self.hip_source) |s| .{ .lang = .hip_c, .src = s } else null,
         };
     }
 };
@@ -175,7 +195,7 @@ pub const VTable = struct {
     // - Metal: null (flat CPU loop directly into 1 MTLComputeCommandEncoder is optimal)
     // - CUDA:  CUgraph / CUgraphExec (`cuGraphLaunch` + `cuGraphExecKernelNodeSetParams`)
     // - HIP:   hipGraph_t / hipGraphExec_t (`hipGraphLaunch` + `hipGraphExecKernelNodeSetParams`)
-    // - RDNA:  pre-baked AQL `hsa_kernel_dispatch_packet_t` ring + single doorbell write
+    // - RDNA 4: pre-baked GFX12 AQL `hsa_kernel_dispatch_packet_t` ring + single doorbell write
     graphInstantiate: ?*const fn (dev: *anyopaque, replay_graph: *const anyopaque) Error!*anyopaque = null,
     graphLaunch: ?*const fn (stream: *anyopaque, native_graph: *anyopaque, patch_tensors: *const anyopaque) Error!void = null,
     graphRelease: ?*const fn (native_graph: *anyopaque) void = null,
@@ -187,7 +207,7 @@ pub const registry = @import("registry.zig");
 pub const metal = @import("metal.zig");
 pub const cuda = @import("cuda.zig");
 pub const hip = @import("hip.zig");
-pub const rdna_hsa = @import("rdna_hsa.zig");
+pub const rdna4_hsa = @import("rdna4_hsa.zig");
 
 /// Select the default native backend for the current compilation target.
 /// Checks dynamically loaded `quickpack` backend extensions in `.quickpack/backends/`
@@ -198,7 +218,7 @@ pub fn defaultVTable() *const VTable {
         return getVTable(.metal);
     }
     if (registry.lookupRegistered(.cuda)) |vt| return vt;
-    if (registry.lookupRegistered(.rdna_hsa)) |vt| return vt;
+    if (registry.lookupRegistered(.rdna4_hsa)) |vt| return vt;
     if (registry.lookupRegistered(.hip)) |vt| return vt;
     return &cuda.vtable;
 }
@@ -209,6 +229,6 @@ pub fn getVTable(kind: BackendKind) *const VTable {
         .metal => &metal.vtable,
         .cuda => &cuda.vtable,
         .hip => &hip.vtable,
-        .rdna_hsa => &rdna_hsa.vtable,
+        .rdna4_hsa => &rdna4_hsa.vtable,
     };
 }

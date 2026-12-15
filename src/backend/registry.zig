@@ -1,7 +1,7 @@
 //! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 1`).
 //!
-//! Enables every GPU engine backend (`quicksilver-metal`, `quicksilver-cuda`, `quicksilver-rdna`,
-//! `quicksilver-hip`) to be packaged, distributed, and installed independently via `quickpack`
+//! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
+//! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
 //! (`qpk`) into `.quickpack/backends/` and loaded dynamically at runtime via `dlopen` +
 //! `QUICKSILVER_BACKEND_PATH`, while keeping zero-overhead static linking available too.
 
@@ -329,11 +329,11 @@ const g_dyn_vtables = [NUM_KINDS]VTable{
     makeDynamicVTable(.metal),
     makeDynamicVTable(.cuda),
     makeDynamicVTable(.hip),
-    makeDynamicVTable(.rdna_hsa),
+    makeDynamicVTable(.rdna4_hsa),
 };
 
 /// Build a C ABI `QsBackendVTable` exporter from any Zig `hal.VTable` (used by all 4
-/// standalone backend extension `.dylib`/`.so` packages: `quicksilver-metal`, `-cuda`, `-rdna`, `-hip`).
+/// standalone backend extension `.dylib`/`.so` packages: `quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`).
 pub fn exportZigVTable(
     comptime vt: *const VTable,
     comptime pkg_name: [:0]const u8,
@@ -595,6 +595,33 @@ pub fn discoverBackends() usize {
     return loaded;
 }
 
+/// Returns `true` if `name` matches one of the recognized modular backend extension library filenames
+/// (`libquickmetal`, `libquickcuda`, `libquickrdna4`, `libquickhip`, with or without `lib` prefix,
+/// or `libquicksilver_backend_<metal|cuda|rdna4|hip>`) for the given shared-library `suffix` (`.dylib` or `.so`).
+/// Explicitly rejects generic `libquickrdna.{dylib,so}` so only RDNA 4 (`quickrdna4`) extensions are discovered.
+pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, suffix)) return false;
+    const stem = name[0 .. name.len - suffix.len];
+    const valid_stems = [_][]const u8{
+        "libquickmetal",
+        "quickmetal",
+        "libquickcuda",
+        "quickcuda",
+        "libquickrdna4",
+        "quickrdna4",
+        "libquickhip",
+        "quickhip",
+        "libquicksilver_backend_metal",
+        "libquicksilver_backend_cuda",
+        "libquicksilver_backend_rdna4",
+        "libquicksilver_backend_hip",
+    };
+    for (valid_stems) |s| {
+        if (std.mem.eql(u8, stem, s)) return true;
+    }
+    return false;
+}
+
 fn scanBackendDir(dir_path: []const u8) usize {
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -607,10 +634,7 @@ fn scanBackendDir(dir_path: []const u8) usize {
     var count: usize = 0;
     while (std.c.readdir(dir)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
-        if (!std.mem.endsWith(u8, name, suffix)) continue;
-        const is_backend_lib = std.mem.startsWith(u8, name, "libquick") or
-            std.mem.indexOf(u8, name, "quicksilver_backend_") != null;
-        if (!is_backend_lib) continue;
+        if (!isBackendLibFilename(name, suffix)) continue;
         if (dir_path.len + 1 + name.len >= path_buf.len) continue;
         @memcpy(path_buf[0..dir_path.len], dir_path);
         path_buf[dir_path.len] = '/';

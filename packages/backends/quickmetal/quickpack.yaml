@@ -1,0 +1,23 @@
+package:
+  name: quickmetal
+  version: 0.1.0
+  kind: backend
+  description: "Apple Metal 3.2 / 4.0 NAX MPP GPU Backend Extension for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquickmetal.dylib
+    symbol: qs_backend_plugin_init
+    build: zig build quickmetal -Doptimize=ReleaseFast
+  metal:
+    library: zig-out/lib/libquickmetal.dylib
+    symbol: qs_backend_plugin_init
+    build: zig build quickmetal -Doptimize=ReleaseFast
+    target: apple-silicon
+
+scripts:
+  build: zig build quickmetal -Doptimize=ReleaseFast

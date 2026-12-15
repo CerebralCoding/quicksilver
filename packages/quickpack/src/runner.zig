@@ -1,11 +1,14 @@
-//! npm-style `[scripts]` runner for `quickpack` (`qpk run <script> [-- args...]`).
+//! npm-style `scripts:` runner for `quickpack` (`qpk run <script> [-- args...]`).
 //!
 //! Automatically executes optional `pre<script>` and `post<script>` hooks and injects:
 //! - `QUICKPACK_ROOT=<cwd>/.quickpack`
+//! - `QUICKSILVER_BACKEND_PATH=<cwd>/.quickpack/backends[:existing]`
 //! - `QUICKSILVER_PLUGIN_PATH=<cwd>/.quickpack/plugins[:existing]`
 //! - `QUICKSILVER_HOME=<toolchain_dir>`
+//! - `QPK_ENDPOINT=<active_endpoint>`
 //! - `PATH=<cwd>/.quickpack/bin:<toolchain_dir>/bin:$PATH`
-//! - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>` for every declared dependency!
+//! - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>` for every declared dependency
+//! - `QPK_ENTRY_<UPPER_NAME>_LIB` and `QPK_ENTRY_<UPPER_NAME>_SYMBOL` for every installed dependency with a resolvable entrypoint!
 
 const std = @import("std");
 const manifest = @import("manifest.zig");
@@ -114,7 +117,12 @@ pub fn runScript(
     defer allocator.free(new_path);
     try env.put("PATH", new_path);
 
-    for (m.deps.items) |d| {
+    const active_endpoint = manifest.detectActiveEndpointAlloc(allocator, null, &env) catch
+        try allocator.dupe(u8, manifest.defaultHostEndpoint());
+    defer allocator.free(active_endpoint);
+    try env.put("QPK_ENDPOINT", active_endpoint);
+
+    for (m.deps.items) |*d| {
         const up = try toEnvIdent(allocator, d.name);
         defer allocator.free(up);
         const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ d.kind.envPrefix(), up });
@@ -124,6 +132,20 @@ pub fn runScript(
         const abs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd_path, rel });
         defer allocator.free(abs);
         try env.put(key, abs);
+
+        if (manifest.loadDepEntrypoint(allocator, io, d, rel, active_endpoint) catch null) |ep_val| {
+            var ep = ep_val;
+            defer ep.deinit(allocator);
+            const lib_key = try std.fmt.allocPrint(allocator, "QPK_ENTRY_{s}_LIB", .{up});
+            defer allocator.free(lib_key);
+            const lib_abs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ abs, ep.library });
+            defer allocator.free(lib_abs);
+            try env.put(lib_key, lib_abs);
+
+            const sym_key = try std.fmt.allocPrint(allocator, "QPK_ENTRY_{s}_SYMBOL", .{up});
+            defer allocator.free(sym_key);
+            try env.put(sym_key, ep.symbol);
+        }
     }
 
     // Run optional `pre<script>` hook.

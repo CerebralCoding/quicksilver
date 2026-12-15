@@ -76,9 +76,9 @@ pub fn SpscTokenRing(comptime capacity: usize) type {
         }
 
         pub fn len(self: *const Self) usize {
-            const t = self.tail.load(.acquire);
             const h = self.head.load(.acquire);
-            return t -% h;
+            const t = self.tail.load(.acquire);
+            return @min(t -% h, capacity);
         }
 
         pub fn isEmpty(self: *const Self) bool {
@@ -136,9 +136,11 @@ pub const Utf8StreamBuffer = struct {
     /// Push raw token bytes and return an owned slice containing all newly completed valid
     /// UTF-8 codepoints. Incomplete trailing multi-byte sequences remain buffered internally.
     pub fn push(self: *Utf8StreamBuffer, raw_bytes: []const u8) Allocator.Error![]u8 {
+        const prev_len = self.pending.items.len;
         if (raw_bytes.len > 0) {
             try self.pending.appendSlice(self.allocator, raw_bytes);
         }
+        errdefer self.pending.items.len = prev_len;
 
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(self.allocator);
@@ -195,13 +197,15 @@ pub const Utf8StreamBuffer = struct {
             cursor += seq_len;
         }
 
+        const owned = try out.toOwnedSlice(self.allocator);
+
         const rem = data.len - cursor;
         if (rem > 0 and cursor > 0) {
             std.mem.copyForwards(u8, self.pending.items[0..rem], self.pending.items[cursor..]);
         }
         self.pending.items.len = rem;
 
-        return out.toOwnedSlice(self.allocator);
+        return owned;
     }
 
     /// Flush any incomplete trailing bytes at stream termination, replacing each truncated
@@ -292,9 +296,11 @@ pub const StopSequenceMatcher = struct {
             };
         }
 
+        const prev_len = self.pending.items.len;
         if (text.len > 0) {
             try self.pending.appendSlice(self.allocator, text);
         }
+        errdefer self.pending.items.len = prev_len;
 
         const buf = self.pending.items;
         if (self.stops.items.len == 0) {

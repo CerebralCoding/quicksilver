@@ -2,7 +2,7 @@
 //!
 //! While `quicksilver.mlx` provides drop-in ABI compatibility with MLX so existing model code
 //! swaps in cleanly, `quicksilver.ext` exposes the zero-overhead primitives MLX lacks:
-//!   - Multi-backend GPU selection (`BackendKind`: `.metal`, `.cuda`, `.hip`, `.rdna_hsa`)
+//!   - Multi-backend GPU selection (`BackendKind`: `.metal`, `.cuda`, `.hip`, `.rdna4_hsa`)
 //!   - Static 256-byte-aligned bump scratch `Arena` (`mark` / `restore` / `reset`)
 //!   - Zero-allocation `ReplayGraph` with automatic `Encoder` capture & patchable I/O slots
 //!   - GPU timeline `Event` (`MTLSharedEvent` / `CUevent` / `hipEvent_t`) with external pointer bridge
@@ -41,12 +41,18 @@ pub const QS_PLUGIN_ABI_VERSION = plugin_registry.QS_PLUGIN_ABI_VERSION;
 pub const QS_BACKEND_MASK_METAL = plugin_registry.QS_BACKEND_MASK_METAL;
 pub const QS_BACKEND_MASK_CUDA = plugin_registry.QS_BACKEND_MASK_CUDA;
 pub const QS_BACKEND_MASK_HIP = plugin_registry.QS_BACKEND_MASK_HIP;
-pub const QS_BACKEND_MASK_RDNA_HSA = plugin_registry.QS_BACKEND_MASK_RDNA_HSA;
+pub const QS_BACKEND_MASK_RDNA4 = plugin_registry.QS_BACKEND_MASK_RDNA4;
 pub const QS_BACKEND_MASK_ALL = plugin_registry.QS_BACKEND_MASK_ALL;
 pub const QS_OP_FLAG_DETERMINISTIC = plugin_registry.QS_OP_FLAG_DETERMINISTIC;
 pub const QS_OP_FLAG_INPLACE = plugin_registry.QS_OP_FLAG_INPLACE;
 pub const QS_OP_FLAG_REPLAYABLE = plugin_registry.QS_OP_FLAG_REPLAYABLE;
 pub const QS_OP_FLAG_ALLOW_OVERRIDE = plugin_registry.QS_OP_FLAG_ALLOW_OVERRIDE;
+pub const initSymbolForBackend = plugin_registry.initSymbolForBackend;
+pub const shutdownSymbolForBackend = plugin_registry.shutdownSymbolForBackend;
+pub const initSymbolForEndpoint = plugin_registry.initSymbolForEndpoint;
+pub const shutdownSymbolForEndpoint = plugin_registry.shutdownSymbolForEndpoint;
+pub const resolveEndpointCandidates = plugin_registry.resolveEndpointCandidates;
+pub const freeEndpointCandidates = plugin_registry.freeEndpointCandidates;
 pub const globalRegistry = plugin_registry.globalRegistry;
 pub const shutdownGlobalRegistry = plugin_registry.shutdownGlobalRegistry;
 

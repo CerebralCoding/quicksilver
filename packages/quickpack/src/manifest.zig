@@ -1,12 +1,13 @@
-//! `quickpack.toml` manifest and `quickpack.lock` lockfile schema, shorthand spec parser,
-//! and deterministic serializer.
+//! `quickpack.yaml` manifest and `quickpack.lock` lockfile schema, per-endpoint module
+//! entrypoint resolution, shorthand spec parser, and deterministic YAML serializer.
 
 const std = @import("std");
-const toml = @import("toml.zig");
+const builtin = @import("builtin");
+const yaml = @import("yaml.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const MANIFEST_FILE = "quickpack.toml";
+pub const MANIFEST_FILE = "quickpack.yaml";
 pub const LOCK_FILE = "quickpack.lock";
 pub const STORE_DIR = ".quickpack";
 pub const DEFAULT_QS_REPO = "https://github.com/quicksilver-ai/quicksilver";
@@ -18,6 +19,8 @@ pub const DepKind = enum {
     model,
     lib,
     asset,
+
+    pub const ALL = [_]DepKind{ .backend, .weight, .kernel, .model, .lib, .asset };
 
     pub fn fromString(s: []const u8) ?DepKind {
         if (std.mem.eql(u8, s, "backend") or std.mem.eql(u8, s, "backends")) return .backend;
@@ -95,6 +98,29 @@ pub fn isSafeName(s: []const u8) bool {
     return true;
 }
 
+/// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
+/// non-empty, `<= 64` chars, lowercase ASCII `[a-z0-9_-]`, not starting with `-`.
+pub fn isSafeEndpointName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    if (!isSafeName(s)) return false;
+    for (s) |c| {
+        const is_lower_alpha = c >= 'a' and c <= 'z';
+        const is_digit = c >= '0' and c <= '9';
+        if (!(is_lower_alpha or is_digit or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// Validates safe C symbol identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn isSafeCIdent(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
+    for (s[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
 /// Validates safe relative paths inside a repo/store (no leading `/` or `-`, no `\`, no control chars, no `.`/`..` components).
 pub fn isSafeRelPath(p: []const u8) bool {
     if (p.len == 0 or p[0] == '/' or p[0] == '-') return false;
@@ -121,6 +147,208 @@ pub fn isSafeGitUrl(u: []const u8) bool {
         std.mem.startsWith(u8, u, "git@");
 }
 
+// ── Per-Endpoint Module Entrypoints ──────────────────────────────────────────
+
+pub const EntrypointSpec = struct {
+    library: []u8,
+    symbol: []u8,
+    shutdown_symbol: ?[]u8 = null,
+    build: ?[]u8 = null,
+
+    pub fn deinit(self: *EntrypointSpec, a: Allocator) void {
+        a.free(self.library);
+        a.free(self.symbol);
+        if (self.shutdown_symbol) |s| a.free(s);
+        if (self.build) |b| a.free(b);
+    }
+
+    pub fn clone(self: *const EntrypointSpec, a: Allocator) !EntrypointSpec {
+        const lib_d = try a.dupe(u8, self.library);
+        errdefer a.free(lib_d);
+        const sym_d = try a.dupe(u8, self.symbol);
+        errdefer a.free(sym_d);
+        const shut_d = if (self.shutdown_symbol) |s| try a.dupe(u8, s) else null;
+        errdefer if (shut_d) |s| a.free(s);
+        const build_d = if (self.build) |b| try a.dupe(u8, b) else null;
+        return .{
+            .library = lib_d,
+            .symbol = sym_d,
+            .shutdown_symbol = shut_d,
+            .build = build_d,
+        };
+    }
+};
+
+pub const EntrypointMap = std.StringArrayHashMapUnmanaged(EntrypointSpec);
+
+fn deinitEntrypointMap(map: *EntrypointMap, a: Allocator) void {
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        a.free(kv.key_ptr.*);
+        kv.value_ptr.deinit(a);
+    }
+    map.deinit(a);
+}
+
+/// Hierarchical entrypoint resolution:
+/// 1. Exact match (e.g. `"rdna4-gfx1201"`)
+/// 2. Prefix before first `'-'` (e.g. `"rdna4"`)
+/// 3. `"default"`
+pub fn resolveEntrypointFromMap(map: *const EntrypointMap, endpoint: []const u8) ?EntrypointSpec {
+    if (map.get(endpoint)) |spec| return spec;
+    if (std.mem.indexOfScalar(u8, endpoint, '-')) |dash| {
+        if (dash > 0) {
+            if (map.get(endpoint[0..dash])) |spec| return spec;
+        }
+    }
+    return map.get("default");
+}
+
+/// Resolves only an endpoint-specific match (exact match or prefix before first `'-'`),
+/// excluding `"default"` unless `endpoint` is literally `"default"`.
+pub fn resolveSpecificEntrypointFromMap(map: *const EntrypointMap, endpoint: []const u8) ?EntrypointSpec {
+    if (map.get(endpoint)) |spec| return spec;
+    if (std.mem.indexOfScalar(u8, endpoint, '-')) |dash| {
+        if (dash > 0) {
+            if (map.get(endpoint[0..dash])) |spec| return spec;
+        }
+    }
+    return null;
+}
+
+pub fn defaultHostEndpoint() []const u8 {
+    return if (builtin.os.tag == .macos) "metal" else "cpu";
+}
+
+pub fn normalizeEndpointAlloc(allocator: Allocator, raw: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    var lower = try allocator.alloc(u8, trimmed.len);
+    errdefer allocator.free(lower);
+    for (trimmed, 0..) |c, i| {
+        lower[i] = std.ascii.toLower(c);
+    }
+    if (!isSafeEndpointName(lower)) return error.InvalidEndpoint;
+    return lower;
+}
+
+/// Determines active endpoint from:
+/// 1. `explicit` (CLI `--endpoint`)
+/// 2. `QUICKSILVER_ENDPOINT` environment variable
+/// 3. `QUICKSILVER_BACKEND` environment variable
+/// 4. Host default (`metal` on macOS, `cpu` otherwise).
+pub fn detectActiveEndpointAlloc(
+    allocator: Allocator,
+    explicit: ?[]const u8,
+    env_map: ?*const std.process.Environ.Map,
+) ![]u8 {
+    if (explicit) |ep| {
+        if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
+    }
+    if (env_map) |em| {
+        if (em.get("QUICKSILVER_ENDPOINT")) |ep| {
+            if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
+        }
+        if (em.get("QUICKSILVER_BACKEND")) |bk| {
+            if (bk.len > 0) return normalizeEndpointAlloc(allocator, bk);
+        }
+    } else {
+        if (std.c.getenv("QUICKSILVER_ENDPOINT")) |ep_c| {
+            const ep = std.mem.span(ep_c);
+            if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
+        }
+        if (std.c.getenv("QUICKSILVER_BACKEND")) |bk_c| {
+            const bk = std.mem.span(bk_c);
+            if (bk.len > 0) return normalizeEndpointAlloc(allocator, bk);
+        }
+    }
+    return allocator.dupe(u8, defaultHostEndpoint());
+}
+
+fn parseEntrypointsMap(a: Allocator, src_map: *const yaml.Map, dst: *EntrypointMap) !void {
+    var it = src_map.entries.iterator();
+    while (it.next()) |kv| {
+        const ep_name = kv.key_ptr.*;
+        if (!isSafeEndpointName(ep_name)) return error.InvalidEndpoint;
+        if (dst.contains(ep_name)) return error.DuplicateEndpoint;
+        const ep_tbl = kv.value_ptr.asMap() orelse return error.InvalidEntrypoint;
+
+        const lib_raw = ep_tbl.getString("library") orelse return error.InvalidEntrypoint;
+        const sym_raw = ep_tbl.getString("symbol") orelse return error.InvalidEntrypoint;
+        if (!isSafeRelPath(lib_raw)) return error.InvalidEntrypoint;
+        if (!isSafeCIdent(sym_raw)) return error.InvalidEntrypoint;
+
+        const shut_opt = ep_tbl.getString("shutdown_symbol");
+        if (shut_opt) |sh| {
+            if (!isSafeCIdent(sh)) return error.InvalidEntrypoint;
+        }
+        const build_opt = ep_tbl.getString("build");
+
+        const ep_key = try a.dupe(u8, ep_name);
+        errdefer a.free(ep_key);
+        const lib_d = try a.dupe(u8, lib_raw);
+        errdefer a.free(lib_d);
+        const sym_d = try a.dupe(u8, sym_raw);
+        errdefer a.free(sym_d);
+        const shut_d = if (shut_opt) |sh| try a.dupe(u8, sh) else null;
+        errdefer if (shut_d) |s| a.free(s);
+        const build_d = if (build_opt) |bc| try a.dupe(u8, bc) else null;
+        errdefer if (build_d) |b| a.free(b);
+
+        try dst.put(a, ep_key, .{
+            .library = lib_d,
+            .symbol = sym_d,
+            .shutdown_symbol = shut_d,
+            .build = build_d,
+        });
+    }
+}
+
+fn writeSortedEntrypoints(
+    w: *std.Io.Writer,
+    allocator: Allocator,
+    map: *const EntrypointMap,
+    base_indent: []const u8,
+) !void {
+    const n = map.count();
+    if (n == 0) return;
+
+    var keys = try allocator.alloc([]const u8, n);
+    defer allocator.free(keys);
+    var idx: usize = 0;
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        keys[idx] = kv.key_ptr.*;
+        idx += 1;
+    }
+    std.mem.sort([]const u8, keys, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+
+    for (keys) |ep_name| {
+        const spec = map.get(ep_name).?;
+        try w.print("{s}  {s}:\n", .{ base_indent, ep_name });
+        try w.print("{s}    library: ", .{base_indent});
+        try yaml.writeYamlString(w, spec.library);
+        try w.print("\n{s}    symbol: ", .{base_indent});
+        try yaml.writeYamlString(w, spec.symbol);
+        try w.writeByte('\n');
+        if (spec.shutdown_symbol) |sh| {
+            try w.print("{s}    shutdown_symbol: ", .{base_indent});
+            try yaml.writeYamlString(w, sh);
+            try w.writeByte('\n');
+        }
+        if (spec.build) |bc| {
+            try w.print("{s}    build: ", .{base_indent});
+            try yaml.writeYamlString(w, bc);
+            try w.writeByte('\n');
+        }
+    }
+}
+
+// ── Manifest Schema ──────────────────────────────────────────────────────────
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -132,6 +360,7 @@ pub const DepSpec = struct {
     sha256: ?[]u8 = null,
     build_cmd: ?[]u8 = null,
     files: std.ArrayListUnmanaged([]u8) = .empty,
+    entrypoints: EntrypointMap = .empty,
 
     pub fn deinit(self: *DepSpec, a: Allocator) void {
         a.free(self.name);
@@ -143,10 +372,15 @@ pub const DepSpec = struct {
         if (self.build_cmd) |s| a.free(s);
         for (self.files.items) |f| a.free(f);
         self.files.deinit(a);
+        deinitEntrypointMap(&self.entrypoints, a);
     }
 
     pub fn installRelPath(self: *const DepSpec, a: Allocator) ![]u8 {
         return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ STORE_DIR, self.kind.storeSubdir(), self.name });
+    }
+
+    pub fn resolveEntrypoint(self: *const DepSpec, endpoint: []const u8) ?EntrypointSpec {
+        return resolveEntrypointFromMap(&self.entrypoints, endpoint);
     }
 };
 
@@ -178,6 +412,7 @@ pub const Manifest = struct {
     version: []u8,
     description: ?[]u8 = null,
     toolchain: ?ToolchainSpec = null,
+    entrypoints: EntrypointMap = .empty,
     scripts: std.ArrayListUnmanaged(ScriptEntry) = .empty,
     deps: std.ArrayListUnmanaged(DepSpec) = .empty,
 
@@ -206,10 +441,15 @@ pub const Manifest = struct {
         a.free(self.version);
         if (self.description) |d| a.free(d);
         if (self.toolchain) |*tc| tc.deinit(a);
+        deinitEntrypointMap(&self.entrypoints, a);
         for (self.scripts.items) |*s| s.deinit(a);
         self.scripts.deinit(a);
         for (self.deps.items) |*d| d.deinit(a);
         self.deps.deinit(a);
+    }
+
+    pub fn resolveEntrypoint(self: *const Manifest, endpoint: []const u8) ?EntrypointSpec {
+        return resolveEntrypointFromMap(&self.entrypoints, endpoint);
     }
 
     pub fn findScript(self: *const Manifest, name: []const u8) ?[]const u8 {
@@ -220,6 +460,13 @@ pub const Manifest = struct {
     }
 
     pub fn findDep(self: *Manifest, name: []const u8) ?*DepSpec {
+        for (self.deps.items) |*d| {
+            if (std.mem.eql(u8, d.name, name)) return d;
+        }
+        return null;
+    }
+
+    pub fn findDepConst(self: *const Manifest, name: []const u8) ?*const DepSpec {
         for (self.deps.items) |*d| {
             if (std.mem.eql(u8, d.name, name)) return d;
         }
@@ -237,8 +484,8 @@ pub const Manifest = struct {
         return false;
     }
 
-    pub fn parseFromToml(allocator: Allocator, text: []const u8) !Manifest {
-        var doc = try toml.parse(allocator, text);
+    pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Manifest {
+        var doc = try yaml.parse(allocator, text);
         defer doc.deinit();
 
         var m: Manifest = .{
@@ -248,23 +495,26 @@ pub const Manifest = struct {
         };
         errdefer m.deinit();
 
-        if (doc.getSection("package")) |pkg| {
-            if (pkg.getString("name")) |n| {
-                const dup_n = try allocator.dupe(u8, n);
-                allocator.free(m.name);
-                m.name = dup_n;
-            }
-            if (pkg.getString("version")) |v| {
-                const dup_v = try allocator.dupe(u8, v);
-                allocator.free(m.version);
-                m.version = dup_v;
-            }
-            if (pkg.getString("description")) |d| {
-                m.description = try allocator.dupe(u8, d);
-            }
+        if (doc.root.isNull()) return m;
+        const root_map = doc.asMap() orelse return error.InvalidManifest;
+
+        // `package:` section (or optional root-level `name`/`version`/`description`).
+        const pkg_map = root_map.getMap("package") orelse root_map;
+        if (pkg_map.getString("name")) |n| {
+            const dup_n = try allocator.dupe(u8, n);
+            allocator.free(m.name);
+            m.name = dup_n;
+        }
+        if (pkg_map.getString("version")) |v| {
+            const dup_v = try allocator.dupe(u8, v);
+            allocator.free(m.version);
+            m.version = dup_v;
+        }
+        if (pkg_map.getString("description")) |d| {
+            m.description = try allocator.dupe(u8, d);
         }
 
-        if (doc.getSection("toolchain")) |tc| {
+        if (root_map.getMap("toolchain")) |tc| {
             const qs_ver = tc.getString("quicksilver") orelse "main";
             const repo = tc.getString("repo") orelse DEFAULT_QS_REPO;
             const qs_d = try allocator.dupe(u8, qs_ver);
@@ -279,7 +529,11 @@ pub const Manifest = struct {
             };
         }
 
-        if (doc.getSection("scripts")) |sc| {
+        if (root_map.getMap("entrypoints")) |ep_map| {
+            try parseEntrypointsMap(allocator, ep_map, &m.entrypoints);
+        }
+
+        if (root_map.getMap("scripts")) |sc| {
             var it = sc.entries.iterator();
             while (it.next()) |kv| {
                 const cmd = kv.value_ptr.asString() orelse continue;
@@ -291,54 +545,33 @@ pub const Manifest = struct {
             }
         }
 
-        // Parse `[weights.<name>]`, `[kernels.<name>]`, `[models.<name>]`, `[libs.<name>]`,
-        // `[assets.<name>]`, and `[dependencies.<name>]`.
-        var sec_it = doc.sections.iterator();
-        while (sec_it.next()) |kv| {
-            const sec = kv.key_ptr.*;
-            const tbl = kv.value_ptr;
-
-            // Inline dependency form: `[dependencies]` with `foo = { source = "hf", ... }`
-            if (std.mem.eql(u8, sec, "dependencies") or
-                std.mem.eql(u8, sec, "backends") or
-                std.mem.eql(u8, sec, "weights") or
-                std.mem.eql(u8, sec, "kernels") or
-                std.mem.eql(u8, sec, "models") or
-                std.mem.eql(u8, sec, "libs") or
-                std.mem.eql(u8, sec, "assets"))
-            {
-                const default_kind = DepKind.fromString(sec) orelse .asset;
-                var ent_it = tbl.entries.iterator();
-                while (ent_it.next()) |ekv| {
-                    switch (ekv.value_ptr.*) {
-                        .string => |shorthand| {
-                            var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, default_kind);
-                            errdefer dep.deinit(allocator);
-                            try m.deps.append(allocator, dep);
-                        },
-                        .inline_table => |*itbl| {
-                            var dep = try parseDepFromEntries(allocator, ekv.key_ptr.*, default_kind, itbl);
-                            errdefer dep.deinit(allocator);
-                            try m.deps.append(allocator, dep);
-                        },
-                        else => {},
-                    }
+        const dep_sections = [_]struct { key: []const u8, kind: DepKind }{
+            .{ .key = "backends", .kind = .backend },
+            .{ .key = "weights", .kind = .weight },
+            .{ .key = "kernels", .kind = .kernel },
+            .{ .key = "models", .kind = .model },
+            .{ .key = "libs", .kind = .lib },
+            .{ .key = "assets", .kind = .asset },
+            .{ .key = "dependencies", .kind = .asset },
+        };
+        for (dep_sections) |sec| {
+            const tbl = root_map.getMap(sec.key) orelse continue;
+            var ent_it = tbl.entries.iterator();
+            while (ent_it.next()) |ekv| {
+                switch (ekv.value_ptr.*) {
+                    .string => |shorthand| {
+                        var dep = try parseShorthandSpec(allocator, shorthand, ekv.key_ptr.*, sec.kind);
+                        errdefer dep.deinit(allocator);
+                        try m.deps.append(allocator, dep);
+                    },
+                    .map => |*dmap| {
+                        var dep = try parseDepFromMap(allocator, ekv.key_ptr.*, sec.kind, dmap);
+                        errdefer dep.deinit(allocator);
+                        try m.deps.append(allocator, dep);
+                    },
+                    else => return error.InvalidManifest,
                 }
-                continue;
             }
-
-            const dot = std.mem.indexOfScalar(u8, sec, '.') orelse continue;
-            const prefix = sec[0..dot];
-            const dep_name = sec[dot + 1 ..];
-            if (dep_name.len == 0) continue;
-            const default_kind: DepKind = if (std.mem.eql(u8, prefix, "dependencies"))
-                .asset
-            else
-                (DepKind.fromString(prefix) orelse continue);
-
-            var dep = try parseDepFromEntries(allocator, dep_name, default_kind, &tbl.entries);
-            errdefer dep.deinit(allocator);
-            try m.deps.append(allocator, dep);
         }
 
         return m;
@@ -349,82 +582,121 @@ pub const Manifest = struct {
         errdefer aw.deinit();
         const w = &aw.writer;
 
-        try w.writeAll("[package]\n");
-        try w.writeAll("name = ");
-        try toml.writeEscapedString(w, self.name);
-        try w.writeAll("\nversion = ");
-        try toml.writeEscapedString(w, self.version);
+        try w.writeAll("package:\n  name: ");
+        try yaml.writeYamlString(w, self.name);
+        try w.writeAll("\n  version: ");
+        try yaml.writeYamlString(w, self.version);
         try w.writeByte('\n');
         if (self.description) |d| {
-            try w.writeAll("description = ");
-            try toml.writeEscapedString(w, d);
+            try w.writeAll("  description: ");
+            try yaml.writeYamlString(w, d);
             try w.writeByte('\n');
         }
 
         if (self.toolchain) |tc| {
-            try w.writeAll("\n[toolchain]\nquicksilver = ");
-            try toml.writeEscapedString(w, tc.quicksilver);
-            try w.writeAll("\nrepo = ");
-            try toml.writeEscapedString(w, tc.repo);
+            try w.writeAll("\ntoolchain:\n  quicksilver: ");
+            try yaml.writeYamlString(w, tc.quicksilver);
+            try w.writeAll("\n  repo: ");
+            try yaml.writeYamlString(w, tc.repo);
             try w.writeByte('\n');
             if (tc.sha256) |h| {
-                try w.writeAll("sha256 = ");
-                try toml.writeEscapedString(w, h);
+                try w.writeAll("  sha256: ");
+                try yaml.writeYamlString(w, h);
                 try w.writeByte('\n');
             }
+        }
+
+        if (self.entrypoints.count() > 0) {
+            try w.writeAll("\nentrypoints:\n");
+            try writeSortedEntrypoints(w, allocator, &self.entrypoints, "");
         }
 
         if (self.scripts.items.len > 0) {
-            try w.writeAll("\n[scripts]\n");
-            for (self.scripts.items) |s| {
-                try w.print("{s} = ", .{s.name});
-                try toml.writeEscapedString(w, s.cmd);
+            var order = try allocator.alloc(usize, self.scripts.items.len);
+            defer allocator.free(order);
+            for (order, 0..) |*slot, i| slot.* = i;
+            std.mem.sort(usize, order, self.scripts.items, struct {
+                fn lessThan(items: []const ScriptEntry, a: usize, b: usize) bool {
+                    return std.mem.lessThan(u8, items[a].name, items[b].name);
+                }
+            }.lessThan);
+
+            try w.writeAll("\nscripts:\n");
+            for (order) |si| {
+                const s = self.scripts.items[si];
+                try w.writeAll("  ");
+                try yaml.writeYamlString(w, s.name);
+                try w.writeAll(": ");
+                try yaml.writeYamlString(w, s.cmd);
                 try w.writeByte('\n');
             }
         }
 
-        for (self.deps.items) |d| {
-            try w.print("\n[{s}.{s}]\n", .{ d.kind.sectionPrefix(), d.name });
-            try w.writeAll("source = ");
-            try toml.writeEscapedString(w, d.source.asString());
-            try w.writeByte('\n');
-            if (d.repo) |r| {
-                try w.writeAll("repo = ");
-                try toml.writeEscapedString(w, r);
-                try w.writeByte('\n');
+        // Group dependencies by `DepKind` in canonical order, sorted by name within each group,
+        // so emitted YAML never duplicates top-level mapping keys and is 100% deterministic.
+        for (DepKind.ALL) |kind| {
+            var indices: std.ArrayListUnmanaged(usize) = .empty;
+            defer indices.deinit(allocator);
+            for (self.deps.items, 0..) |d, di| {
+                if (d.kind == kind) try indices.append(allocator, di);
             }
-            if (d.url) |u| {
-                try w.writeAll("url = ");
-                try toml.writeEscapedString(w, u);
-                try w.writeByte('\n');
-            }
-            if (d.path) |p| {
-                try w.writeAll("path = ");
-                try toml.writeEscapedString(w, p);
-                try w.writeByte('\n');
-            }
-            if (d.rev) |rv| {
-                try w.writeAll("rev = ");
-                try toml.writeEscapedString(w, rv);
-                try w.writeByte('\n');
-            }
-            if (d.sha256) |h| {
-                try w.writeAll("sha256 = ");
-                try toml.writeEscapedString(w, h);
-                try w.writeByte('\n');
-            }
-            if (d.build_cmd) |bc| {
-                try w.writeAll("build = ");
-                try toml.writeEscapedString(w, bc);
-                try w.writeByte('\n');
-            }
-            if (d.files.items.len > 0) {
-                try w.writeAll("files = [");
-                for (d.files.items, 0..) |f, i| {
-                    if (i > 0) try w.writeAll(", ");
-                    try toml.writeEscapedString(w, f);
+            if (indices.items.len == 0) continue;
+            std.mem.sort(usize, indices.items, self.deps.items, struct {
+                fn lessThan(items: []const DepSpec, a: usize, b: usize) bool {
+                    return std.mem.lessThan(u8, items[a].name, items[b].name);
                 }
-                try w.writeAll("]\n");
+            }.lessThan);
+
+            try w.print("\n{s}:\n", .{kind.sectionPrefix()});
+            for (indices.items) |di| {
+                const d = &self.deps.items[di];
+                try w.writeAll("  ");
+                try yaml.writeYamlString(w, d.name);
+                try w.writeAll(":\n    source: ");
+                try yaml.writeYamlString(w, d.source.asString());
+                try w.writeByte('\n');
+                if (d.repo) |r| {
+                    try w.writeAll("    repo: ");
+                    try yaml.writeYamlString(w, r);
+                    try w.writeByte('\n');
+                }
+                if (d.url) |u| {
+                    try w.writeAll("    url: ");
+                    try yaml.writeYamlString(w, u);
+                    try w.writeByte('\n');
+                }
+                if (d.path) |p| {
+                    try w.writeAll("    path: ");
+                    try yaml.writeYamlString(w, p);
+                    try w.writeByte('\n');
+                }
+                if (d.rev) |rv| {
+                    try w.writeAll("    rev: ");
+                    try yaml.writeYamlString(w, rv);
+                    try w.writeByte('\n');
+                }
+                if (d.sha256) |h| {
+                    try w.writeAll("    sha256: ");
+                    try yaml.writeYamlString(w, h);
+                    try w.writeByte('\n');
+                }
+                if (d.build_cmd) |bc| {
+                    try w.writeAll("    build: ");
+                    try yaml.writeYamlString(w, bc);
+                    try w.writeByte('\n');
+                }
+                if (d.files.items.len > 0) {
+                    try w.writeAll("    files:\n");
+                    for (d.files.items) |f| {
+                        try w.writeAll("      - ");
+                        try yaml.writeYamlString(w, f);
+                        try w.writeByte('\n');
+                    }
+                }
+                if (d.entrypoints.count() > 0) {
+                    try w.writeAll("    entrypoints:\n");
+                    try writeSortedEntrypoints(w, allocator, &d.entrypoints, "    ");
+                }
             }
         }
 
@@ -432,11 +704,11 @@ pub const Manifest = struct {
     }
 };
 
-fn parseDepFromEntries(
+fn parseDepFromMap(
     a: Allocator,
     name: []const u8,
     default_kind: DepKind,
-    entries: *const std.StringArrayHashMapUnmanaged(toml.Value),
+    entries: *const yaml.Map,
 ) !DepSpec {
     if (!isSafeName(name)) return error.InvalidName;
     var dep: DepSpec = .{
@@ -446,40 +718,68 @@ fn parseDepFromEntries(
     };
     errdefer dep.deinit(a);
 
-    if (entries.get("kind")) |v| {
-        if (v.asString()) |ks| dep.kind = DepKind.fromString(ks) orelse default_kind;
+    if (entries.getString("kind")) |ks| {
+        dep.kind = DepKind.fromString(ks) orelse default_kind;
     }
-    if (entries.get("source")) |v| {
-        if (v.asString()) |ss| dep.source = SourceKind.fromString(ss) orelse return error.InvalidSource;
+    if (entries.getString("source")) |ss| {
+        dep.source = SourceKind.fromString(ss) orelse return error.InvalidSource;
     } else if (entries.get("path") != null) {
         dep.source = .path;
     } else if (entries.get("url") != null) {
         dep.source = .url;
     }
-    if (entries.get("repo")) |v| {
-        if (v.asString()) |s| dep.repo = try a.dupe(u8, s);
-    }
-    if (entries.get("url")) |v| {
-        if (v.asString()) |s| dep.url = try a.dupe(u8, s);
-    }
-    if (entries.get("path")) |v| {
-        if (v.asString()) |s| dep.path = try a.dupe(u8, s);
-    }
-    if (entries.get("rev")) |v| {
-        if (v.asString()) |s| dep.rev = try a.dupe(u8, s);
-    }
-    if (entries.get("sha256")) |v| {
-        if (v.asString()) |s| dep.sha256 = try a.dupe(u8, s);
-    }
-    if (entries.get("build")) |v| {
-        if (v.asString()) |s| dep.build_cmd = try a.dupe(u8, s);
-    }
-    if (entries.getPtr("files")) |v| {
-        if (v.asArray()) |arr| {
-            for (arr) |f| try dep.files.append(a, try a.dupe(u8, f));
+    if (entries.getString("repo")) |s| dep.repo = try a.dupe(u8, s);
+    if (entries.getString("url")) |s| dep.url = try a.dupe(u8, s);
+    if (entries.getString("path")) |s| dep.path = try a.dupe(u8, s);
+    if (entries.getString("rev")) |s| dep.rev = try a.dupe(u8, s);
+    if (entries.getString("sha256")) |s| dep.sha256 = try a.dupe(u8, s);
+    if (entries.getString("build")) |s| dep.build_cmd = try a.dupe(u8, s);
+    if (entries.getList("files")) |arr| {
+        for (arr) |item| {
+            const fs = item.asString() orelse return error.InvalidManifest;
+            try dep.files.append(a, try a.dupe(u8, fs));
         }
     }
+    if (entries.getMap("entrypoints")) |ep_m| {
+        try parseEntrypointsMap(a, ep_m, &dep.entrypoints);
+    }
+    if (entries.getMap("endpoint_overrides")) |ov_m| {
+        try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
+    }
     return dep;
+}
+
+/// Loads an installed dependency's own `<dep_dir>/quickpack.yaml`, returning `null` if absent.
+pub fn loadDepManifest(allocator: Allocator, io: std.Io, dep_dir: []const u8) !?Manifest {
+    const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dep_dir, MANIFEST_FILE });
+    defer allocator.free(mpath);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, mpath, allocator, .limited(4 * 1024 * 1024)) catch return null;
+    defer allocator.free(text);
+    return try Manifest.parseFromYaml(allocator, text);
+}
+
+/// Resolves an entrypoint for a dependency on `endpoint`:
+/// 1. Consumer-side per-dependency `entrypoints:` / `endpoint_overrides:` (when `dep_opt` is provided)
+/// 2. The installed dependency's own `<dep_dir>/quickpack.yaml` `entrypoints:`!
+/// Returns an owned `EntrypointSpec` clone (caller must call `deinit(allocator)`), or `null` if none matched.
+pub fn loadDepEntrypoint(
+    allocator: Allocator,
+    io: std.Io,
+    dep_opt: ?*const DepSpec,
+    dep_dir: []const u8,
+    endpoint: []const u8,
+) !?EntrypointSpec {
+    if (dep_opt) |dep| {
+        if (dep.resolveEntrypoint(endpoint)) |override_ep| {
+            return try override_ep.clone(allocator);
+        }
+    }
+    var pkg_m = (try loadDepManifest(allocator, io, dep_dir)) orelse return null;
+    defer pkg_m.deinit();
+    if (pkg_m.resolveEntrypoint(endpoint)) |pkg_ep| {
+        return try pkg_ep.clone(allocator);
+    }
+    return null;
 }
 
 fn sanitizeName(a: Allocator, raw: []const u8) ![]u8 {
@@ -497,8 +797,9 @@ fn sanitizeName(a: Allocator, raw: []const u8) ![]u8 {
 }
 
 /// Parses npm/cargo-style shorthand package specs:
+/// - `backend:<metal|cuda|rdna4|hip>[@rev]` -> Quicksilver GPU backend extension
 /// - `hf://org/model@rev` -> Hugging Face weight package
-/// - `github:owner/repo@ref` (or `https://github.com/owner/repo[@ref]`) -> GitHub kernel/lib package
+/// - `github:owner/repo@ref` -> GitHub kernel/lib package
 /// - `git+https://host/org/repo.git@rev` or `git+ssh://...` -> custom Git server
 /// - `https://host/path/file.bin#sha256=<hex>` -> direct URL asset
 /// - `path:../local-pkg` -> local path package
@@ -524,8 +825,11 @@ pub fn parseShorthandSpec(
         const at = std.mem.lastIndexOfScalar(u8, rest, '@');
         const bname = if (at) |i| rest[0..i] else rest;
         const rev = if (at) |i| rest[i + 1 ..] else "main";
+        if (std.mem.eql(u8, bname, "rdna")) {
+            return error.UnsupportedBackendRdna;
+        }
         if (!(std.mem.eql(u8, bname, "metal") or std.mem.eql(u8, bname, "cuda") or
-            std.mem.eql(u8, bname, "rdna") or std.mem.eql(u8, bname, "hip")))
+            std.mem.eql(u8, bname, "rdna4") or std.mem.eql(u8, bname, "hip")))
         {
             return error.InvalidSpec;
         }
@@ -606,7 +910,7 @@ pub fn parseShorthandSpec(
     return error.InvalidSpec;
 }
 
-// ── Deterministic Lockfile (`quickpack.lock`) ────────────────────────────────
+// ── Deterministic YAML Lockfile (`quickpack.lock`) ───────────────────────────
 
 pub const LockEntry = struct {
     name: []u8,
@@ -648,19 +952,22 @@ pub const Lockfile = struct {
         try self.entries.append(self.allocator, entry);
     }
 
-    pub fn parseFromToml(allocator: Allocator, text: []const u8) !Lockfile {
-        var doc = try toml.parse(allocator, text);
+    pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Lockfile {
+        var doc = try yaml.parse(allocator, text);
         defer doc.deinit();
 
         var lf = Lockfile.init(allocator);
         errdefer lf.deinit();
 
-        var it = doc.sections.iterator();
+        if (doc.root.isNull()) return lf;
+        const root_map = doc.asMap() orelse return error.InvalidLockfile;
+        const pkgs = root_map.getMap("packages") orelse return lf;
+
+        var it = pkgs.entries.iterator();
         while (it.next()) |kv| {
-            const sec = kv.key_ptr.*;
-            if (!std.mem.startsWith(u8, sec, "package.")) continue;
-            const name = sec["package.".len..];
-            const tbl = kv.value_ptr;
+            const name = kv.key_ptr.*;
+            if (!isSafeName(name)) return error.InvalidName;
+            const tbl = kv.value_ptr.asMap() orelse return error.InvalidLockfile;
             const kind = DepKind.fromString(tbl.getString("kind") orelse "asset") orelse .asset;
             const source = SourceKind.fromString(tbl.getString("source") orelse "url") orelse .url;
             const n_d = try allocator.dupe(u8, name);
@@ -688,19 +995,36 @@ pub const Lockfile = struct {
         errdefer aw.deinit();
         const w = &aw.writer;
 
-        try w.writeAll("# Auto-generated by quickpack (`qpk`). Do not edit manually.\nversion = 1\n");
-        for (self.entries.items) |e| {
-            try w.print("\n[package.{s}]\n", .{e.name});
-            try w.writeAll("kind = ");
-            try toml.writeEscapedString(w, e.kind.sectionPrefix());
-            try w.writeAll("\nsource = ");
-            try toml.writeEscapedString(w, e.source.asString());
-            try w.writeAll("\nresolved = ");
-            try toml.writeEscapedString(w, e.resolved);
-            try w.writeAll("\ninstall_path = ");
-            try toml.writeEscapedString(w, e.install_path);
-            try w.writeAll("\nsha256 = ");
-            try toml.writeEscapedString(w, e.sha256);
+        try w.writeAll("# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 1\n");
+        if (self.entries.items.len == 0) {
+            try w.writeAll("packages: {}\n");
+            return aw.toOwnedSlice();
+        }
+
+        var order = try allocator.alloc(usize, self.entries.items.len);
+        defer allocator.free(order);
+        for (order, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, order, self.entries.items, struct {
+            fn lessThan(items: []const LockEntry, a: usize, b: usize) bool {
+                return std.mem.lessThan(u8, items[a].name, items[b].name);
+            }
+        }.lessThan);
+
+        try w.writeAll("packages:\n");
+        for (order) |ei| {
+            const e = self.entries.items[ei];
+            try w.writeAll("  ");
+            try yaml.writeYamlString(w, e.name);
+            try w.writeAll(":\n    kind: ");
+            try yaml.writeYamlString(w, e.kind.sectionPrefix());
+            try w.writeAll("\n    source: ");
+            try yaml.writeYamlString(w, e.source.asString());
+            try w.writeAll("\n    resolved: ");
+            try yaml.writeYamlString(w, e.resolved);
+            try w.writeAll("\n    install_path: ");
+            try yaml.writeYamlString(w, e.install_path);
+            try w.writeAll("\n    sha256: ");
+            try yaml.writeYamlString(w, e.sha256);
             try w.writeByte('\n');
         }
         return aw.toOwnedSlice();

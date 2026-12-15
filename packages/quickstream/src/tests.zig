@@ -453,3 +453,209 @@ test "quickstream.token_stream: formatSseDelta escapes JSON and formats OpenAI c
     try std.testing.expectEqual(@as(usize, 0), end_choice0.get("delta").?.object.count());
     try std.testing.expectEqualStrings("stop", end_choice0.get("finish_reason").?.string);
 }
+
+test "quickstream.weight_stream: inward MADV_DONTNEED vs outward MADV_WILLNEED page alignment" {
+    const page_sz: usize = 4096;
+
+    // Outward alignment (MADV_WILLNEED): expands to cover both boundary pages.
+    const will = (try qst.computeMadviseRange(page_sz + 128, page_sz, page_sz, false)).?;
+    try std.testing.expectEqual(page_sz, will.start);
+    try std.testing.expectEqual(page_sz * 2, will.len);
+
+    // Inward alignment (MADV_DONTNEED): shrinks strictly inside full pages.
+    // A 1-page range straddling a page boundary has zero full pages strictly inside -> null (no-op).
+    try std.testing.expect((try qst.computeMadviseRange(page_sz + 128, page_sz, page_sz, true)) == null);
+
+    // A sub-page range inside a single page -> null (no-op).
+    try std.testing.expect((try qst.computeMadviseRange(page_sz + 128, page_sz - 256, page_sz, true)) == null);
+
+    // A range spanning [page1 + 128, page4 - 128) covers strictly [page2, page3).
+    const dont = (try qst.computeMadviseRange(page_sz + 128, page_sz * 3 - 256, page_sz, true)).?;
+    try std.testing.expectEqual(page_sz * 2, dont.start);
+    try std.testing.expectEqual(page_sz, dont.len);
+
+    // Exact page-aligned range stays exact for both inward and outward.
+    const exact_in = (try qst.computeMadviseRange(page_sz * 4, page_sz * 2, page_sz, true)).?;
+    try std.testing.expectEqual(page_sz * 4, exact_in.start);
+    try std.testing.expectEqual(page_sz * 2, exact_in.len);
+
+    // Live 3-page OS buffer: inward MADV_DONTNEED must never disturb boundary pages 0 or 2.
+    const os_page = std.heap.pageSize();
+    const buf = try std.heap.page_allocator.alloc(u8, os_page * 3);
+    defer std.heap.page_allocator.free(buf);
+    @memset(buf[0..os_page], 0xA5);
+    @memset(buf[os_page .. os_page * 2], 0x3C);
+    @memset(buf[os_page * 2 .. os_page * 3], 0x5A);
+
+    try qst.LayerPrefetchPlan.adviseDontNeed(buf.ptr, 128, os_page * 3 - 256);
+    try std.testing.expectEqual(@as(u8, 0xA5), buf[0]);
+    try std.testing.expectEqual(@as(u8, 0xA5), buf[os_page - 1]);
+    try std.testing.expectEqual(@as(u8, 0x5A), buf[os_page * 2]);
+    try std.testing.expectEqual(@as(u8, 0x5A), buf[os_page * 3 - 1]);
+}
+
+test "quickstream.weight_stream: duplicate layer rejection, protected pre-check, disjoint evict/prefetch, and OOM safety" {
+    var plan = qst.LayerPrefetchPlan.init(std.testing.allocator);
+    defer plan.deinit();
+
+    // Duplicate layer_id must be rejected cleanly.
+    try plan.addLayer(0, 0, 150);
+    try std.testing.expectError(error.DuplicateLayer, plan.addLayer(0, 150, 150));
+    try plan.addLayer(1, 150, 100);
+    try plan.addLayer(2, 250, 150);
+    try plan.addLayer(3, 400, 50);
+    try plan.addLayer(4, 450, 50);
+
+    // Scenario A: protected layers [active_idx..target_idx) prevent target_idx from fitting ->
+    // non-window layer 4 must NOT be needlessly evicted.
+    var s_prot = try qst.WindowStreamer.init(std.testing.allocator, &plan, 1, 200);
+    defer s_prot.deinit();
+    var step_a0 = try s_prot.advanceToLayer(4);
+    defer step_a0.deinit();
+    try std.testing.expect(s_prot.isResident(4));
+    try std.testing.expectEqual(@as(usize, 50), s_prot.resident_bytes);
+
+    // Advance to layer 0 (150 B, lookahead 1 -> layer 1 = 100 B).
+    // Layer 0 fits alongside layer 4 (150 + 50 = 200). Layer 1 (100 B) cannot fit alongside
+    // protected layer 0 (150 B + 100 B = 250 > 200), so layer 4 MUST remain resident!
+    var step_a1 = try s_prot.advanceToLayer(0);
+    defer step_a1.deinit();
+    try std.testing.expectEqualSlices(u32, &.{0}, step_a1.prefetch);
+    try std.testing.expectEqual(@as(usize, 0), step_a1.evict.len);
+    try std.testing.expect(s_prot.isResident(0));
+    try std.testing.expect(s_prot.isResident(4));
+    try std.testing.expectEqual(@as(usize, 200), s_prot.resident_bytes);
+
+    // Scenario B: step.evict and step.prefetch must ALWAYS be strictly disjoint even when
+    // lookahead layers (layers 2 and 3) are evicted to make room for layer 0.
+    var s_disjoint = try qst.WindowStreamer.init(std.testing.allocator, &plan, 3, 200);
+    defer s_disjoint.deinit();
+    var step_b0 = try s_disjoint.advanceToLayer(2);
+    defer step_b0.deinit();
+    try std.testing.expect(s_disjoint.isResident(2));
+    try std.testing.expect(s_disjoint.isResident(3));
+    try std.testing.expectEqual(@as(usize, 200), s_disjoint.resident_bytes);
+
+    var step_b1 = try s_disjoint.advanceToLayer(0);
+    defer step_b1.deinit();
+    for (step_b1.evict) |ev_id| {
+        for (step_b1.prefetch) |pf_id| {
+            try std.testing.expect(ev_id != pf_id);
+        }
+    }
+    try std.testing.expect(s_disjoint.isResident(0));
+    try std.testing.expect(s_disjoint.resident_bytes <= s_disjoint.max_resident_bytes);
+
+    // Scenario C: overflow-free max_resident_bytes = maxInt(usize).
+    var plan_big = qst.LayerPrefetchPlan.init(std.testing.allocator);
+    defer plan_big.deinit();
+    try plan_big.addLayer(0, 0, 100);
+    try plan_big.addLayer(1, 100, std.math.maxInt(usize));
+    var s_big = try qst.WindowStreamer.init(std.testing.allocator, &plan_big, 1, std.math.maxInt(usize));
+    defer s_big.deinit();
+    var sb0 = try s_big.advanceToLayer(0);
+    defer sb0.deinit();
+    try std.testing.expect(s_big.isResident(0));
+    try std.testing.expect(!s_big.isResident(1));
+    try std.testing.expectEqual(@as(usize, 100), s_big.resident_bytes);
+
+    // Scenario D: OOM safety — failing allocation leaves streamer state unchanged.
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var s_oom = try qst.WindowStreamer.init(fa.allocator(), &plan, 2, 200);
+    defer s_oom.deinit();
+    try std.testing.expectError(error.OutOfMemory, s_oom.advanceToLayer(0));
+    try std.testing.expectEqual(@as(usize, 0), s_oom.resident_bytes);
+    try std.testing.expectEqual(@as(usize, 0), s_oom.residentLayerCount());
+}
+
+test "quickstream.weight_stream: HotSlabCache non-destructive pinned overflow, pin_count saturation, and maxInt overflow safety" {
+    var cache = qst.HotSlabCache.init(std.testing.allocator, 300);
+    defer cache.deinit();
+
+    // Slab 1 (150 B, pinned), slab 2 (100 B, unpinned), slab 3 (50 B, unpinned) -> 300 B total.
+    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(1, 150));
+    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(2, 100));
+    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try cache.touch(3, 50));
+    try std.testing.expect(cache.pin(1));
+
+    // Inserting slab 4 (200 B) cannot fit alongside pinned slab 1 (150 B + 200 B > 300 B).
+    // Must return `.miss_rejected` WITHOUT evicting unpinned slabs 2 or 3!
+    try std.testing.expectEqual(qst.TouchOutcome.miss_rejected, try cache.touch(4, 200));
+    try std.testing.expect(cache.isResident(1));
+    try std.testing.expect(cache.isResident(2));
+    try std.testing.expect(cache.isResident(3));
+    try std.testing.expect(!cache.isResident(4));
+    try std.testing.expectEqual(@as(u64, 0), cache.evictions);
+    try std.testing.expectEqual(@as(usize, 300), cache.resident_bytes);
+
+    // Growing hit on slab 2 to 200 B also cannot fit alongside pinned slab 1 -> zero evictions,
+    // slab 3 remains resident and slab 2 keeps its original size (100 B).
+    try std.testing.expectEqual(qst.TouchOutcome.hit, try cache.touch(2, 200));
+    try std.testing.expect(cache.isResident(3));
+    try std.testing.expectEqual(@as(u64, 0), cache.evictions);
+    try std.testing.expectEqual(@as(usize, 300), cache.resident_bytes);
+
+    // Growing hit on slab 2 to 150 B CAN fit by evicting unpinned slab 3 (50 B), leaving pin_count == 0.
+    try std.testing.expectEqual(qst.TouchOutcome.hit, try cache.touch(2, 150));
+    try std.testing.expect(!cache.isResident(3));
+    try std.testing.expectEqual(@as(u64, 1), cache.evictions);
+    try std.testing.expectEqual(@as(usize, 300), cache.resident_bytes);
+    try std.testing.expectEqual(@as(u32, 0), cache.entries.get(2).?.pin_count);
+
+    // Growing hit on a slab whose pin_count is already maxInt(u32) must NOT decrement pin_count.
+    cache.entries.getPtr(1).?.pin_count = std.math.maxInt(u32);
+    try std.testing.expectEqual(qst.TouchOutcome.hit, try cache.touch(1, 200));
+    try std.testing.expectEqual(std.math.maxInt(u32), cache.entries.get(1).?.pin_count);
+    try std.testing.expect(!cache.isResident(2));
+    try std.testing.expectEqual(@as(usize, 200), cache.resident_bytes);
+
+    // Overflow-free arithmetic when max_bytes = maxInt(usize).
+    var big = qst.HotSlabCache.init(std.testing.allocator, std.math.maxInt(usize));
+    defer big.deinit();
+    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try big.touch(1, 100));
+    try std.testing.expect(big.pin(1));
+    try std.testing.expectEqual(qst.TouchOutcome.miss_rejected, try big.touch(2, std.math.maxInt(usize)));
+    try std.testing.expect(big.isResident(1));
+    try std.testing.expectEqual(@as(u64, 0), big.evictions);
+    try std.testing.expect(big.unpin(1));
+    try std.testing.expectEqual(qst.TouchOutcome.miss_inserted, try big.touch(2, std.math.maxInt(usize)));
+    try std.testing.expect(!big.isResident(1));
+    try std.testing.expect(big.isResident(2));
+    try std.testing.expectEqual(std.math.maxInt(usize), big.resident_bytes);
+}
+
+test "quickstream.token_stream: SpscTokenRing.len wraparound clamp and Utf8StreamBuffer.push OOM rollback" {
+    const Ring4 = qst.SpscTokenRing(4);
+    var ring = Ring4.init();
+    // Simulate indices wrapping right across maxInt(usize) -> 0 without underflow.
+    ring.head.store(std.math.maxInt(usize) - 1, .release);
+    ring.tail.store(1, .release);
+    try std.testing.expectEqual(@as(usize, 3), ring.len());
+
+    // Even if a concurrent snapshot temporarily observes (t -% h) > capacity, len() clamps to capacity.
+    ring.head.store(0, .release);
+    ring.tail.store(10, .release);
+    try std.testing.expectEqual(@as(usize, 4), ring.len());
+
+    // Utf8StreamBuffer.push OOM rollback preserves previously held incomplete bytes intact.
+    var ubuf = qst.Utf8StreamBuffer.init(std.testing.allocator);
+    defer ubuf.deinit();
+    const p1 = try ubuf.push("\xF0\x9F");
+    defer std.testing.allocator.free(p1);
+    try std.testing.expectEqual(@as(usize, 2), ubuf.pendingLen());
+
+    // Pre-reserve pending so appendSlice succeeds while `out` allocation fails on FailingAllocator.
+    try ubuf.pending.ensureTotalCapacity(std.testing.allocator, 16);
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const orig_alloc = ubuf.allocator;
+    ubuf.allocator = fa.allocator();
+    try std.testing.expectError(error.OutOfMemory, ubuf.push("\x9A\x80!"));
+    ubuf.allocator = orig_alloc;
+
+    // Pending must be rolled back to exact pre-call 2 bytes (`\xF0\x9F`) so next push succeeds!
+    try std.testing.expectEqual(@as(usize, 2), ubuf.pendingLen());
+    const p2 = try ubuf.push("\x9A\x80!");
+    defer std.testing.allocator.free(p2);
+    try std.testing.expectEqualStrings("🚀!", p2);
+    try std.testing.expectEqual(@as(usize, 0), ubuf.pendingLen());
+}

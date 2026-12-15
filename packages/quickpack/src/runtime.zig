@@ -2,7 +2,7 @@
 //!
 //! Manages Quicksilver versions in `~/.quickpack/toolchains/quicksilver/<version>/` with a
 //! `~/.quickpack/current` symlink (just like `volta` / `nvm` + `npm` + `node`) and links
-//! `.quickpack/runtime` for per-project `[toolchain] quicksilver = "..."` pinning.
+//! `.quickpack/runtime` for per-project `toolchain: quicksilver:` pinning.
 
 const std = @import("std");
 const manifest = @import("manifest.zig");

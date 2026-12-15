@@ -8,6 +8,19 @@ const mlx = qs.mlx;
 const ext = qs.ext;
 const build_opts = @import("build_options");
 
+// ── Versioned C ABI Metadata ─────────────────────────────────────────────────
+
+pub const QUICKSILVER_ABI_VERSION: u32 = 1;
+pub const QUICKSILVER_VERSION_STRING: [:0]const u8 = "0.1.0";
+
+export fn qs_abi_version() callconv(.c) u32 {
+    return QUICKSILVER_ABI_VERSION;
+}
+
+export fn qs_version_string() callconv(.c) [*:0]const u8 {
+    return QUICKSILVER_VERSION_STRING.ptr;
+}
+
 // ── Always-Exported `qs_ext_*` C ABI ─────────────────────────────────────────
 
 export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
@@ -15,7 +28,7 @@ export fn qs_ext_init_backend(backend_kind: c_int) callconv(.c) c_int {
         0 => .metal,
         1 => .cuda,
         2 => .hip,
-        3 => .rdna_hsa,
+        3 => .rdna4_hsa,
         else => return -1,
     };
     mlx.initBackend(kind) catch return -1;
@@ -136,6 +149,48 @@ export fn qs_ext_op_count() callconv(.c) usize {
 export fn qs_ext_load_plugin(path: ?[*:0]const u8) callconv(.c) c_int {
     const p = path orelse return -1;
     ext.globalRegistry().loadPlugin(std.mem.span(p)) catch return -1;
+    return 0;
+}
+
+export fn qs_ext_load_plugin_entrypoint(
+    path: ?[*:0]const u8,
+    init_symbol: ?[*:0]const u8,
+    shutdown_symbol: ?[*:0]const u8,
+) callconv(.c) c_int {
+    const p = path orelse return -1;
+    const init_sym = init_symbol orelse return -1;
+    const shut_sym: ?[:0]const u8 = if (shutdown_symbol) |s| std.mem.span(s) else null;
+    ext.globalRegistry().loadPluginWithEntrypoint(
+        std.mem.span(p),
+        std.mem.span(init_sym),
+        shut_sym,
+    ) catch return -1;
+    return 0;
+}
+
+export fn qs_ext_load_plugin_for_backend(
+    path: ?[*:0]const u8,
+    backend_kind: c_int,
+) callconv(.c) c_int {
+    const p = path orelse return -1;
+    const kind: ext.BackendKind = switch (backend_kind) {
+        0 => .metal,
+        1 => .cuda,
+        2 => .hip,
+        3 => .rdna4_hsa,
+        else => return -1,
+    };
+    ext.globalRegistry().loadPluginForBackend(std.mem.span(p), kind) catch return -1;
+    return 0;
+}
+
+export fn qs_ext_load_plugin_for_endpoint(
+    path: ?[*:0]const u8,
+    endpoint: ?[*:0]const u8,
+) callconv(.c) c_int {
+    const p = path orelse return -1;
+    const ep = endpoint orelse return -1;
+    ext.globalRegistry().loadPluginForEndpoint(std.mem.span(p), std.mem.span(ep)) catch return -1;
     return 0;
 }
 

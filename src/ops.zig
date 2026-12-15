@@ -1,5 +1,5 @@
 //! High-level backend-agnostic Zig wrappers over Quicksilver foundation compute kernels.
-//! Dispatches through `KernelBundle` (Apple Metal `qs_ops.metal` today; pluggable CUDA/HIP/RDNA).
+//! Dispatches through `KernelBundle` (Apple Metal `qs_ops.metal` today; pluggable CUDA/HIP/RDNA 4).
 
 const std = @import("std");
 const types = @import("types.zig");

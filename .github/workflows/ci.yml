@@ -33,6 +33,12 @@ jobs:
       - name: Build `libquicksilver` (`qs_ext_*` C ABI)
         run: zig build lib -Doptimize=ReleaseFast
 
+      - name: Verify C ABI header, Python & SwiftPM bindings (`quicksilver.h`, `bindings/python`, `bindings/swift`)
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude -x c - <<< '#include "quicksilver.h"'
+          QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
+          DYLD_LIBRARY_PATH="$PWD/zig-out/lib" swift test --package-path bindings/swift -Xlinker -L"$PWD/zig-out/lib" -Xlinker -rpath -Xlinker "$PWD/zig-out/lib"
+
       - name: Build drop-in MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
@@ -44,16 +50,18 @@ jobs:
           ./zig-out/bin/qpk --version
           ./zig-out/bin/qpk skill print | head -n 5
           ./zig-out/bin/qpk scan src/
+          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)
+          (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
           zig build qquant -Doptimize=ReleaseFast
           ./zig-out/bin/qquant --version
           ./zig-out/bin/qquant formats
           ./zig-out/bin/qquant recipes
           ./zig-out/bin/qquant bench
 
-      - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna`, `quickhip`)
+      - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
         run: |
           zig build backends -Doptimize=ReleaseFast
-          for lib in zig-out/lib/libquickmetal.dylib zig-out/lib/libquickcuda.dylib zig-out/lib/libquickrdna.dylib zig-out/lib/libquickhip.dylib; do
+          for lib in zig-out/lib/libquickmetal.dylib zig-out/lib/libquickcuda.dylib zig-out/lib/libquickrdna4.dylib zig-out/lib/libquickhip.dylib; do
             echo "=== $lib ==="
             nm -gU "$lib" | grep qs_backend_plugin_init
           done

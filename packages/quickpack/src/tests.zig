@@ -1,53 +1,72 @@
-//! Headless unit tests for `quickpack` (`qpk`): TOML parsing, shorthand specs, manifest & lockfile
-//! serialization, and glob matching.
+//! Headless unit tests for `quickpack` (`qpk`): YAML 1.2 parsing & deterministic serialization,
+//! per-endpoint `entrypoints:` resolution, shorthand specs (`backend:rdna4`), manifest & lockfile
+//! round-trips, glob matching, and paranoid supply-chain scanning.
 
 const std = @import("std");
-const toml = @import("toml.zig");
+const yaml = @import("yaml.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const scanner = @import("scanner.zig");
 
-test "quickpack.toml: parse sections, inline tables, arrays, comments" {
+test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
     const sample =
         \\# Project manifest
-        \\[package]
-        \\name = "qwen4-serve"
-        \\version = "0.2.0"
+        \\package:
+        \\  name: qwen4-serve
+        \\  version: 0.3.0
+        \\  description: "Qwen4 serving stack"
         \\
-        \\[toolchain]
-        \\quicksilver = "0.1.0"
-        \\repo = "https://github.com/davidtai/quicksilver"
+        \\toolchain:
+        \\  quicksilver: 0.1.0
+        \\  repo: https://github.com/davidtai/quicksilver
         \\
-        \\[scripts]
-        \\serve = "mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L"
-        \\bench = "qpk run serve -- --bench"
+        \\entrypoints:
+        \\  default:
+        \\    library: zig-out/lib/libturbonax_qs.dylib
+        \\    symbol: qs_plugin_init
+        \\    shutdown_symbol: qs_plugin_shutdown
+        \\  metal:
+        \\    library: zig-out/lib/libturbonax_qs.dylib
+        \\    symbol: qs_plugin_init_metal
+        \\    build: zig build quicksilver-plugin -Doptimize=ReleaseFast
+        \\  rdna4:
+        \\    library: zig-out/lib/libturbonax_rdna4.so
+        \\    symbol: qs_plugin_init_rdna4
+        \\  cuda: { library: "zig-out/lib/libturbonax_cuda.so", symbol: "qs_plugin_init_cuda" }
         \\
-        \\[weights.qwen4_hint4l]
-        \\source = "hf"
-        \\repo = "davidtai/Qwen4-35B-A3B-HINT4L"
-        \\rev = "main"
-        \\files = [
-        \\  "*.safetensors",
-        \\  "config.json",
-        \\]
+        \\scripts:
+        \\  serve: "mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L"
+        \\  bench: "qpk run serve -- --bench"
         \\
-        \\[kernels.turbonax]
-        \\source = "github"
-        \\repo = "davidtai/turbonax"
-        \\rev = "d9fe6de"
-        \\build = "zig build -Doptimize=ReleaseFast"
+        \\weights:
+        \\  qwen4_hint4l:
+        \\    source: hf
+        \\    repo: davidtai/Qwen4-35B-A3B-HINT4L
+        \\    rev: main
+        \\    files:
+        \\      - "*.safetensors"
+        \\      - config.json
         \\
-        \\[assets]
-        \\custom_git = "git+https://git.internal.co/ml/custom-kernels.git@a1b2c3d"
+        \\kernels:
+        \\  turbonax:
+        \\    source: github
+        \\    repo: davidtai/turbonax
+        \\    rev: d9fe6de
+        \\    build: zig build -Doptimize=ReleaseFast
+        \\
+        \\assets:
+        \\  custom_git: git+https://git.internal.co/ml/custom-kernels.git@a1b2c3d
         \\
     ;
-    var m = try manifest.Manifest.parseFromToml(std.testing.allocator, sample);
+    var m = try manifest.Manifest.parseFromYaml(std.testing.allocator, sample);
     defer m.deinit();
 
     try std.testing.expectEqualStrings("qwen4-serve", m.name);
-    try std.testing.expectEqualStrings("0.2.0", m.version);
+    try std.testing.expectEqualStrings("0.3.0", m.version);
+    try std.testing.expectEqualStrings("Qwen4 serving stack", m.description.?);
     try std.testing.expectEqualStrings("0.1.0", m.toolchain.?.quicksilver);
     try std.testing.expectEqualStrings("mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L", m.findScript("serve").?);
+    try std.testing.expectEqual(@as(usize, 4), m.entrypoints.count());
     try std.testing.expectEqual(@as(usize, 3), m.deps.items.len);
 
     const w = m.findDep("qwen4_hint4l").?;
@@ -68,16 +87,174 @@ test "quickpack.toml: parse sections, inline tables, arrays, comments" {
     try std.testing.expectEqualStrings("https://git.internal.co/ml/custom-kernels.git", g.url.?);
     try std.testing.expectEqualStrings("a1b2c3d", g.rev.?);
 
-    // Round-trip serialize -> re-parse preserves all deps & scripts!
+    // Deterministic YAML round-trip serialize -> re-parse preserves all entrypoints, deps & scripts!
     const dumped = try m.serialize(std.testing.allocator);
     defer std.testing.allocator.free(dumped);
-    var m2 = try manifest.Manifest.parseFromToml(std.testing.allocator, dumped);
+    var m2 = try manifest.Manifest.parseFromYaml(std.testing.allocator, dumped);
     defer m2.deinit();
     try std.testing.expectEqual(m.deps.items.len, m2.deps.items.len);
+    try std.testing.expectEqual(m.entrypoints.count(), m2.entrypoints.count());
     try std.testing.expectEqualStrings(m.findScript("bench").?, m2.findScript("bench").?);
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", m2.resolveEntrypoint("rdna4").?.symbol);
+
+    // Re-serializing `m2` must produce byte-for-byte identical YAML!
+    const dumped2 = try m2.serialize(std.testing.allocator);
+    defer std.testing.allocator.free(dumped2);
+    try std.testing.expectEqualStrings(dumped, dumped2);
 }
 
-test "quickpack.manifest: shorthand specs and lockfile round-trip" {
+test "quickpack.entrypoints: hierarchical resolution (exact -> prefix -> default) and validation" {
+    const sample =
+        \\package:
+        \\  name: turbonax
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  default:
+        \\    library: zig-out/lib/libturbonax_qs.dylib
+        \\    symbol: qs_plugin_init
+        \\    shutdown_symbol: qs_plugin_shutdown
+        \\    build: zig build default-plugin
+        \\  metal:
+        \\    library: zig-out/lib/libturbonax_qs.dylib
+        \\    symbol: qs_plugin_init_metal
+        \\    build: zig build metal-plugin
+        \\  rdna4:
+        \\    library: zig-out/lib/libturbonax_rdna4.so
+        \\    symbol: qs_plugin_init_rdna4
+        \\  rdna4-gfx1201:
+        \\    library: zig-out/lib/libturbonax_gfx1201.so
+        \\    symbol: qs_plugin_init_gfx1201
+        \\
+    ;
+    var m = try manifest.Manifest.parseFromYaml(std.testing.allocator, sample);
+    defer m.deinit();
+
+    // 1. Exact match (`rdna4-gfx1201`).
+    const ep_exact = m.resolveEntrypoint("rdna4-gfx1201").?;
+    try std.testing.expectEqualStrings("zig-out/lib/libturbonax_gfx1201.so", ep_exact.library);
+    try std.testing.expectEqualStrings("qs_plugin_init_gfx1201", ep_exact.symbol);
+
+    // 2. Prefix before first `'-'` (`rdna4-gfx1200` -> `rdna4`).
+    const ep_prefix = m.resolveEntrypoint("rdna4-gfx1200").?;
+    try std.testing.expectEqualStrings("zig-out/lib/libturbonax_rdna4.so", ep_prefix.library);
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", ep_prefix.symbol);
+
+    // 3. Fallback to `default` (`hip-mi300` -> no `hip` -> `default`).
+    const ep_default = m.resolveEntrypoint("hip-mi300").?;
+    try std.testing.expectEqualStrings("zig-out/lib/libturbonax_qs.dylib", ep_default.library);
+    try std.testing.expectEqualStrings("qs_plugin_init", ep_default.symbol);
+    try std.testing.expectEqualStrings("qs_plugin_shutdown", ep_default.shutdown_symbol.?);
+
+    // 4. Reject unsafe endpoint name, unsafe library path, and unsafe C symbol.
+    const bad_ep =
+        \\entrypoints:
+        \\  RDNA4:
+        \\    library: zig-out/lib/a.so
+        \\    symbol: qs_init
+    ;
+    try std.testing.expectError(error.InvalidEndpoint, manifest.Manifest.parseFromYaml(std.testing.allocator, bad_ep));
+
+    const bad_lib =
+        \\entrypoints:
+        \\  metal:
+        \\    library: ../escape.dylib
+        \\    symbol: qs_init
+    ;
+    try std.testing.expectError(error.InvalidEntrypoint, manifest.Manifest.parseFromYaml(std.testing.allocator, bad_lib));
+
+    const bad_sym =
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/a.dylib
+        \\    symbol: 123bad-sym
+    ;
+    try std.testing.expectError(error.InvalidEntrypoint, manifest.Manifest.parseFromYaml(std.testing.allocator, bad_sym));
+}
+
+test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build selection fallback" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pkg_yaml =
+        \\package:
+        \\  name: sample_kernel
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  default:
+        \\    library: zig-out/lib/libsample.dylib
+        \\    symbol: qs_plugin_init
+        \\    build: zig build default-target
+        \\  rdna4:
+        \\    library: zig-out/lib/libsample_rdna4.so
+        \\    symbol: qs_plugin_init_rdna4
+        \\    build: zig build rdna4-target
+        \\
+    ;
+    try tmp.dir.createDirPath(std.testing.io, "dep");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dep/quickpack.yaml", .data = pkg_yaml });
+    const dep_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/dep", .{&tmp.sub_path});
+    defer alloc.free(dep_dir);
+
+    // Resolve directly from installed dependency's `quickpack.yaml` (`rdna4-gfx1201` -> `rdna4`).
+    var loaded = (try manifest.loadDepEntrypoint(alloc, std.testing.io, null, dep_dir, "rdna4-gfx1201")).?;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("zig-out/lib/libsample_rdna4.so", loaded.library);
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", loaded.symbol);
+    try std.testing.expectEqualStrings("zig build rdna4-target", loaded.build.?);
+
+    // Parse consumer manifest with `dep.build_cmd` and `endpoint_overrides`.
+    const consumer_yaml =
+        \\package:
+        \\  name: app
+        \\  version: 0.1.0
+        \\kernels:
+        \\  sample_kernel:
+        \\    source: path
+        \\    path: ./dep
+        \\    build: zig build dep-fallback
+        \\    endpoint_overrides:
+        \\      metal:
+        \\        library: zig-out/lib/libcustom_metal.dylib
+        \\        symbol: qs_custom_metal
+        \\        build: zig build override-metal
+        \\
+    ;
+    var consumer_m = try manifest.Manifest.parseFromYaml(alloc, consumer_yaml);
+    defer consumer_m.deinit();
+    const dep = consumer_m.findDepConst("sample_kernel").?;
+
+    // Consumer override wins on `metal`.
+    var ep_metal = (try manifest.loadDepEntrypoint(alloc, std.testing.io, dep, dep_dir, "metal")).?;
+    defer ep_metal.deinit(alloc);
+    try std.testing.expectEqualStrings("qs_custom_metal", ep_metal.symbol);
+
+    // Installed package manifest still resolves on `rdna4`.
+    var ep_rdna4 = (try manifest.loadDepEntrypoint(alloc, std.testing.io, dep, dep_dir, "rdna4")).?;
+    defer ep_rdna4.deinit(alloc);
+    try std.testing.expectEqualStrings("qs_plugin_init_rdna4", ep_rdna4.symbol);
+
+    // Build command selection priority:
+    // 1. Consumer endpoint-specific build (`metal` -> `zig build override-metal`)
+    // 2. Package endpoint-specific build (`rdna4-gfx1201` -> `zig build rdna4-target`)
+    // 3. `dep.build_cmd` (`cpu` -> `zig build dep-fallback`)
+    // 4. Package `default.build` when `dep.build_cmd == null`
+    var pkg_m = (try manifest.loadDepManifest(alloc, std.testing.io, dep_dir)).?;
+    defer pkg_m.deinit();
+    try std.testing.expectEqualStrings("zig build override-metal", fetcher.selectBuildCommand(dep, &pkg_m, "metal").?);
+    try std.testing.expectEqualStrings("zig build rdna4-target", fetcher.selectBuildCommand(dep, &pkg_m, "rdna4-gfx1201").?);
+    try std.testing.expectEqualStrings("zig build dep-fallback", fetcher.selectBuildCommand(dep, &pkg_m, "cpu").?);
+
+    var dep_no_build: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "sample_kernel"),
+        .kind = .kernel,
+        .source = .path,
+    };
+    defer dep_no_build.deinit(alloc);
+    try std.testing.expectEqualStrings("zig build default-target", fetcher.selectBuildCommand(&dep_no_build, &pkg_m, "cpu").?);
+}
+
+test "quickpack.manifest: shorthand specs (backend:rdna4 + reject generic backend:rdna) and YAML lockfile round-trip" {
     var d1 = try manifest.parseShorthandSpec(std.testing.allocator, "hf://Qwen/Qwen3-35B@v2#sha256=deadbeef", null, null);
     defer d1.deinit(std.testing.allocator);
     try std.testing.expectEqual(manifest.DepKind.weight, d1.kind);
@@ -105,11 +282,21 @@ test "quickpack.manifest: shorthand specs and lockfile round-trip" {
     try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_metal.repo.?);
     try std.testing.expectEqualStrings("zig build quickmetal -Doptimize=ReleaseFast", d_metal.build_cmd.?);
 
-    var d_rdna = try manifest.parseShorthandSpec(std.testing.allocator, "backend:rdna", null, null);
-    defer d_rdna.deinit(std.testing.allocator);
-    try std.testing.expectEqual(manifest.DepKind.backend, d_rdna.kind);
-    try std.testing.expectEqualStrings("quickrdna", d_rdna.name);
-    try std.testing.expectEqualStrings("zig build quickrdna -Doptimize=ReleaseFast", d_rdna.build_cmd.?);
+    var d_rdna4 = try manifest.parseShorthandSpec(std.testing.allocator, "backend:rdna4", null, null);
+    defer d_rdna4.deinit(std.testing.allocator);
+    try std.testing.expectEqual(manifest.DepKind.backend, d_rdna4.kind);
+    try std.testing.expectEqualStrings("quickrdna4", d_rdna4.name);
+    try std.testing.expectEqualStrings("zig build quickrdna4 -Doptimize=ReleaseFast", d_rdna4.build_cmd.?);
+
+    // Generic `backend:rdna` MUST be rejected in favor of RDNA 4 specific `backend:rdna4`!
+    try std.testing.expectError(
+        error.UnsupportedBackendRdna,
+        manifest.parseShorthandSpec(std.testing.allocator, "backend:rdna", null, null),
+    );
+    try std.testing.expectError(
+        error.UnsupportedBackendRdna,
+        manifest.parseShorthandSpec(std.testing.allocator, "backend:rdna@v0.1.0", null, null),
+    );
 
     var lf = manifest.Lockfile.init(std.testing.allocator);
     defer lf.deinit();
@@ -123,10 +310,13 @@ test "quickpack.manifest: shorthand specs and lockfile round-trip" {
     });
     const txt = try lf.serialize(std.testing.allocator);
     defer std.testing.allocator.free(txt);
-    var lf2 = try manifest.Lockfile.parseFromToml(std.testing.allocator, txt);
+    try std.testing.expect(std.mem.startsWith(u8, txt, "# Auto-generated by quickpack (qpk)"));
+    try std.testing.expect(std.mem.indexOf(u8, txt, "version: 1\n") != null);
+    var lf2 = try manifest.Lockfile.parseFromYaml(std.testing.allocator, txt);
     defer lf2.deinit();
     try std.testing.expectEqual(@as(usize, 1), lf2.entries.items.len);
     try std.testing.expectEqualStrings(".quickpack/kernels/turbonax", lf2.entries.items[0].install_path);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", lf2.entries.items[0].sha256);
 }
 
 test "quickpack.fetcher: wildcard glob matching" {
@@ -136,7 +326,7 @@ test "quickpack.fetcher: wildcard glob matching" {
     try std.testing.expect(fetcher.globMatch("model-?????.safetensors", "model-00001.safetensors"));
 }
 
-test "quickpack.manifest: path traversal and git argument-injection validators" {
+test "quickpack.manifest: path traversal, git argument-injection, endpoint, and C identifier validators" {
     // Dependency / version names.
     try std.testing.expect(manifest.isSafeName("qwen4_hint4l"));
     try std.testing.expect(manifest.isSafeName("v0.1.0-rc1"));
@@ -146,6 +336,23 @@ test "quickpack.manifest: path traversal and git argument-injection validators" 
     try std.testing.expect(!manifest.isSafeName("-badflag"));
     try std.testing.expect(!manifest.isSafeName("../escape"));
     try std.testing.expect(!manifest.isSafeName("a/b"));
+
+    // Endpoint names (`[a-z0-9_-]`, lowercase).
+    try std.testing.expect(manifest.isSafeEndpointName("default"));
+    try std.testing.expect(manifest.isSafeEndpointName("metal"));
+    try std.testing.expect(manifest.isSafeEndpointName("rdna4-gfx1201"));
+    try std.testing.expect(manifest.isSafeEndpointName("cuda_sm90"));
+    try std.testing.expect(!manifest.isSafeEndpointName("Metal"));
+    try std.testing.expect(!manifest.isSafeEndpointName("rdna4.1"));
+    try std.testing.expect(!manifest.isSafeEndpointName("-rdna4"));
+    try std.testing.expect(!manifest.isSafeEndpointName(""));
+
+    // C symbol identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+    try std.testing.expect(manifest.isSafeCIdent("qs_plugin_init"));
+    try std.testing.expect(manifest.isSafeCIdent("_qs_init_rdna4"));
+    try std.testing.expect(!manifest.isSafeCIdent(""));
+    try std.testing.expect(!manifest.isSafeCIdent("0init"));
+    try std.testing.expect(!manifest.isSafeCIdent("qs-init"));
 
     // Relative paths inside repo / `.quickpack/`.
     try std.testing.expect(manifest.isSafeRelPath(".quickpack/weights/qwen4"));
@@ -193,4 +400,9 @@ test "quickpack.scanner: paranoid detection of pipe-to-shell, pickle, secrets, a
     try scanner.scanTextBuffer(&clean_rep, "src/c/qs_metal.m", benign);
     try std.testing.expectEqual(@as(usize, 0), clean_rep.high_count);
     try std.testing.expectEqual(@as(usize, 0), clean_rep.medium_count);
+}
+
+test {
+    std.testing.refAllDecls(yaml);
+    std.testing.refAllDecls(scanner);
 }

@@ -1,0 +1,23 @@
+package:
+  name: quickhip
+  version: 0.1.0
+  kind: backend
+  description: "AMD ROCm/HIP / hipRTC / hipGraph GPU Backend Extension for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquickhip.so
+    symbol: qs_backend_plugin_init
+    build: zig build quickhip -Doptimize=ReleaseFast
+  hip:
+    library: zig-out/lib/libquickhip.so
+    symbol: qs_backend_plugin_init
+    build: zig build quickhip -Doptimize=ReleaseFast
+    target: amd-hip
+
+scripts:
+  build: zig build quickhip -Doptimize=ReleaseFast
