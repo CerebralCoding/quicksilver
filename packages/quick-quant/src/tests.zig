@@ -42,9 +42,17 @@ test "quick-quant.codecs: OCP FP8 E4M3FN, FP8 E5M2, and FP6 E3M2 round-trip accu
 }
 
 test "quick-quant.formats: ALL 27 major formats quantizeRow/dequantizeRow round-trip quality" {
+    // Realistic broadband Gaussian-like LLM weight row + heavy outlier channels.
     var x: [512]f32 = undefined;
+    var rng: u64 = 0x5153_5155_414e_5431;
     for (0..512) |i| {
-        x[i] = @cos(@as(f32, @floatFromInt(i)) * 0.21) * 0.45 + @sin(@as(f32, @floatFromInt(i)) * 0.07) * 0.25;
+        var acc: f32 = 0.0;
+        for (0..6) |_| {
+            rng = rng *% 6364136223846793005 +% 1442695040888963407;
+            const u: f32 = @as(f32, @floatFromInt((rng >> 40) & 0xFFFFFF)) / 16777216.0;
+            acc += u - 0.5;
+        }
+        x[i] = acc * 0.45;
     }
     x[42] = 5.5; // heavy outlier channel to exercise Hadamard/K-quant/FP8 handling
     x[300] = -4.2;

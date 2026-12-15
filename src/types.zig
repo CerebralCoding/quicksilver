@@ -29,6 +29,7 @@ pub const Error = error{
     BackendUnavailable,
     FunctionNotFound,
     PluginLoadFailed,
+    PluginAbiMismatch,
     PluginOpFailed,
     OutOfMemory,
 };
