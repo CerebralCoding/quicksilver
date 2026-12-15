@@ -41,6 +41,18 @@ pub const CommandBuffer = struct {
         return .{ .vt = self.vt, .raw = enc };
     }
 
+    /// Begin a concurrent compute encoder (`MTLDispatchTypeConcurrent` on Metal), where independent
+    /// dispatches overlap across GPU cores and RAW/WAW/WAR ordering is enforced via explicit
+    /// `memoryBarrierBuffers()` barriers. Falls back to `beginCompute()` if unsupported.
+    pub fn beginComputeConcurrent(self: CommandBuffer) Error!Encoder {
+        const raw = self.raw orelse return Error.CommandBufferBeginFailed;
+        const enc = if (self.vt.cmdBeginComputeConcurrent) |f|
+            try f(raw)
+        else
+            try self.vt.cmdBeginCompute(raw);
+        return .{ .vt = self.vt, .raw = enc };
+    }
+
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.raw orelse return Error.CommandBufferCommitFailed;
         return self.vt.cmdCommitAsync(raw);
@@ -69,6 +81,7 @@ pub const CommandBuffer = struct {
 const StagedSlot = struct {
     active: bool = false,
     kind: replay_mod.BindingKind = .buffer,
+    is_write: bool = true,
     mtl_buf: ?*anyopaque = null,
     offset_or_len: usize = 0,
     patch_id: u16 = 0,
@@ -99,6 +112,8 @@ pub const Encoder = struct {
     pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
         if (self.raw) |raw| {
             self.vt.encSetKernel(raw, pso.raw);
+        }
+        if (self.raw != null or self.recorder != null) {
             self.current_max_tg = pso.max_tg_threads;
             if (self.recorder != null) {
                 self.staged_pso = pso;
@@ -107,9 +122,9 @@ pub const Encoder = struct {
     }
 
     pub fn setBuffer(self: *Encoder, buf_handle: *anyopaque, offset: usize, index: u32) Error!void {
-        const raw = self.raw orelse return Error.EncoderBeginFailed;
+        if (self.raw == null and self.recorder == null) return Error.EncoderBeginFailed;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-        self.vt.encSetBuffer(raw, buf_handle, offset, index);
+        if (self.raw) |raw| self.vt.encSetBuffer(raw, buf_handle, offset, index);
         if (self.recorder != null) {
             self.staged_slots[index] = .{
                 .active = true,
@@ -121,10 +136,10 @@ pub const Encoder = struct {
     }
 
     pub fn setBytes(self: *Encoder, ptr: *const anyopaque, len: usize, index: u32) Error!void {
-        const raw = self.raw orelse return Error.EncoderBeginFailed;
+        if (self.raw == null and self.recorder == null) return Error.EncoderBeginFailed;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (len == 0 or len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
-        self.vt.encSetBytes(raw, ptr, len, index);
+        if (self.raw) |raw| self.vt.encSetBytes(raw, ptr, len, index);
         if (self.recorder) |graph| {
             const bytes: [*]const u8 = @ptrCast(ptr);
             const pool_off: u32 = @intCast(graph.bytes_pool.items.len);
@@ -143,15 +158,24 @@ pub const Encoder = struct {
     }
 
     pub fn setTensor(self: *Encoder, tensor: Tensor, index: u32) Error!void {
-        const raw = self.raw orelse return Error.EncoderBeginFailed;
+        return self.setTensorAccess(tensor, index, true);
+    }
+
+    pub fn setTensorReadOnly(self: *Encoder, tensor: Tensor, index: u32) Error!void {
+        return self.setTensorAccess(tensor, index, false);
+    }
+
+    fn setTensorAccess(self: *Encoder, tensor: Tensor, index: u32, is_write: bool) Error!void {
+        if (self.raw == null and self.recorder == null) return Error.EncoderBeginFailed;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (tensor.mtl_buf) |b| {
-            self.vt.encSetBuffer(raw, b, tensor.byte_offset, index);
+            if (self.raw) |raw| self.vt.encSetBuffer(raw, b, tensor.byte_offset, index);
             if (self.recorder != null) {
                 if (tensor.patch_id) |pid| {
                     self.staged_slots[index] = .{
                         .active = true,
                         .kind = .patch_tensor,
+                        .is_write = is_write,
                         .patch_id = pid,
                         .offset_or_len = tensor.patch_rel_offset,
                     };
@@ -159,6 +183,7 @@ pub const Encoder = struct {
                     self.staged_slots[index] = .{
                         .active = true,
                         .kind = .buffer,
+                        .is_write = is_write,
                         .mtl_buf = b,
                         .offset_or_len = tensor.byte_offset,
                     };
@@ -167,12 +192,13 @@ pub const Encoder = struct {
         } else if (tensor.inline_ptr) |p| {
             const nb = tensor.nbytes();
             if (nb == 0 or nb > types.MAX_INLINE_BYTES) return Error.InvalidShape;
-            self.vt.encSetBytes(raw, p, nb, index);
+            if (self.raw) |raw| self.vt.encSetBytes(raw, p, nb, index);
             if (self.recorder) |graph| {
                 if (tensor.patch_id) |pid| {
                     self.staged_slots[index] = .{
                         .active = true,
                         .kind = .patch_tensor,
+                        .is_write = is_write,
                         .patch_id = pid,
                         .offset_or_len = tensor.patch_rel_offset,
                     };
@@ -183,6 +209,7 @@ pub const Encoder = struct {
                     self.staged_slots[index] = .{
                         .active = true,
                         .kind = .inline_bytes,
+                        .is_write = false,
                         .offset_or_len = nb,
                         .bytes_pool_off = pool_off,
                     };
@@ -196,19 +223,19 @@ pub const Encoder = struct {
     pub fn setThreadgroupMemory(self: *Encoder, len: usize, index: u32) void {
         if (self.raw) |raw| {
             self.vt.encSetSharedMem(raw, len, index);
-            if (self.recorder != null) {
-                self.staged_tgmem_len = len;
-                self.staged_tgmem_idx = index;
-            }
+        }
+        if (self.recorder != null) {
+            self.staged_tgmem_len = len;
+            self.staged_tgmem_idx = index;
         }
     }
 
     pub fn memoryBarrierBuffers(self: *Encoder) void {
         if (self.raw) |raw| {
             self.vt.encBarrier(raw);
-            if (self.recorder != null) {
-                self.staged_barrier = true;
-            }
+        }
+        if (self.recorder != null) {
+            self.staged_barrier = true;
         }
     }
 
@@ -222,6 +249,7 @@ pub const Encoder = struct {
             graph.bindings.append(graph.allocator, .{
                 .slot = @intCast(idx),
                 .kind = s.kind,
+                .is_write = s.is_write,
                 .mtl_buf = s.mtl_buf,
                 .offset_or_len = s.offset_or_len,
                 .bytes_pool_off = s.bytes_pool_off,
@@ -251,11 +279,11 @@ pub const Encoder = struct {
         grid_tg: [3]u32,
         tg_threads: [3]u32,
     ) Error!void {
-        const raw = self.raw orelse return Error.EncoderBeginFailed;
+        if (self.raw == null and self.recorder == null) return Error.EncoderBeginFailed;
         if (grid_tg[0] == 0 or grid_tg[1] == 0 or grid_tg[2] == 0) return Error.InvalidShape;
         const tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
-        self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);
+        if (self.raw) |raw| self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);
         try self.flushRecordedCmd(grid_tg, tg_threads, true);
         self.dispatch_count += 1;
     }
@@ -265,7 +293,7 @@ pub const Encoder = struct {
         grid_threads: [3]u32,
         tg_threads: [3]u32,
     ) Error!void {
-        const raw = self.raw orelse return Error.EncoderBeginFailed;
+        if (self.raw == null and self.recorder == null) return Error.EncoderBeginFailed;
         if (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0) return Error.InvalidShape;
         const cx = @min(tg_threads[0], grid_threads[0]);
         const cy = @min(tg_threads[1], grid_threads[1]);
@@ -273,7 +301,7 @@ pub const Encoder = struct {
         const tg_total: u64 = @as(u64, cx) *| @as(u64, cy) *| @as(u64, cz);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
         const clamped_tg = [3]u32{ cx, cy, cz };
-        self.vt.encLaunchThreads(raw, grid_threads, clamped_tg);
+        if (self.raw) |raw| self.vt.encLaunchThreads(raw, grid_threads, clamped_tg);
         try self.flushRecordedCmd(grid_threads, clamped_tg, false);
         self.dispatch_count += 1;
     }

@@ -84,14 +84,20 @@ const QsSdpaParams = extern struct {
     causal_offset: u32,
     is_causal: u32,
     scale: f32,
-    _pad: u32 = 0,
+    n_splits: u32 = 1,
+    k_sb: u64 = 0,
+    k_sh: u64 = 0,
+    k_ss: u64 = 0,
+    v_sb: u64 = 0,
+    v_sh: u64 = 0,
+    v_ss: u64 = 0,
 };
 
 fn getOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = OPS_MSL,
-        .math_mode = .fast,
+        .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -134,8 +140,8 @@ pub fn embedTakeTile(
         .bfloat16 => {
             const pso = try getOpPso(dev, cache, "qs_embed_take_bf16");
             enc.setPipeline(pso);
-            try enc.setTensor(table, 0);
-            try enc.setTensor(ids, 1);
+            try enc.setTensorReadOnly(table, 0);
+            try enc.setTensorReadOnly(ids, 1);
             try enc.setTensor(out, 2);
             try enc.setValue(QsEmbedParams, &params, 3);
             const h_vecs = ceilDiv(H, 8);
@@ -144,8 +150,8 @@ pub fn embedTakeTile(
         .float32 => {
             const pso = try getOpPso(dev, cache, "qs_embed_take_f32");
             enc.setPipeline(pso);
-            try enc.setTensor(table, 0);
-            try enc.setTensor(ids, 1);
+            try enc.setTensorReadOnly(table, 0);
+            try enc.setTensorReadOnly(ids, 1);
             try enc.setTensor(out, 2);
             try enc.setValue(QsEmbedParams, &params, 3);
             try enc.dispatchThreads(.{ H, M, 1 }, .{ @min(H, 256), 1, 1 });
@@ -200,8 +206,8 @@ pub fn rmsNorm(
     };
     const pso = try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);
-    try enc.setTensor(x, 0);
-    try enc.setTensor(weight orelse x, 1);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(weight orelse x, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsRmsNormParams, &params, 3);
     try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 256, 1, 1 });
@@ -233,8 +239,8 @@ pub fn bf16GemmNt(
     if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32) {
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |nax_pso| {
             enc.setPipeline(nax_pso);
-            try enc.setTensor(x, 0);
-            try enc.setTensor(w_nk, 1);
+            try enc.setTensorReadOnly(x, 0);
+            try enc.setTensorReadOnly(w_nk, 1);
             try enc.setTensor(y, 2);
             try enc.setValue(QsGemmParams, &params, 3);
             try enc.dispatchThreadgroups(.{ ceilDiv(M, 64), ceilDiv(N, 64), 1 }, .{ 128, 1, 1 });
@@ -244,8 +250,8 @@ pub fn bf16GemmNt(
 
     const pso = try getOpPso(dev, cache, "qs_bf16_gemm_nt");
     enc.setPipeline(pso);
-    try enc.setTensor(x, 0);
-    try enc.setTensor(w_nk, 1);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w_nk, 1);
     try enc.setTensor(y, 2);
     try enc.setValue(QsGemmParams, &params, 3);
     try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
@@ -273,10 +279,20 @@ pub fn bf16GemmNn(
     if (y.elemCount() < expected_y) return Error.InvalidShape;
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
+    if (N == 1) {
+        const pso_n1 = try getOpPso(dev, cache, "qs_bf16_gemv_n1");
+        enc.setPipeline(pso_n1);
+        try enc.setTensorReadOnly(x, 0);
+        try enc.setTensorReadOnly(w_kn, 1);
+        try enc.setTensor(y, 2);
+        try enc.setValue(QsGemmParams, &params, 3);
+        try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 256, 1, 1 });
+        return;
+    }
     const pso = try getOpPso(dev, cache, "qs_bf16_gemm_nn");
     enc.setPipeline(pso);
-    try enc.setTensor(x, 0);
-    try enc.setTensor(w_kn, 1);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w_kn, 1);
     try enc.setTensor(y, 2);
     try enc.setValue(QsGemmParams, &params, 3);
     try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
@@ -311,12 +327,27 @@ pub fn q4G64Gemm(
     }
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
+    // Auto-dispatch Metal 4.0 NAX tiled Q4-G64 GEMM (BM=64, BN=64, BK=64) for M >= 16 on M5/Apple9+
+    // for 16x..64x weight reuse and hardware NAX matmul2d throughput (preserves M=1..15 0-ULP row invariance).
+    if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64) {
+        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16")) |nax_pso| {
+            enc.setPipeline(nax_pso);
+            try enc.setTensorReadOnly(x, 0);
+            try enc.setTensorReadOnly(w_q, 1);
+            try enc.setTensorReadOnly(scales, 2);
+            try enc.setTensorReadOnly(biases, 3);
+            try enc.setTensor(y, 4);
+            try enc.setValue(QsGemmParams, &params, 5);
+            try enc.dispatchThreadgroups(.{ ceilDiv(M, 64), ceilDiv(N, 64), 1 }, .{ 128, 1, 1 });
+            return;
+        } else |_| {}
+    }
     const pso = try getOpPso(dev, cache, "qs_q4_g64_gemm_bf16");
     enc.setPipeline(pso);
-    try enc.setTensor(x, 0);
-    try enc.setTensor(w_q, 1);
-    try enc.setTensor(scales, 2);
-    try enc.setTensor(biases, 3);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w_q, 1);
+    try enc.setTensorReadOnly(scales, 2);
+    try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsGemmParams, &params, 5);
     try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
@@ -345,7 +376,7 @@ pub fn stridedSliceCopyBf16(
     const params: QsSliceCopyParams = .{ .B = B, .Q = Q, .q_start = q_start, .E_d = E_d, .H = H };
     const pso = try getOpPso(dev, cache, "qs_strided_slice_copy_bf16");
     enc.setPipeline(pso);
-    try enc.setTensor(src, 0);
+    try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsSliceCopyParams, &params, 2);
     const h_vecs = ceilDiv(H, 8);
@@ -381,8 +412,8 @@ pub fn concatAxis2(
     };
     const pso = try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);
-    try enc.setTensor(a, 0);
-    try enc.setTensor(b, 1);
+    try enc.setTensorReadOnly(a, 0);
+    try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsConcatParams, &params, 3);
     try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
@@ -423,8 +454,8 @@ pub fn elemwiseBf16(
     const params: QsElemParams = .{ .count = count, .op = @intFromEnum(op), .val_f = 0, .val_u = 0 };
     const pso = try getOpPso(dev, cache, "qs_elemwise_bf16");
     enc.setPipeline(pso);
-    try enc.setTensor(a, 0);
-    try enc.setTensor(b, 1);
+    try enc.setTensorReadOnly(a, 0);
+    try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsElemParams, &params, 3);
     try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
@@ -504,8 +535,8 @@ pub fn elemwiseBroadcast(
     };
     const pso = try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);
-    try enc.setTensor(a, 0);
-    try enc.setTensor(b, 1);
+    try enc.setTensorReadOnly(a, 0);
+    try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsBcastElemParams, &params, 3);
     try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
@@ -620,7 +651,7 @@ pub fn cast(
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
     const pso = try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);
-    try enc.setTensor(src, 0);
+    try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsElemParams, &params, 2);
     try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
@@ -646,7 +677,7 @@ pub fn sigmoid(
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
     const pso = try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);
-    try enc.setTensor(src, 0);
+    try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsElemParams, &params, 2);
     try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
@@ -671,7 +702,7 @@ pub fn tileBf16(
     const params: QsTileParams = .{ .outer = outer, .inner = inner, .reps = reps };
     const pso = try getOpPso(dev, cache, "qs_tile_bf16");
     enc.setPipeline(pso);
-    try enc.setTensor(src, 0);
+    try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsTileParams, &params, 2);
     try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
@@ -703,7 +734,7 @@ pub fn copyStrided(
     };
     const pso = try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);
-    try enc.setTensor(src, 0);
+    try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsStridedCopyParams, &params, 2);
     try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
@@ -742,6 +773,13 @@ pub fn denseSdpaBf16(
     }
     if (B == 0 or HQ == 0 or SQ == 0 or SK == 0) return;
 
+    if (k.strides[3] != 1 or v.strides[3] != 1) return Error.InvalidShape;
+    if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
+    if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
+    if (D == 256 and ((k.strides[2] & 3) != 0 or (v.strides[2] & 3) != 0 or (k.strides[1] & 3) != 0 or (v.strides[1] & 3) != 0)) {
+        return Error.InvalidShape;
+    }
+
     const params: QsSdpaParams = .{
         .B = B,
         .HQ = HQ,
@@ -752,12 +790,98 @@ pub fn denseSdpaBf16(
         .causal_offset = causal_offset,
         .is_causal = if (is_causal) 1 else 0,
         .scale = scale,
+        .n_splits = 1,
+        .k_sb = @intCast(k.strides[0]),
+        .k_sh = @intCast(k.strides[1]),
+        .k_ss = @intCast(k.strides[2]),
+        .v_sb = @intCast(v.strides[0]),
+        .v_sh = @intCast(v.strides[1]),
+        .v_ss = @intCast(v.strides[2]),
     };
     const pso = try getOpPso(dev, cache, "qs_dense_sdpa_bf16");
     enc.setPipeline(pso);
-    try enc.setTensor(q, 0);
-    try enc.setTensor(k, 1);
-    try enc.setTensor(v, 2);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(out, 3);
+    try enc.setValue(QsSdpaParams, &params, 4);
+    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 32, 1, 1 });
+}
+
+/// 2-stage deterministic Split-K GQA Flash SDPA (`qs_dense_sdpa_splitk_bf16` + `qs_dense_sdpa_merge_bf16`).
+/// Parallelizes across `n_splits` chunks of `SK` to saturate all 80 M5 Ultra GPU cores even at B=1, SQ=1!
+/// Supports strided K/V directly (as long as `stride[3] == 1`) with zero contiguous copy.
+pub fn denseSdpaSplitKBf16(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    partial_m: Tensor,
+    partial_l: Tensor,
+    partial_o: Tensor,
+    out: Tensor,
+    scale: f32,
+    is_causal: bool,
+    causal_offset: u32,
+    n_splits: u32,
+) Error!void {
+    if (n_splits <= 1) {
+        return denseSdpaBf16(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
+    }
+    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16) {
+        return Error.InvalidDType;
+    }
+    if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4) return Error.InvalidShape;
+    const B: u32 = @intCast(q.shape[0]);
+    const HQ: u32 = @intCast(q.shape[1]);
+    const SQ: u32 = @intCast(q.shape[2]);
+    const D: u32 = @intCast(q.shape[3]);
+    const HKV: u32 = @intCast(k.shape[1]);
+    const SK: u32 = @intCast(k.shape[2]);
+    if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
+    if (k.strides[3] != 1 or v.strides[3] != 1) return Error.InvalidShape;
+    if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
+    if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
+    if (B == 0 or HQ == 0 or SQ == 0 or SK == 0) return;
+
+    const params: QsSdpaParams = .{
+        .B = B,
+        .HQ = HQ,
+        .HKV = HKV,
+        .SQ = SQ,
+        .SK = SK,
+        .D = D,
+        .causal_offset = causal_offset,
+        .is_causal = if (is_causal) 1 else 0,
+        .scale = scale,
+        .n_splits = n_splits,
+        .k_sb = @intCast(k.strides[0]),
+        .k_sh = @intCast(k.strides[1]),
+        .k_ss = @intCast(k.strides[2]),
+        .v_sb = @intCast(v.strides[0]),
+        .v_sh = @intCast(v.strides[1]),
+        .v_ss = @intCast(v.strides[2]),
+    };
+
+    const pso1 = try getOpPso(dev, cache, "qs_dense_sdpa_splitk_bf16");
+    enc.setPipeline(pso1);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(partial_m, 3);
+    try enc.setTensor(partial_l, 4);
+    try enc.setTensor(partial_o, 5);
+    try enc.setValue(QsSdpaParams, &params, 6);
+    try enc.dispatchThreadgroups(.{ n_splits, SQ, B * HQ }, .{ 32, 1, 1 });
+    if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+    const pso2 = try getOpPso(dev, cache, "qs_dense_sdpa_merge_bf16");
+    enc.setPipeline(pso2);
+    try enc.setTensorReadOnly(partial_m, 0);
+    try enc.setTensorReadOnly(partial_l, 1);
+    try enc.setTensorReadOnly(partial_o, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
     try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 32, 1, 1 });

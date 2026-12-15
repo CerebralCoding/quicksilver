@@ -74,7 +74,8 @@ pub const KernelDesc = struct {
     source: []const u8,
     header: []const u8 = "",
     atomic_outputs: bool = false,
-    math_mode: MathMode = .fast,
+    /// Matches MLX `fast::CompileOptions::math_mode = MathMode::Safe` for 0-ULP bit-for-bit parity.
+    math_mode: MathMode = .precise,
 };
 
 pub const GeneratedKernel = struct {
@@ -193,16 +194,7 @@ pub fn generateSource(
         sw.writeAll("\n") catch return Error.OutOfMemory;
     }
 
-    for (template_args) |ta| {
-        switch (ta.value) {
-            .int => |v| sw.print("constant constexpr int {s} = {d};\n", .{ ta.name, v }) catch return Error.OutOfMemory,
-            .bool_ => |b| sw.print("constant constexpr bool {s} = {s};\n", .{ ta.name, if (b) "true" else "false" }) catch return Error.OutOfMemory,
-            .dtype => |dt| sw.print("using {s} = {s};\n", .{ ta.name, dt.mslName() }) catch return Error.OutOfMemory,
-        }
-    }
-
     const fn_name = name_aw.written();
-    sw.print("[[kernel]] void {s}(\n", .{fn_name}) catch return Error.OutOfMemory;
 
     var used_attrs: [METAL_ATTRIBUTES.len]usize = undefined;
     var n_attrs: usize = 0;
@@ -213,30 +205,46 @@ pub fn generateSource(
         }
     }
 
+    var params_aw: std.Io.Writer.Allocating = .init(allocator);
+    defer params_aw.deinit();
+    const pw = &params_aw.writer;
+
+    var inst_params_aw: std.Io.Writer.Allocating = .init(allocator);
+    defer inst_params_aw.deinit();
+    const ipw = &inst_params_aw.writer;
+
     var buf_idx: u32 = 0;
     for (inputs, 0..) |in_t, i| {
         const iname = desc.input_names[i];
         const loc = if (in_t.elemCount() < MAX_CONSTANT_ARRAY_SIZE) "constant" else "device";
         const ref_ch: []const u8 = if (in_t.ndim == 0) "&" else "*";
-        sw.print("  const {s} {s}{s} {s} [[buffer({d})]],\n", .{
+        pw.print("  const {s} {s}{s} {s} [[buffer({d})]],\n", .{
             loc,
             in_t.dtype.mslName(),
             ref_ch,
             iname,
             buf_idx,
         }) catch return Error.OutOfMemory;
+        ipw.print("  const {s} {s}{s},\n", .{
+            loc,
+            in_t.dtype.mslName(),
+            ref_ch,
+        }) catch return Error.OutOfMemory;
         buf_idx += 1;
         if (in_t.ndim > 0) {
             if (shape_infos[i].has_shape) {
-                sw.print("  const constant int* {s}_shape [[buffer({d})]],\n", .{ iname, buf_idx }) catch return Error.OutOfMemory;
+                pw.print("  const constant int* {s}_shape [[buffer({d})]],\n", .{ iname, buf_idx }) catch return Error.OutOfMemory;
+                ipw.writeAll("  const constant int*,\n") catch return Error.OutOfMemory;
                 buf_idx += 1;
             }
             if (shape_infos[i].has_strides) {
-                sw.print("  const constant int64_t* {s}_strides [[buffer({d})]],\n", .{ iname, buf_idx }) catch return Error.OutOfMemory;
+                pw.print("  const constant int64_t* {s}_strides [[buffer({d})]],\n", .{ iname, buf_idx }) catch return Error.OutOfMemory;
+                ipw.writeAll("  const constant int64_t*,\n") catch return Error.OutOfMemory;
                 buf_idx += 1;
             }
             if (shape_infos[i].has_ndim) {
-                sw.print("  const constant int& {s}_ndim [[buffer({d})]],\n", .{ iname, buf_idx }) catch return Error.OutOfMemory;
+                pw.print("  const constant int& {s}_ndim [[buffer({d})]],\n", .{ iname, buf_idx }) catch return Error.OutOfMemory;
+                ipw.writeAll("  const constant int&,\n") catch return Error.OutOfMemory;
                 buf_idx += 1;
             }
         }
@@ -245,23 +253,24 @@ pub fn generateSource(
     for (outputs, 0..) |out_t, i| {
         const oname = desc.output_names[i];
         if (desc.atomic_outputs) {
-            sw.print("  device atomic<{s}>* {s} [[buffer({d})]]", .{
+            pw.print("  device atomic<{s}>* {s} [[buffer({d})]]", .{
                 out_t.dtype.mslName(),
                 oname,
                 buf_idx,
             }) catch return Error.OutOfMemory;
+            ipw.print("  device atomic<{s}>*", .{out_t.dtype.mslName()}) catch return Error.OutOfMemory;
         } else {
-            sw.print("  device {s}* {s} [[buffer({d})]]", .{
+            pw.print("  device {s}* {s} [[buffer({d})]]", .{
                 out_t.dtype.mslName(),
                 oname,
                 buf_idx,
             }) catch return Error.OutOfMemory;
+            ipw.print("  device {s}*", .{out_t.dtype.mslName()}) catch return Error.OutOfMemory;
         }
         buf_idx += 1;
         if (i + 1 < outputs.len or n_attrs > 0) {
-            sw.writeAll(",\n") catch return Error.OutOfMemory;
-        } else {
-            sw.writeAll(") {\n") catch return Error.OutOfMemory;
+            pw.writeAll(",\n") catch return Error.OutOfMemory;
+            ipw.writeAll(",\n") catch return Error.OutOfMemory;
         }
     }
 
@@ -271,16 +280,51 @@ pub fn generateSource(
 
     for (used_attrs[0..n_attrs], 0..) |attr_idx, i| {
         const attr = METAL_ATTRIBUTES[attr_idx];
-        sw.print("  {s} {s} [[{s}]]", .{ attr.msl_type, attr.name, attr.name }) catch return Error.OutOfMemory;
+        pw.print("  {s} {s} [[{s}]]", .{ attr.msl_type, attr.name, attr.name }) catch return Error.OutOfMemory;
+        ipw.print("  {s}", .{attr.msl_type}) catch return Error.OutOfMemory;
         if (i + 1 < n_attrs) {
-            sw.writeAll(",\n") catch return Error.OutOfMemory;
-        } else {
-            sw.writeAll(") {\n") catch return Error.OutOfMemory;
+            pw.writeAll(",\n") catch return Error.OutOfMemory;
+            ipw.writeAll(",\n") catch return Error.OutOfMemory;
         }
     }
 
-    sw.writeAll(desc.source) catch return Error.OutOfMemory;
-    sw.writeAll("\n}\n") catch return Error.OutOfMemory;
+    if (template_args.len > 0) {
+        // Emit a real C++ template kernel + explicit `[[host_name]]` instantiation so
+        // `if constexpr (sizeof(IN_T) == 2)` inside dependent branches discards untaken branches!
+        sw.writeAll("template <") catch return Error.OutOfMemory;
+        for (template_args, 0..) |ta, ti| {
+            if (ti > 0) sw.writeAll(", ") catch return Error.OutOfMemory;
+            switch (ta.value) {
+                .int => sw.print("int {s}", .{ta.name}) catch return Error.OutOfMemory,
+                .bool_ => sw.print("bool {s}", .{ta.name}) catch return Error.OutOfMemory,
+                .dtype => sw.print("typename {s}", .{ta.name}) catch return Error.OutOfMemory,
+            }
+        }
+        sw.print(">\n[[kernel]] void {s}_impl(\n", .{fn_name}) catch return Error.OutOfMemory;
+        sw.writeAll(params_aw.written()) catch return Error.OutOfMemory;
+        sw.writeAll(") {\n") catch return Error.OutOfMemory;
+        sw.writeAll(desc.source) catch return Error.OutOfMemory;
+        sw.writeAll("\n}\n") catch return Error.OutOfMemory;
+
+        sw.print("template [[host_name(\"{s}\")]] [[kernel]] void {s}_impl<", .{ fn_name, fn_name }) catch return Error.OutOfMemory;
+        for (template_args, 0..) |ta, ti| {
+            if (ti > 0) sw.writeAll(", ") catch return Error.OutOfMemory;
+            switch (ta.value) {
+                .int => |v| sw.print("{d}", .{v}) catch return Error.OutOfMemory,
+                .bool_ => |b| sw.writeAll(if (b) "true" else "false") catch return Error.OutOfMemory,
+                .dtype => |dt| sw.writeAll(dt.mslName()) catch return Error.OutOfMemory,
+            }
+        }
+        sw.writeAll(">(\n") catch return Error.OutOfMemory;
+        sw.writeAll(inst_params_aw.written()) catch return Error.OutOfMemory;
+        sw.writeAll(");\n") catch return Error.OutOfMemory;
+    } else {
+        sw.print("[[kernel]] void {s}(\n", .{fn_name}) catch return Error.OutOfMemory;
+        sw.writeAll(params_aw.written()) catch return Error.OutOfMemory;
+        sw.writeAll(") {\n") catch return Error.OutOfMemory;
+        sw.writeAll(desc.source) catch return Error.OutOfMemory;
+        sw.writeAll("\n}\n") catch return Error.OutOfMemory;
+    }
 
     const fn_name_z = allocator.dupeSentinel(u8, fn_name, 0) catch return Error.OutOfMemory;
     errdefer allocator.free(fn_name_z);

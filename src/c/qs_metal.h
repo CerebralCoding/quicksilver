@@ -39,6 +39,9 @@ QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info);
 
 QS_HIDDEN void* qs_queue_create(void* dev);
 QS_HIDDEN void qs_queue_release(void* queue);
+QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf);
+QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf);
+QS_HIDDEN void qs_queue_commit_residency(void* queue);
 
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length);
 QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t page_aligned_len);
@@ -67,6 +70,7 @@ QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t
 QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64_t value);
 
 QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb);
+QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb);
 QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso);
 QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index);
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index);

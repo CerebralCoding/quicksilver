@@ -254,6 +254,53 @@ kernel void qs_bf16_gemm_nn(
     }
 }
 
+// Fast vectorized N==1 BF16 GEMV (`Y[M, 1] = X[M, K] @ W[K, 1]`, e.g. MoE shared_gate).
+// 1 TG of 256 threads (8 simdgroups) per row m; vectorized uint4 loads (8 bf16/thread).
+kernel void qs_bf16_gemv_n1(
+    const device bfloat16_t* x [[buffer(0)]], // [M, K]
+    const device bfloat16_t* w [[buffer(1)]], // [K, 1]
+    device bfloat16_t* y       [[buffer(2)]], // [M, 1]
+    constant QsGemmParams& p   [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    const uint m = tgid;
+    if (m >= p.M) return;
+    const device bfloat16_t* x_row = x + size_t(m) * size_t(p.K);
+
+    threadgroup float sg_sums[8];
+    float acc = 0.0f;
+    const bool vec8 = ((p.K & 7u) == 0u) &&
+                      ((reinterpret_cast<ulong>(x_row) & 15ul) == 0ul) &&
+                      ((reinterpret_cast<ulong>(w) & 15ul) == 0ul);
+    if (vec8) {
+        for (uint k = tid * 8u; k < p.K; k += 2048u) {
+            const uint4 xu = *(const device uint4*)(x_row + k);
+            const uint4 wu = *(const device uint4*)(w + k);
+            const float4 x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+            const float4 x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+            const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
+            const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
+            float4 dp = x0 * w0;
+            dp = metal::fma(x1, w1, dp);
+            acc += (dp.x + dp.y) + (dp.z + dp.w);
+        }
+    } else {
+        for (uint k = tid; k < p.K; k += 256u) {
+            acc = metal::fma(float(x_row[k]), float(w[k]), acc);
+        }
+    }
+    const float sg = simd_sum(acc);
+    if (lane == 0u) sg_sums[sgi] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
+        y[m] = bfloat16_t(total);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Deterministic Row-Invariant Affine Q4-G64 GEMM (`qs_q4_g64_gemm_bf16`)
 //    Matches MLX `quantized_matmul(x, w_q, scales, biases, transpose=true, group_size=64, bits=4)`.
@@ -767,9 +814,8 @@ kernel void qs_elemwise_bcast_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 8. Deterministic Dense GQA SDPA (`qs_dense_sdpa_bf16`)
-//    Supports Q [B, HQ, SQ, D], K/V [B, HKV, SK, D] (D <= 256), causal or full.
-//    1 threadgroup (32 threads = 1 simdgroup) per (b, hq, sq).
+// 8. Deterministic Dense GQA SDPA (`qs_dense_sdpa_bf16` + Split-K `bfloat4`)
+//    Supports Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] (D <= 256, stride_d == 1).
 // ---------------------------------------------------------------------------
 struct QsSdpaParams {
     uint B;
@@ -781,7 +827,13 @@ struct QsSdpaParams {
     uint causal_offset; // if causal!=0, allow k <= causal_offset + sq
     uint is_causal;
     float scale;
-    uint _pad;
+    uint n_splits;      // number of K-splits (1..64)
+    ulong k_sb;         // K strides in elements (dim 0, 1, 2; dim 3 == 1)
+    ulong k_sh;
+    ulong k_ss;
+    ulong v_sb;         // V strides in elements (dim 0, 1, 2; dim 3 == 1)
+    ulong v_sh;
+    ulong v_ss;
 };
 
 kernel void qs_dense_sdpa_bf16(
@@ -805,11 +857,51 @@ kernel void qs_dense_sdpa_bf16(
         : p.SK;
 
     const device bfloat16_t* q_ptr = Q + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
-    const device bfloat16_t* k_base = K + ((size_t(b) * p.HKV + hkv) * p.SK * D);
-    const device bfloat16_t* v_base = V + ((size_t(b) * p.HKV + hkv) * p.SK * D);
+    const device bfloat16_t* k_base = K + (size_t(b) * size_t(p.k_sb) + size_t(hkv) * size_t(p.k_sh));
+    const device bfloat16_t* v_base = V + (size_t(b) * size_t(p.v_sb) + size_t(hkv) * size_t(p.v_sh));
     device bfloat16_t* o_ptr = O + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
 
-    // Up to 8 dims per lane -> supports D <= 256 completely in registers!
+    const float scale_log2 = p.scale * 1.4426950408889634f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    if (D == 256u) {
+        // Fast vectorized bfloat4 path: 32 lanes x 2 bfloat4 = 256 dims in 2x 8-byte loads!
+        const device bfloat4* q4 = (const device bfloat4*)q_ptr;
+        float4 q0 = float4(q4[lane]);
+        float4 q1 = float4(q4[lane + 32u]);
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        const size_t k_ss4 = size_t(p.k_ss) >> 2;
+        const size_t v_ss4 = size_t(p.v_ss) >> 2;
+        const device bfloat4* k4_base = (const device bfloat4*)k_base;
+        const device bfloat4* v4_base = (const device bfloat4*)v_base;
+
+        for (uint k = 0; k < max_k; ++k) {
+            const device bfloat4* k4 = k4_base + size_t(k) * k_ss4;
+            const device bfloat4* v4 = v4_base + size_t(k) * v_ss4;
+            float4 kv0 = float4(k4[lane]);
+            float4 kv1 = float4(k4[lane + 32u]);
+            float4 vv0 = float4(v4[lane]);
+            float4 vv1 = float4(v4[lane + 32u]);
+            float dot = metal::dot(q0, kv0) + metal::dot(q1, kv1);
+            dot = simd_sum(dot) * scale_log2;
+
+            const float m_new = metal::max(m_max, dot);
+            const float alpha = (k == 0u) ? 0.0f : metal::exp2(m_max - m_new);
+            const float w_k = metal::exp2(dot - m_new);
+            l_sum = l_sum * alpha + w_k;
+            acc0 = metal::fma(float4(w_k), vv0, acc0 * alpha);
+            acc1 = metal::fma(float4(w_k), vv1, acc1 * alpha);
+            m_max = m_new;
+        }
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        device bfloat4* o4 = (device bfloat4*)o_ptr;
+        o4[lane] = bfloat4(acc0 * inv_l);
+        o4[lane + 32u] = bfloat4(acc1 * inv_l);
+        return;
+    }
+
     float q_reg[8];
     float acc[8];
     const uint n_elem = (D + 31u) >> 5;
@@ -819,23 +911,20 @@ kernel void qs_dense_sdpa_bf16(
         acc[i] = 0.0f;
     }
 
-    float m_max = 0.0f;
-    float l_sum = 0.0f;
-
     for (uint k = 0; k < max_k; ++k) {
-        const device bfloat16_t* k_ptr = k_base + size_t(k) * D;
-        const device bfloat16_t* v_ptr = v_base + size_t(k) * D;
+        const device bfloat16_t* k_ptr = k_base + size_t(k) * size_t(p.k_ss);
+        const device bfloat16_t* v_ptr = v_base + size_t(k) * size_t(p.v_ss);
         float dot = 0.0f;
         for (uint i = 0; i < n_elem; ++i) {
             const uint d = i * 32u + lane;
             const float kv = (d < D) ? float(k_ptr[d]) : 0.0f;
             dot = metal::fma(q_reg[i], kv, dot);
         }
-        dot = simd_sum(dot) * p.scale;
+        dot = simd_sum(dot) * scale_log2;
 
-        const float m_new = (k == 0u) ? dot : metal::max(m_max, dot);
-        const float alpha = (k == 0u) ? 0.0f : metal::exp(m_max - m_new);
-        const float w_k = metal::exp(dot - m_new);
+        const float m_new = metal::max(m_max, dot);
+        const float alpha = (k == 0u) ? 0.0f : metal::exp2(m_max - m_new);
+        const float w_k = metal::exp2(dot - m_new);
         l_sum = l_sum * alpha + w_k;
         for (uint i = 0; i < n_elem; ++i) {
             const uint d = i * 32u + lane;
@@ -851,5 +940,199 @@ kernel void qs_dense_sdpa_bf16(
         if (d < D) {
             o_ptr[d] = bfloat16_t(acc[i] * inv_l);
         }
+    }
+}
+
+// Stage 1 of Split-K GQA Flash SDPA: grid = { n_splits, SQ, B * HQ }, tg = { 32, 1, 1 }.
+// Fills all 80 M5 Ultra GPU cores across K splits with coalesced bfloat4 loads!
+kernel void qs_dense_sdpa_splitk_bf16(
+    const device bfloat16_t* Q [[buffer(0)]],
+    const device bfloat16_t* K [[buffer(1)]],
+    const device bfloat16_t* V [[buffer(2)]],
+    device float* partial_m    [[buffer(3)]],
+    device float* partial_l    [[buffer(4)]],
+    device float* partial_o    [[buffer(5)]],
+    constant QsSdpaParams& p   [[buffer(6)]],
+    uint3 tgid                 [[threadgroup_position_in_grid]],
+    uint lane                  [[thread_index_in_simdgroup]]) {
+    const uint ns = tgid.x;
+    const uint sq = tgid.y;
+    const uint bh = tgid.z;
+    const uint b = bh / p.HQ;
+    const uint hq = bh - b * p.HQ;
+    if (ns >= p.n_splits || sq >= p.SQ || b >= p.B) return;
+
+    const uint gqa = p.HQ / p.HKV;
+    const uint hkv = hq / gqa;
+    const uint D = p.D;
+    const uint max_k = (p.is_causal != 0u)
+        ? uint(min(ulong(p.SK), ulong(p.causal_offset) + ulong(sq) + 1ul))
+        : p.SK;
+
+    const uint chunk = (p.SK + p.n_splits - 1u) / p.n_splits;
+    const uint k_beg = ns * chunk;
+    const uint k_end = min(k_beg + chunk, max_k);
+    const size_t slot = ((size_t(bh) * p.SQ + sq) * p.n_splits) + ns;
+
+    if (k_beg >= k_end) {
+        if (lane == 0u) {
+            partial_m[slot] = -INFINITY;
+            partial_l[slot] = 0.0f;
+        }
+        return;
+    }
+
+    const device bfloat16_t* q_ptr = Q + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
+    const device bfloat16_t* k_base = K + (size_t(b) * size_t(p.k_sb) + size_t(hkv) * size_t(p.k_sh));
+    const device bfloat16_t* v_base = V + (size_t(b) * size_t(p.v_sb) + size_t(hkv) * size_t(p.v_sh));
+    device float* po_ptr = partial_o + slot * D;
+
+    const float scale_log2 = p.scale * 1.4426950408889634f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    if (D == 256u) {
+        const device bfloat4* q4 = (const device bfloat4*)q_ptr;
+        float4 q0 = float4(q4[lane]);
+        float4 q1 = float4(q4[lane + 32u]);
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        const size_t k_ss4 = size_t(p.k_ss) >> 2;
+        const size_t v_ss4 = size_t(p.v_ss) >> 2;
+        const device bfloat4* k4_base = (const device bfloat4*)k_base;
+        const device bfloat4* v4_base = (const device bfloat4*)v_base;
+
+        for (uint k = k_beg; k < k_end; ++k) {
+            const device bfloat4* k4 = k4_base + size_t(k) * k_ss4;
+            const device bfloat4* v4 = v4_base + size_t(k) * v_ss4;
+            float4 kv0 = float4(k4[lane]);
+            float4 kv1 = float4(k4[lane + 32u]);
+            float4 vv0 = float4(v4[lane]);
+            float4 vv1 = float4(v4[lane + 32u]);
+            float dot = metal::dot(q0, kv0) + metal::dot(q1, kv1);
+            dot = simd_sum(dot) * scale_log2;
+
+            const float m_new = metal::max(m_max, dot);
+            const float alpha = (k == k_beg) ? 0.0f : metal::exp2(m_max - m_new);
+            const float w_k = metal::exp2(dot - m_new);
+            l_sum = l_sum * alpha + w_k;
+            acc0 = metal::fma(float4(w_k), vv0, acc0 * alpha);
+            acc1 = metal::fma(float4(w_k), vv1, acc1 * alpha);
+            m_max = m_new;
+        }
+        if (lane == 0u) {
+            partial_m[slot] = m_max;
+            partial_l[slot] = l_sum;
+        }
+        device float4* po4 = (device float4*)po_ptr;
+        po4[lane] = acc0;
+        po4[lane + 32u] = acc1;
+        return;
+    }
+
+    float q_reg[8];
+    float acc[8];
+    const uint n_elem = (D + 31u) >> 5;
+    for (uint i = 0; i < n_elem; ++i) {
+        const uint d = i * 32u + lane;
+        q_reg[i] = (d < D) ? float(q_ptr[d]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+    for (uint k = k_beg; k < k_end; ++k) {
+        const device bfloat16_t* k_ptr = k_base + size_t(k) * size_t(p.k_ss);
+        const device bfloat16_t* v_ptr = v_base + size_t(k) * size_t(p.v_ss);
+        float dot = 0.0f;
+        for (uint i = 0; i < n_elem; ++i) {
+            const uint d = i * 32u + lane;
+            const float kv = (d < D) ? float(k_ptr[d]) : 0.0f;
+            dot = metal::fma(q_reg[i], kv, dot);
+        }
+        dot = simd_sum(dot) * scale_log2;
+        const float m_new = metal::max(m_max, dot);
+        const float alpha = (k == k_beg) ? 0.0f : metal::exp2(m_max - m_new);
+        const float w_k = metal::exp2(dot - m_new);
+        l_sum = l_sum * alpha + w_k;
+        for (uint i = 0; i < n_elem; ++i) {
+            const uint d = i * 32u + lane;
+            const float vv = (d < D) ? float(v_ptr[d]) : 0.0f;
+            acc[i] = metal::fma(w_k, vv, acc[i] * alpha);
+        }
+        m_max = m_new;
+    }
+    if (lane == 0u) {
+        partial_m[slot] = m_max;
+        partial_l[slot] = l_sum;
+    }
+    for (uint i = 0; i < n_elem; ++i) {
+        const uint d = i * 32u + lane;
+        if (d < D) po_ptr[d] = acc[i];
+    }
+}
+
+// Stage 2 of Split-K GQA Flash SDPA: deterministic fixed-order LSE merge across 0..n_splits-1.
+// grid = { SQ, HQ, B }, tg = { 32, 1, 1 }.
+kernel void qs_dense_sdpa_merge_bf16(
+    const device float* partial_m [[buffer(0)]],
+    const device float* partial_l [[buffer(1)]],
+    const device float* partial_o [[buffer(2)]],
+    device bfloat16_t* O          [[buffer(3)]],
+    constant QsSdpaParams& p      [[buffer(4)]],
+    uint3 tgid                    [[threadgroup_position_in_grid]],
+    uint lane                     [[thread_index_in_simdgroup]]) {
+    const uint sq = tgid.x;
+    const uint hq = tgid.y;
+    const uint b = tgid.z;
+    if (sq >= p.SQ || hq >= p.HQ || b >= p.B) return;
+
+    const uint D = p.D;
+    const uint bh = b * p.HQ + hq;
+    const size_t base_slot = (size_t(bh) * p.SQ + sq) * p.n_splits;
+    device bfloat16_t* o_ptr = O + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
+
+    float m_tot = -INFINITY;
+    for (uint ns = 0; ns < p.n_splits; ++ns) {
+        const float l_s = partial_l[base_slot + ns];
+        if (l_s > 0.0f) m_tot = metal::max(m_tot, partial_m[base_slot + ns]);
+    }
+
+    if (D == 256u) {
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        float l_tot = 0.0f;
+        for (uint ns = 0; ns < p.n_splits; ++ns) {
+            const float l_s = partial_l[base_slot + ns];
+            if (l_s <= 0.0f) continue;
+            const float w = metal::exp2(partial_m[base_slot + ns] - m_tot);
+            l_tot += l_s * w;
+            const device float4* po4 = (const device float4*)(partial_o + (base_slot + ns) * D);
+            acc0 = metal::fma(float4(w), po4[lane], acc0);
+            acc1 = metal::fma(float4(w), po4[lane + 32u], acc1);
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        device bfloat4* o4 = (device bfloat4*)o_ptr;
+        o4[lane] = bfloat4(acc0 * inv_l);
+        o4[lane + 32u] = bfloat4(acc1 * inv_l);
+        return;
+    }
+
+    float acc[8];
+    const uint n_elem = (D + 31u) >> 5;
+    for (uint i = 0; i < n_elem; ++i) acc[i] = 0.0f;
+    float l_tot = 0.0f;
+    for (uint ns = 0; ns < p.n_splits; ++ns) {
+        const float l_s = partial_l[base_slot + ns];
+        if (l_s <= 0.0f) continue;
+        const float w = metal::exp2(partial_m[base_slot + ns] - m_tot);
+        l_tot += l_s * w;
+        const device float* po = partial_o + (base_slot + ns) * D;
+        for (uint i = 0; i < n_elem; ++i) {
+            const uint d = i * 32u + lane;
+            if (d < D) acc[i] = metal::fma(w, po[d], acc[i]);
+        }
+    }
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    for (uint i = 0; i < n_elem; ++i) {
+        const uint d = i * 32u + lane;
+        if (d < D) o_ptr[d] = bfloat16_t(acc[i] * inv_l);
     }
 }

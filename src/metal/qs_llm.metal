@@ -372,16 +372,21 @@ kernel void qs_llm_moe_route_topk_bf16(
     const device bfloat16_t* row = logits + size_t(tgid) * size_t(E);
 
     threadgroup float probs[512];
-    threadgroup float sel_scores[512];
+    threadgroup int sel_ids[16];
+
+    float mine[16];
+    const uint epl = (E + 31u) >> 5;
 
     if (p.use_sigmoid != 0u) {
-        for (uint e = lane; e < E; e += 32u) {
-            const float x = float(row[e]);
-            const float pr = qs_safe_sigmoid(x);
-            probs[e] = pr;
-            float sc = pr;
-            if (p.has_bias != 0u) sc += bias[e];
-            sel_scores[e] = sc;
+        for (uint i = 0; i < epl; ++i) {
+            const uint e = lane + (i << 5);
+            if (e < E) {
+                const float pr = qs_safe_sigmoid(float(row[e]));
+                probs[e] = pr;
+                mine[i] = (p.has_bias != 0u) ? (pr + bias[e]) : pr;
+            } else {
+                mine[i] = -3.402823466e+38f;
+            }
         }
     } else {
         // Numerically stable deterministic softmax.
@@ -397,49 +402,165 @@ kernel void qs_llm_moe_route_topk_bf16(
             local_sum += ex;
         }
         const float inv_sum = 1.0f / simd_sum(local_sum);
-        for (uint e = lane; e < E; e += 32u) {
-            const float pr = probs[e] * inv_sum;
-            probs[e] = pr;
-            float sc = pr;
-            if (p.has_bias != 0u) sc += bias[e];
-            sel_scores[e] = sc;
+        for (uint i = 0; i < epl; ++i) {
+            const uint e = lane + (i << 5);
+            if (e < E) {
+                const float pr = probs[e] * inv_sum;
+                probs[e] = pr;
+                mine[i] = (p.has_bias != 0u) ? (pr + bias[e]) : pr;
+            } else {
+                mine[i] = -3.402823466e+38f;
+            }
         }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Lane 0 performs strict deterministic Top-K selection (tie break by lowest expert index).
-    if (lane == 0u) {
-        int picked[16];
-        float picked_w[16];
-        uint used_bits[16];
-        for (uint w_i = 0; w_i < 16u; ++w_i) used_bits[w_i] = 0u;
-
-        float w_sum = 0.0f;
-        for (uint k = 0; k < p.K; ++k) {
-            int best_e = 0;
-            float best_s = 0.0f;
-            bool have = false;
-            for (uint e = 0; e < E; ++e) {
-                if ((used_bits[e >> 5] & (1u << (e & 31u))) != 0u) continue;
-                const float sc = sel_scores[e];
-                if (!have || sc > best_s) {
+    // Parallel simdgroup register Top-K (32 lanes in parallel, strict lowest-index tie break).
+    ushort used_mask = 0u;
+    for (uint k = 0; k < p.K; ++k) {
+        float best = -3.402823466e+38f;
+        uint bslot = 0xffffffffu;
+        bool have = false;
+        for (uint i = 0; i < epl; ++i) {
+            const uint e = lane + (i << 5);
+            if (e < E && ((used_mask & (1u << i)) == 0u)) {
+                if (!have || mine[i] > best) {
                     have = true;
-                    best_s = sc;
-                    best_e = int(e);
+                    best = mine[i];
+                    bslot = i;
                 }
             }
-            used_bits[uint(best_e) >> 5] |= (1u << (uint(best_e) & 31u));
-            picked[k] = best_e;
-            picked_w[k] = probs[best_e];
-            w_sum += probs[best_e];
         }
+        const float gmax = simd_max(have ? best : -3.402823466e+38f);
+        const uint cand = (have && best == gmax) ? (lane + (bslot << 5)) : 0xffffffffu;
+        const uint gidx = metal::min(simd_min(cand), E - 1u);
+        if ((gidx & 31u) == lane) {
+            used_mask |= ushort(1u << (gidx >> 5));
+        }
+        if (lane == 0u) {
+            sel_ids[k] = int(gidx);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float w = 0.0f;
+    int my_id = 0;
+    if (lane < p.K) {
+        my_id = sel_ids[lane];
+        w = probs[uint(my_id)];
+    }
+    float w_sum = 0.0f;
+    for (uint k = 0; k < p.K; ++k) {
+        w_sum += simd_shuffle(w, ushort(k));
+    }
+    if (lane < p.K) {
         const float scale = (p.renorm != 0u && w_sum > 0.0f) ? (p.route_scale / w_sum) : p.route_scale;
-        device int* id_dst = out_ids + size_t(tgid) * size_t(p.K);
-        device float* w_dst = out_weights + size_t(tgid) * size_t(p.K);
-        for (uint k = 0; k < p.K; ++k) {
-            id_dst[k] = picked[k];
-            w_dst[k] = picked_w[k] * scale;
+        out_ids[size_t(tgid) * size_t(p.K) + lane] = my_id;
+        out_weights[size_t(tgid) * size_t(p.K) + lane] = w * scale;
+    }
+}
+
+// 0-ULP MLX-matched BF16-output Softmax Top-K Router (parallel simdgroup register Top-K).
+kernel void qs_llm_moe_route_topk_bf16_out_bf16(
+    const device bfloat16_t* logits [[buffer(0)]],
+    const device float* bias        [[buffer(1)]],
+    device int* out_ids             [[buffer(2)]],
+    device bfloat16_t* out_weights  [[buffer(3)]],
+    constant QsMoeRouteParams& p    [[buffer(4)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    uint lane                       [[thread_index_in_simdgroup]]) {
+    if (tgid >= p.M) return;
+    const uint E = p.E;
+    const device bfloat16_t* row = logits + size_t(tgid) * size_t(E);
+
+    threadgroup float rk[512];
+    threadgroup int sel_ids[16];
+
+    float mine[16];
+    const uint epl = (E + 31u) >> 5;
+    for (uint i = 0; i < epl; ++i) {
+        const uint e = lane + (i << 5);
+        if (e < E) {
+            const float v = float(row[e]);
+            rk[e] = v;
+            mine[i] = (p.has_bias != 0u) ? (v + bias[e]) : v;
+        } else {
+            mine[i] = -3.402823466e+38f;
         }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Exact 4-wide virtual-thread softmax reduction tree matching MLX `softmax_single_row`.
+    const uint vt_tot = (E + 3u) >> 2;
+    const uint simds = (vt_tot + 31u) >> 5;
+    float lane_max = -3.402823466e+38f;
+    for (uint g = 0; g < simds; ++g) {
+        const uint vt = (g << 5) + lane;
+        float m = -3.402823466e+38f;
+        for (uint j = 0; j < 4u; ++j) {
+            const uint e = (vt << 2) + j;
+            if (e < E) m = metal::max(m, rk[e]);
+        }
+        const float mg = simd_max(m);
+        if (lane == g) lane_max = mg;
+    }
+    const float smax = simd_max(lane_max);
+
+    float lane_sum = 0.0f;
+    for (uint g = 0; g < simds; ++g) {
+        const uint vt = (g << 5) + lane;
+        float acc = 0.0f;
+        for (uint j = 0; j < 4u; ++j) {
+            const uint e = (vt << 2) + j;
+            acc += (e < E) ? metal::fast::exp(rk[e] - smax) : 0.0f;
+        }
+        const float pg = simd_sum(acc);
+        if (lane == g) lane_sum = pg;
+    }
+    const float snorm = 1.0f / simd_sum(lane_sum);
+
+    // Parallel simdgroup register Top-K selection (32 lanes, strict lowest-index tie break).
+    ushort used_mask = 0u;
+    for (uint k = 0; k < p.K; ++k) {
+        float best = -3.402823466e+38f;
+        uint bslot = 0xffffffffu;
+        bool have = false;
+        for (uint i = 0; i < epl; ++i) {
+            const uint e = lane + (i << 5);
+            if (e < E && ((used_mask & (1u << i)) == 0u)) {
+                if (!have || mine[i] > best) {
+                    have = true;
+                    best = mine[i];
+                    bslot = i;
+                }
+            }
+        }
+        const float gmax = simd_max(have ? best : -3.402823466e+38f);
+        const uint cand = (have && best == gmax) ? (lane + (bslot << 5)) : 0xffffffffu;
+        const uint gidx = metal::min(simd_min(cand), E - 1u);
+        if ((gidx & 31u) == lane) {
+            used_mask |= ushort(1u << (gidx >> 5));
+        }
+        if (lane == 0u) {
+            sel_ids[k] = int(gidx);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float w = 0.0f;
+    int my_id = 0;
+    if (lane < p.K) {
+        my_id = sel_ids[lane];
+        w = float(bfloat16_t(metal::fast::exp(rk[uint(my_id)] - smax) * snorm));
+    }
+    float tot = 0.0f;
+    for (uint k = 0; k < p.K; ++k) {
+        tot = float(bfloat16_t(simd_shuffle(w, ushort(k)) + tot));
+    }
+    if (lane < p.K) {
+        const float out_w = (p.renorm != 0u && tot > 0.0f) ? (w / float(bfloat16_t(tot))) * p.route_scale : (w * p.route_scale);
+        out_ids[size_t(tgid) * size_t(p.K) + lane] = my_id;
+        out_weights[size_t(tgid) * size_t(p.K) + lane] = bfloat16_t(out_w);
     }
 }
 

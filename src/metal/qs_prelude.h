@@ -91,8 +91,20 @@ inline T ceildiv(T N, U M) {
 
 inline float log1p(float x) {
     float xp1 = 1.0f + x;
+    if (xp1 == metal::numeric_limits<float>::infinity()) {
+        return metal::numeric_limits<float>::infinity();
+    }
     if (xp1 == 1.0f) return x;
     return x * (metal::log(xp1) / (xp1 - 1.0f));
+}
+
+inline bfloat16_t log1p(bfloat16_t x) {
+    float xp1 = 1.0f + static_cast<float>(x);
+    if (xp1 == metal::numeric_limits<float>::infinity()) {
+        return metal::numeric_limits<bfloat16_t>::infinity();
+    }
+    if (xp1 == 1.0f) return x;
+    return bfloat16_t(static_cast<float>(x) * (metal::log(xp1) / (xp1 - 1.0f)));
 }
 
 template <typename U>

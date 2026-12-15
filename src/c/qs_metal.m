@@ -7,6 +7,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <pthread.h>
 
 #include "qs_metal.h"
 
@@ -95,6 +96,13 @@ QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info) {
     }
 }
 
+typedef struct QsQueueState {
+    void* queue; // retained id<MTLCommandQueue>
+    void* rset;  // retained id<MTLResidencySet> (macOS 15+, NULL otherwise)
+    pthread_mutex_t mu;
+    int dirty;
+} QsQueueState;
+
 QS_HIDDEN void* qs_queue_create(void* dev) {
     if (dev == NULL) {
         set_err("qs_queue_create: null device");
@@ -107,16 +115,95 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
             set_err("newCommandQueue returned nil");
             return NULL;
         }
-        return (void*)CFBridgingRetain(q);
+        QsQueueState* st = (QsQueueState*)calloc(1, sizeof(QsQueueState));
+        if (st == NULL) {
+            set_err("qs_queue_create: OOM");
+            return NULL;
+        }
+        pthread_mutex_init(&st->mu, NULL);
+        st->queue = (void*)CFBridgingRetain(q);
+        st->rset = NULL;
+        st->dirty = 0;
+        if (@available(macOS 15, *)) {
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.initialCapacity = 2048;
+            NSError* rerr = nil;
+            id<MTLResidencySet> rs = [d newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (rs != nil) {
+                [rs requestResidency];
+                [q addResidencySet:rs];
+                st->rset = (void*)CFBridgingRetain(rs);
+            }
+        }
+        return (void*)st;
+    }
+}
+
+QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf) {
+    if (queue == NULL || buf == NULL) return;
+    QsQueueState* st = (QsQueueState*)queue;
+    if (st->rset == NULL) return;
+    if (@available(macOS 15, *)) {
+        pthread_mutex_lock(&st->mu);
+        @autoreleasepool {
+            id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)st->rset;
+            id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
+            [rs addAllocation:alloc];
+            st->dirty = 1;
+        }
+        pthread_mutex_unlock(&st->mu);
+    }
+}
+
+QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf) {
+    if (queue == NULL || buf == NULL) return;
+    QsQueueState* st = (QsQueueState*)queue;
+    if (st->rset == NULL) return;
+    if (@available(macOS 15, *)) {
+        pthread_mutex_lock(&st->mu);
+        @autoreleasepool {
+            id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)st->rset;
+            id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)buf;
+            [rs removeAllocation:alloc];
+            st->dirty = 1;
+        }
+        pthread_mutex_unlock(&st->mu);
+    }
+}
+
+QS_HIDDEN void qs_queue_commit_residency(void* queue) {
+    if (queue == NULL) return;
+    QsQueueState* st = (QsQueueState*)queue;
+    if (st->rset == NULL) return;
+    if (@available(macOS 15, *)) {
+        pthread_mutex_lock(&st->mu);
+        if (st->dirty) {
+            @autoreleasepool {
+                id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)st->rset;
+                [rs commit];
+                st->dirty = 0;
+            }
+        }
+        pthread_mutex_unlock(&st->mu);
     }
 }
 
 QS_HIDDEN void qs_queue_release(void* queue) {
     if (queue == NULL) return;
+    QsQueueState* st = (QsQueueState*)queue;
     @autoreleasepool {
-        id<MTLCommandQueue> q = (id<MTLCommandQueue>)CFBridgingRelease(queue);
+        id<MTLCommandQueue> q = (id<MTLCommandQueue>)CFBridgingRelease(st->queue);
+        if (st->rset != NULL) {
+            if (@available(macOS 15, *)) {
+                id<MTLResidencySet> rs = (id<MTLResidencySet>)CFBridgingRelease(st->rset);
+                [q removeResidencySet:rs];
+                [rs endResidency];
+            }
+        }
         (void)q;
     }
+    pthread_mutex_destroy(&st->mu);
+    free(st);
 }
 
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length) {
@@ -404,8 +491,9 @@ QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained) {
         set_err("qs_cmdbuf_begin: null queue");
         return NULL;
     }
+    QsQueueState* st = (QsQueueState*)queue;
     @autoreleasepool {
-        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)st->queue;
         id<MTLCommandBuffer> cb = unretained ? [q commandBufferWithUnretainedReferences] : [q commandBuffer];
         if (cb == nil) {
             set_err("commandBuffer allocation failed");
@@ -451,6 +539,22 @@ QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb) {
         id<MTLComputeCommandEncoder> enc = [b computeCommandEncoder];
         if (enc == nil) {
             set_err("computeCommandEncoder returned nil");
+            return NULL;
+        }
+        return (void*)CFBridgingRetain(enc);
+    }
+}
+
+QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb) {
+    if (cb == NULL) {
+        set_err("qs_cmdbuf_begin_compute_concurrent: null cb");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        id<MTLComputeCommandEncoder> enc = [b computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (enc == nil) {
+            set_err("computeCommandEncoderWithDispatchType:Concurrent returned nil");
             return NULL;
         }
         return (void*)CFBridgingRetain(enc);

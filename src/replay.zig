@@ -22,6 +22,7 @@ pub const BindingKind = enum(u8) {
 pub const SlotBinding = struct {
     slot: u8 = 0,
     kind: BindingKind = .buffer,
+    is_write: bool = true,
     mtl_buf: ?*anyopaque = null,
     offset_or_len: usize = 0,
     bytes_pool_off: u32 = 0,

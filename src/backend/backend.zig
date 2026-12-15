@@ -178,6 +178,7 @@ pub const VTable = struct {
     cmdWaitEvent: *const fn (cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void,
     cmdSignalEvent: *const fn (cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void,
     cmdBeginCompute: *const fn (cmd: *anyopaque) Error!*anyopaque,
+    cmdBeginComputeConcurrent: ?*const fn (cmd: *anyopaque) Error!*anyopaque = null,
     encSetKernel: *const fn (enc: *anyopaque, kernel: *anyopaque) void,
     encSetBuffer: *const fn (enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void,
     encSetBytes: *const fn (enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void,

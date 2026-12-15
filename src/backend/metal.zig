@@ -30,6 +30,9 @@ pub const c = struct {
 
     pub extern "c" fn qs_queue_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_queue_release(queue: ?*anyopaque) void;
+    pub extern "c" fn qs_queue_make_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
+    pub extern "c" fn qs_queue_evict_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
+    pub extern "c" fn qs_queue_commit_residency(queue: ?*anyopaque) void;
 
     pub extern "c" fn qs_buffer_alloc(dev: ?*anyopaque, length: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_wrap_nocopy(dev: ?*anyopaque, page_aligned_ptr: ?*anyopaque, page_aligned_len: usize) ?*anyopaque;
@@ -59,6 +62,7 @@ pub const c = struct {
     pub extern "c" fn qs_cmdbuf_signal_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
 
     pub extern "c" fn qs_cmdbuf_begin_compute(cb: ?*anyopaque) ?*anyopaque;
+    pub extern "c" fn qs_cmdbuf_begin_compute_concurrent(cb: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_encoder_set_pso(enc: ?*anyopaque, pso: ?*anyopaque) void;
     pub extern "c" fn qs_encoder_set_buffer(enc: ?*anyopaque, buf: ?*anyopaque, offset: usize, index: u32) void;
     pub extern "c" fn qs_encoder_set_bytes(enc: ?*anyopaque, bytes: *const anyopaque, length: usize, index: u32) void;
@@ -122,6 +126,24 @@ fn deviceRelease(dev: *anyopaque) void {
 
 fn streamCreate(dev: *anyopaque) Error!*anyopaque {
     return c.qs_queue_create(dev) orelse Error.QueueCreateFailed;
+}
+
+pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
+    if (comptime is_macos) {
+        c.qs_queue_make_resident(stream_raw, buf_raw);
+    }
+}
+
+pub fn evictBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
+    if (comptime is_macos) {
+        c.qs_queue_evict_resident(stream_raw, buf_raw);
+    }
+}
+
+pub fn commitResidency(stream_raw: *anyopaque) void {
+    if (comptime is_macos) {
+        c.qs_queue_commit_residency(stream_raw);
+    }
 }
 
 fn streamRelease(stream: *anyopaque) void {
@@ -234,6 +256,10 @@ fn cmdBeginCompute(cmd: *anyopaque) Error!*anyopaque {
     return c.qs_cmdbuf_begin_compute(cmd) orelse Error.EncoderBeginFailed;
 }
 
+fn cmdBeginComputeConcurrent(cmd: *anyopaque) Error!*anyopaque {
+    return c.qs_cmdbuf_begin_compute_concurrent(cmd) orelse Error.EncoderBeginFailed;
+}
+
 fn encSetKernel(enc: *anyopaque, kernel: *anyopaque) void {
     c.qs_encoder_set_pso(enc, kernel);
 }
@@ -313,6 +339,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .cmdWaitEvent = cmdWaitEvent,
     .cmdSignalEvent = cmdSignalEvent,
     .cmdBeginCompute = cmdBeginCompute,
+    .cmdBeginComputeConcurrent = cmdBeginComputeConcurrent,
     .encSetKernel = encSetKernel,
     .encSetBuffer = encSetBuffer,
     .encSetBytes = encSetBytes,

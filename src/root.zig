@@ -98,6 +98,33 @@ pub const Context = struct {
         return Arena.init(self.dev, capacity_bytes);
     }
 
+    pub fn makeBufferResident(self: *Context, buf_raw: *anyopaque) void {
+        if (self.dev.info.backend == .metal) {
+            backend.metal.makeBufferResident(self.queue.raw, buf_raw);
+        }
+    }
+
+    pub fn evictBufferResident(self: *Context, buf_raw: *anyopaque) void {
+        if (self.dev.info.backend == .metal) {
+            backend.metal.evictBufferResident(self.queue.raw, buf_raw);
+        }
+    }
+
+    pub fn commitResidency(self: *Context) void {
+        if (self.dev.info.backend == .metal) {
+            backend.metal.commitResidency(self.queue.raw);
+        }
+    }
+
+    pub fn invalidateExternalRange(self: *Context, ptr: *const anyopaque, nbytes: usize) void {
+        if (self.dev.info.backend == .metal) {
+            self.wraps.invalidateRangeWithCallback(ptr, nbytes, self.queue.raw, backend.metal.evictBufferResident);
+            backend.metal.commitResidency(self.queue.raw);
+        } else {
+            self.wraps.invalidateRange(ptr, nbytes);
+        }
+    }
+
     pub fn allocBuffer(self: *Context, length: usize) Error!Buffer {
         return Buffer.alloc(self.dev, length);
     }

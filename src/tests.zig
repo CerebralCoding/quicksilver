@@ -93,8 +93,8 @@ test "custom_kernel: MLX-compatible signature, shape_infos, attributes, and 31-s
     try std.testing.expect(std.mem.indexOf(u8, gen.source, "device bfloat16_t* y [[buffer(3)]]") != null);
     try std.testing.expect(std.mem.indexOf(u8, gen.source, "uint3 thread_position_in_grid [[thread_position_in_grid]]") != null);
     try std.testing.expect(std.mem.indexOf(u8, gen.source, "uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, gen.source, "constant constexpr int K_DIM = 64;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, gen.source, "using XT = bfloat16_t;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "template <int K_DIM, typename XT>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "<64, bfloat16_t>(") != null);
 }
 
 test "replay: command recording, inline bytes pool, and patch slot bounds" {

@@ -147,6 +147,21 @@ pub const WrapCache = struct {
         return .{ .base = base, .off = off, .len = end - base };
     }
 
+    pub fn lookupExternal(
+        self: *WrapCache,
+        data_ptr: *const anyopaque,
+        nbytes: usize,
+    ) ?WrappedView {
+        const bounds = computePageBounds(@intFromPtr(data_ptr), nbytes);
+        const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.get(key)) |existing| {
+            return .{ .mtl_buf = existing, .byte_offset = bounds.off };
+        }
+        return null;
+    }
+
     pub fn wrapExternal(
         self: *WrapCache,
         dev: device.Device,
@@ -217,7 +232,13 @@ pub const WrapCache = struct {
 
     /// Evict and release EVERY cached wrapper whose page span overlaps `[ptr, ptr + nbytes)`.
     /// Drains completely (no 64-entry cap) so multi-page dynamic KV pools never leave stale wrappers.
-    pub fn invalidateRange(self: *WrapCache, ptr: *const anyopaque, nbytes: usize) void {
+    pub fn invalidateRangeWithCallback(
+        self: *WrapCache,
+        ptr: *const anyopaque,
+        nbytes: usize,
+        evict_ctx: ?*anyopaque,
+        evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
+    ) void {
         const range_start = @intFromPtr(ptr);
         const range_end = range_start +| @max(nbytes, 1);
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -238,10 +259,17 @@ pub const WrapCache = struct {
             if (n_rem == 0) break;
             for (to_remove[0..n_rem]) |k| {
                 if (self.map.fetchRemove(k)) |kv| {
+                    if (evict_fn) |ef| {
+                        if (evict_ctx) |ec| ef(ec, kv.value);
+                    }
                     self.vt.bufferRelease(kv.value);
                 }
             }
         }
+    }
+
+    pub fn invalidateRange(self: *WrapCache, ptr: *const anyopaque, nbytes: usize) void {
+        self.invalidateRangeWithCallback(ptr, nbytes, null, null);
     }
 
     pub fn invalidatePtr(self: *WrapCache, ptr: *const anyopaque) void {

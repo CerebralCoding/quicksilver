@@ -30,7 +30,7 @@ fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = LLM_MSL,
-        .math_mode = .fast,
+        .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -136,9 +136,9 @@ pub fn rmsNormResidual(
     const params: QsRmsResParams = .{ .M = M, .H = H, .eps = eps, .has_weight = if (weight != null) 1 else 0 };
     const pso = try getLlmPso(dev, cache, "qs_llm_rmsnorm_residual_bf16");
     enc.setPipeline(pso);
-    try enc.setTensor(x, 0);
-    try enc.setTensor(residual, 1);
-    try enc.setTensor(weight orelse x, 2);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(residual, 1);
+    try enc.setTensorReadOnly(weight orelse x, 2);
     try enc.setTensor(x_out, 3);
     try enc.setTensor(normed, 4);
     try enc.setValue(QsRmsResParams, &params, 5);
@@ -167,7 +167,7 @@ pub fn fusedGateUp(
     const params: QsGateUpParams = .{ .M = M, .I = I, .mode = @intFromEnum(kind) };
     const pso = try getLlmPso(dev, cache, "qs_llm_fused_gate_up_bf16");
     enc.setPipeline(pso);
-    try enc.setTensor(gate_up, 0);
+    try enc.setTensorReadOnly(gate_up, 0);
     try enc.setTensor(out, 1);
     try enc.setValue(QsGateUpParams, &params, 2);
     try enc.dispatchThreads(.{ I, M, 1 }, .{ @min(I, 256), 1, 1 });
@@ -341,7 +341,7 @@ pub const MoeRouteConfig = struct {
     route_scale: f32 = 1.0,
 };
 
-/// Deterministic Fused MoE Router (`logits [M, E]` -> `out_ids [M, K] i32`, `out_weights [M, K] f32`).
+/// Deterministic Fused MoE Router (`logits [M, E]` -> `out_ids [M, K] i32`, `out_weights [M, K] f32|bf16`).
 pub fn moeRouteTopK(
     dev: Device,
     cache: *PipelineCache,
@@ -352,9 +352,12 @@ pub fn moeRouteTopK(
     out_weights: Tensor,
     cfg: MoeRouteConfig,
 ) Error!void {
-    if (logits.dtype != .bfloat16 or out_ids.dtype != .int32 or out_weights.dtype != .float32) {
+    if (logits.dtype != .bfloat16 or out_ids.dtype != .int32 or
+        (out_weights.dtype != .float32 and out_weights.dtype != .bfloat16))
+    {
         return Error.InvalidDType;
     }
+    if (out_weights.dtype == .bfloat16 and cfg.use_sigmoid) return Error.InvalidDType;
     if (logits.ndim != 2 or !logits.isRowContiguous() or !out_ids.isRowContiguous() or !out_weights.isRowContiguous()) {
         return Error.InvalidShape;
     }
@@ -379,10 +382,14 @@ pub fn moeRouteTopK(
         .renorm = if (cfg.renorm) 1 else 0,
         .route_scale = cfg.route_scale,
     };
-    const pso = try getLlmPso(dev, cache, "qs_llm_moe_route_topk_bf16");
+    const fn_name: [:0]const u8 = if (out_weights.dtype == .bfloat16)
+        "qs_llm_moe_route_topk_bf16_out_bf16"
+    else
+        "qs_llm_moe_route_topk_bf16";
+    const pso = try getLlmPso(dev, cache, fn_name);
     enc.setPipeline(pso);
-    try enc.setTensor(logits, 0);
-    try enc.setTensor(bias orelse logits, 1);
+    try enc.setTensorReadOnly(logits, 0);
+    try enc.setTensorReadOnly(bias orelse logits, 1);
     try enc.setTensor(out_ids, 2);
     try enc.setTensor(out_weights, 3);
     try enc.setValue(QsMoeRouteParams, &params, 4);
@@ -414,7 +421,7 @@ pub fn greedyArgmax(
     const params: QsArgmaxParams = .{ .B = B, .V = V };
     const pso = try getLlmPso(dev, cache, fn_name);
     enc.setPipeline(pso);
-    try enc.setTensor(logits, 0);
+    try enc.setTensorReadOnly(logits, 0);
     try enc.setTensor(out_ids, 1);
     try enc.setTensor(out_vals, 2);
     try enc.setValue(QsArgmaxParams, &params, 3);

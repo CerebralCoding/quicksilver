@@ -799,3 +799,79 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     const attn0 = qs.bf16ToF32(attn_out.hostSlice(u16).?[0]);
     try std.testing.expect(std.math.isFinite(attn0) and attn0 != 0.0);
 }
+
+test "gpu: denseSdpaSplitKBf16 parity vs denseSdpaBf16 + strided KV + 0-ULP repeat determinism" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const B: i32 = 1;
+    const HQ: i32 = 16;
+    const HKV: i32 = 2;
+    const SQ: i32 = 8;
+    const SK: i32 = 512;
+    const SK_CAP: i32 = 1024;
+    const D: i32 = 256;
+    const n_splits: u32 = 16;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const k_backing = try arena.allocTensor(&.{ B, HKV, SK_CAP, D }, .bfloat16);
+    const v_backing = try arena.allocTensor(&.{ B, HKV, SK_CAP, D }, .bfloat16);
+    const out_ref = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const out_sk1 = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const out_sk2 = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const pm = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const pl = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const po = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .float32);
+
+    // Deterministic synthetic Q/K/V data (non-trivial values across all heads and KV positions).
+    for (q.hostSlice(u16).?, 0..) |*x, i| {
+        const v: f32 = @sin(@as(f32, @floatFromInt(i % 257)) * 0.07) * 0.8;
+        x.* = qs.f32ToBf16(v);
+    }
+    for (k_backing.hostSlice(u16).?, 0..) |*x, i| {
+        const v: f32 = @cos(@as(f32, @floatFromInt(i % 311)) * 0.05) * 0.8;
+        x.* = qs.f32ToBf16(v);
+    }
+    for (v_backing.hostSlice(u16).?, 0..) |*x, i| {
+        const v: f32 = @sin(@as(f32, @floatFromInt(i % 197)) * 0.09) * 0.5;
+        x.* = qs.f32ToBf16(v);
+    }
+
+    // Strided K/V views slicing first SK=512 positions out of SK_CAP=1024 KV cache buffer!
+    var k_view = k_backing;
+    k_view.shape[2] = SK;
+    var v_view = v_backing;
+    v_view.shape[2] = SK;
+
+    for ([_]bool{ true, false }) |is_causal| {
+        const causal_off: u32 = if (is_causal) @intCast(SK - SQ) else 0;
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q, k_view, v_view, out_ref, scale, is_causal, causal_off);
+        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k_view, v_view, pm, pl, po, out_sk1, scale, is_causal, causal_off, n_splits);
+        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k_view, v_view, pm, pl, po, out_sk2, scale, is_causal, causal_off, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const ref_s = out_ref.hostSlice(u16).?;
+        const sk1_s = out_sk1.hostSlice(u16).?;
+        const sk2_s = out_sk2.hostSlice(u16).?;
+
+        // 1. Strict 0-ULP bit-for-bit repeat determinism between split-K runs!
+        try std.testing.expectEqualSlices(u16, sk1_s, sk2_s);
+
+        // 2. Parity against single-stage reference (`denseSdpaBf16`) within bf16 rounding tolerance.
+        var max_diff: f32 = 0.0;
+        for (ref_s, sk1_s) |rv, sv| {
+            const rf = qs.bf16ToF32(rv);
+            const sf = qs.bf16ToF32(sv);
+            try std.testing.expect(std.math.isFinite(sf));
+            const d = @abs(rf - sf);
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff <= 0.015);
+    }
+}
