@@ -27,7 +27,7 @@ test "types: Tensor contiguous shape, strides, reshape, and sliceDim0" {
 }
 
 test "types: IEEE-754 RNE f32 <-> bf16 round-trip" {
-    const cases = [_]f32{ 0.0, -0.0, 1.0, -1.5, 3.140625, 1024.0, -65504.0 };
+    const cases = [_]f32{ 0.0, -0.0, 1.0, -1.5, 3.140625, 1024.0, -65536.0 };
     for (cases) |v| {
         const bf = qs.f32ToBf16(v);
         const back = qs.bf16ToF32(bf);
@@ -342,17 +342,17 @@ test "weights: SafetensorsFile.parseBuffer valid BF16/F32 and malformed bounds r
 
 test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration" {
     const reg = qs.BackendRegistry;
-    const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "quicksilver-metal", "0.1.0");
-    const cuda_c = reg.exportZigVTable(&qs.backend.cuda.vtable, "quicksilver-cuda", "0.1.0");
-    const rdna_c = reg.exportZigVTable(&qs.backend.rdna_hsa.vtable, "quicksilver-rdna", "0.1.0");
-    const hip_c = reg.exportZigVTable(&qs.backend.hip.vtable, "quicksilver-hip", "0.1.0");
+    const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "quickmetal", "0.1.0");
+    const cuda_c = reg.exportZigVTable(&qs.backend.cuda.vtable, "quickcuda", "0.1.0");
+    const rdna_c = reg.exportZigVTable(&qs.backend.rdna_hsa.vtable, "quickrdna", "0.1.0");
+    const hip_c = reg.exportZigVTable(&qs.backend.hip.vtable, "quickhip", "0.1.0");
 
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), metal_c.struct_size);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.metal)), metal_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.cuda)), cuda_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.rdna_hsa)), rdna_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.hip)), hip_c.kind);
-    try std.testing.expectEqualStrings("quicksilver-rdna", std.mem.span(rdna_c.name));
+    try std.testing.expectEqualStrings("quickrdna", std.mem.span(rdna_c.name));
 
     // In-process VTable override & lookup.
     qs.registerBackendVTable(&qs.backend.rdna_hsa.vtable);

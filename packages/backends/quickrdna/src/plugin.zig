@@ -4,7 +4,7 @@
 const qs = @import("quicksilver");
 const reg = qs.BackendRegistry;
 
-const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.rdna_hsa.vtable, "quicksilver-rdna", "0.1.0");
+const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.rdna_hsa.vtable, "quickrdna", "0.1.0");
 
 pub export fn qs_backend_plugin_init(
     out_vt: *?*const reg.QsBackendVTable,

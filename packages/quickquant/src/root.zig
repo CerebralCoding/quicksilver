@@ -1,17 +1,28 @@
-//! `quick-quant` — Standalone Quantization, Repacking & Format Conversion Library for Quicksilver.
+//! `quickquant` — Complete Standalone LLM Quantization, Calibration, Binary I/O & Evaluation Suite
+//! for the Quicksilver Ecosystem (`quicksilver-ai/quicksilver`).
 //!
-//! Supports ALL 27 major LLM weight quantization formats with deterministic quantize/dequantize
-//! and universal any-to-any cross-format repacking (`repackRow`):
-//! - **Float & FP8**: `fp16`, `bf16`, `fp8_e4m3` (OCP E4M3FN / DeepSeek V3), `fp8_e5m2`
-//! - **OCP Microscaling & Blackwell**: `mxfp8_e4m3`, `mxfp6_e3m2`, `mxfp4`, `nvfp4`
-//! - **HINT / TurboNAX Hadamard**: `hint8_h256`, `hint4l_g16_h256`, `hint4m_g32_h256`
-//! - **MLX Affine**: `mlx_q8_g64`, `mlx_q6_g64`, `mlx_q4_g64`, `mlx_q4_g32`, `mlx_q3_g64`, `mlx_q2_g64`
-//! - **llama.cpp / GGUF**: `gguf_q8_0`, `gguf_q6_k`, `gguf_q5_k`, `gguf_q4_k`, `gguf_q4_0`, `gguf_q3_k`, `gguf_q2_k`
-//! - **AWQ / GPTQ, QLoRA NF4 & BitNet**: `awq_int4_g128`, `nf4_g64`, `bitnet_i2_s`
-//! - **Error Metrics & Per-Layer Bit-Budget Allocation**: `computeErrorMetrics`, `allocateBitBudget`
+//! Modules:
+//! - `formats`: All 27 major LLM weight quantization formats + universal any-to-any `repackRow`
+//! - `hadamard`: Exact orthonormal Fast Walsh-Hadamard Transform (`fwht`, `fwht256`)
+//! - `gguf`: Zero-copy `mmap` GGUF v2/v3 reader + aligned GGUF v3 binary writer
+//! - `safetensors_writer`: Deterministic Safetensors v1 streaming writer
+//! - `calibrate`: Running activation statistics & damped Hessian `H = X^T X` Cholesky inverse
+//! - `gptq`: Block-wise Optimal Brain Quantization (GPTQ) with `act_order` & HINT WHT support
+//! - `awq`: Activation-Aware Weight Quantization (AWQ) scale grid search & SmoothQuant migration
+//! - `metrics`: Exact `KLD(P || Q)`, symmetric `JSD`, top-1/top-5 agreement, and `Perplexity`
+//! - `recipes`: 9 built-in production mixed-precision recipes + glob matcher + JSON plan export
+//! - `bit_alloc`: Sensitivity-driven per-layer marginal-utility bit-budget allocator
+//! - `converter`: End-to-end Safetensors/GGUF model inspector, planner & converter
 
 pub const hadamard = @import("hadamard.zig");
 pub const formats = @import("formats.zig");
+pub const gguf = @import("gguf.zig");
+pub const safetensors_writer = @import("safetensors_writer.zig");
+pub const calibrate = @import("calibrate.zig");
+pub const gptq = @import("gptq.zig");
+pub const awq = @import("awq.zig");
+pub const metrics = @import("metrics.zig");
+pub const recipes = @import("recipes.zig");
 pub const bit_alloc = @import("bit_alloc.zig");
 pub const converter = @import("converter.zig");
 
@@ -93,6 +104,34 @@ pub const quantizeRow = formats.quantizeRow;
 pub const dequantizeRow = formats.dequantizeRow;
 pub const repackRow = formats.repackRow;
 pub const computeErrorMetrics = formats.computeErrorMetrics;
+
+pub const GgufFile = gguf.GgufFile;
+pub const GgufWriter = gguf.GgufWriter;
+pub const GgmlType = gguf.GgmlType;
+pub const SafetensorsWriter = safetensors_writer.SafetensorsWriter;
+
+pub const ActivationStats = calibrate.ActivationStats;
+pub const HessianAccumulator = calibrate.HessianAccumulator;
+pub const choleskyInverse = calibrate.choleskyInverse;
+pub const GptqConfig = gptq.GptqConfig;
+pub const GptqResult = gptq.GptqResult;
+pub const quantizeMatrixGptq = gptq.quantizeMatrixGptq;
+pub const AwqConfig = awq.AwqConfig;
+pub const AwqScaleResult = awq.AwqScaleResult;
+pub const searchAwqScales = awq.searchAwqScales;
+pub const computeSmoothQuantScales = awq.computeSmoothQuantScales;
+
+pub const LogitEvalSummary = metrics.LogitEvalSummary;
+pub const PplResult = metrics.PplResult;
+pub const evalLogitKld = metrics.evalLogitKld;
+pub const evalLogitKldBf16 = metrics.evalLogitKldBf16;
+pub const evalPerplexity = metrics.evalPerplexity;
+
+pub const QuantRecipe = recipes.QuantRecipe;
+pub const PlanEntry = recipes.PlanEntry;
+pub const builtinRecipe = recipes.builtinRecipe;
+pub const resolveTensorFormat = recipes.resolveTensorFormat;
+pub const serializePlanJson = recipes.serializePlanJson;
 
 pub const LayerSensitivity = bit_alloc.LayerSensitivity;
 pub const BitChoice = bit_alloc.BitChoice;

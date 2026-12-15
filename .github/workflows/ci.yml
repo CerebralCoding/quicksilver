@@ -38,18 +38,20 @@ jobs:
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
           nm -gU zig-out/lib/libquicksilver.dylib | grep -E "(_qs_ext_|_mlx_)" | head -n 40
 
-      - name: Build Quickpack (`qpk`) & Quick-Quant (`qquant`) CLIs
+      - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
         run: |
           zig build qpk -Doptimize=ReleaseFast
           ./zig-out/bin/qpk --version
           zig build qquant -Doptimize=ReleaseFast
+          ./zig-out/bin/qquant --version
           ./zig-out/bin/qquant formats
+          ./zig-out/bin/qquant recipes
           ./zig-out/bin/qquant bench
 
-      - name: Build all 4 modular GPU backend extensions (`metal`, `cuda`, `rdna`, `hip`)
+      - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna`, `quickhip`)
         run: |
           zig build backends -Doptimize=ReleaseFast
-          for lib in zig-out/lib/libquicksilver_backend_*.dylib; do
+          for lib in zig-out/lib/libquickmetal.dylib zig-out/lib/libquickcuda.dylib zig-out/lib/libquickrdna.dylib zig-out/lib/libquickhip.dylib; do
             echo "=== $lib ==="
             nm -gU "$lib" | grep qs_backend_plugin_init
           done

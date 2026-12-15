@@ -1,7 +1,7 @@
 //! Headless unit tests for `quick-draft` (SpecTree, tree-attention masks, greedy & speculative verify).
 
 const std = @import("std");
-const qd = @import("quick_draft");
+const qd = @import("quickdraft");
 
 test "quick-draft: branching SpecTree ancestor mask, positions, and greedy/speculative verify" {
     // Build branching tree:

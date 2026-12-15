@@ -529,12 +529,12 @@ pub fn parseShorthandSpec(
         {
             return error.InvalidSpec;
         }
-        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quicksilver-{s}", .{bname});
+        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quick{s}", .{bname});
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
         dep.rev = try a.dupe(u8, rev);
-        dep.build_cmd = try std.fmt.allocPrint(a, "zig build backend-{s} -Doptimize=ReleaseFast", .{bname});
+        dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }

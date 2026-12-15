@@ -1,7 +1,7 @@
 //! Headless unit tests for `quick-batch` (RadixPrefixCache, BatchScheduler).
 
 const std = @import("std");
-const qb = @import("quick_batch");
+const qb = @import("quickbatch");
 
 test "quick-batch.radix_cache: prefix sharing, pinning, and deterministic LRU eviction" {
     var cache = try qb.RadixPrefixCache.init(std.testing.allocator, 4);

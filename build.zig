@@ -59,32 +59,32 @@ pub fn build(b: *std.Build) void {
     });
     attachMetal(b, qs_mod, target);
 
-    // Companion serving packages: `quick-draft` (tree drafting/speculative verify) and
-    // `quick-batch` (continuous batching + radix prefix KV cache).
-    const qd_mod = b.addModule("quick_draft", .{
-        .root_source_file = b.path("packages/quick-draft/src/root.zig"),
+    // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
+    // `quickbatch` (continuous batching + radix prefix KV cache), and `quickquant` (27-format quant suite).
+    const qd_mod = b.addModule("quickdraft", .{
+        .root_source_file = b.path("packages/quickdraft/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
-    const qb_mod = b.addModule("quick_batch", .{
-        .root_source_file = b.path("packages/quick-batch/src/root.zig"),
+    const qb_mod = b.addModule("quickbatch", .{
+        .root_source_file = b.path("packages/quickbatch/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
-    const qq_mod = b.addModule("quick_quant", .{
-        .root_source_file = b.path("packages/quick-quant/src/root.zig"),
+    const qq_mod = b.addModule("quickquant", .{
+        .root_source_file = b.path("packages/quickquant/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
 
-    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quick-draft + quick-batch + quickpack.
-    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quick-draft, quick-batch, and quickpack");
+    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickquant + quickpack.
+    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickquant, and quickpack");
     const cpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -99,43 +99,43 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(cpu_tests).step);
 
     const qd_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quick-draft/src/tests.zig"),
+        .root_source_file = b.path("packages/quickdraft/src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quick_draft", .module = qd_mod }},
+        .imports = &.{.{ .name = "quickdraft", .module = qd_mod }},
     });
     const qd_tests = b.addTest(.{
-        .name = "quick-draft-test",
+        .name = "quickdraft-test",
         .root_module = qd_test_mod,
     });
     test_step.dependOn(&b.addRunArtifact(qd_tests).step);
 
     const qb_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quick-batch/src/tests.zig"),
+        .root_source_file = b.path("packages/quickbatch/src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quick_batch", .module = qb_mod }},
+        .imports = &.{.{ .name = "quickbatch", .module = qb_mod }},
     });
     const qb_tests = b.addTest(.{
-        .name = "quick-batch-test",
+        .name = "quickbatch-test",
         .root_module = qb_test_mod,
     });
     test_step.dependOn(&b.addRunArtifact(qb_tests).step);
 
     const qq_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quick-quant/src/tests.zig"),
+        .root_source_file = b.path("packages/quickquant/src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "quick_quant", .module = qq_mod },
+            .{ .name = "quickquant", .module = qq_mod },
         },
     });
     const qq_tests = b.addTest(.{
-        .name = "quick-quant-test",
+        .name = "quickquant-test",
         .root_module = qq_test_mod,
     });
     test_step.dependOn(&b.addRunArtifact(qq_tests).step);
@@ -208,28 +208,28 @@ pub fn build(b: *std.Build) void {
     const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
     qpk_step.dependOn(&b.addInstallArtifact(qpk_exe, .{}).step);
 
-    // Quick-Quant (`qquant`) CLI binary (`zig build qquant` -> `zig-out/bin/qquant`).
+    // Quickquant (`qquant`) CLI binary (`zig build qquant` -> `zig-out/bin/qquant`).
     const qquant_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quick-quant/src/main.zig"),
+        .root_source_file = b.path("packages/quickquant/src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "quick_quant", .module = qq_mod },
+            .{ .name = "quickquant", .module = qq_mod },
         },
     });
     const qquant_exe = b.addExecutable(.{
         .name = "qquant",
         .root_module = qquant_mod,
     });
-    const qquant_step = b.step("qquant", "Build the Quick-Quant (`qquant`) quantization & conversion CLI");
+    const qquant_step = b.step("qquant", "Build the Quickquant (`qquant`) quantization & conversion CLI");
     qquant_step.dependOn(&b.addInstallArtifact(qquant_exe, .{}).step);
 
-    // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build backend-<metal|cuda|rdna|hip>`).
-    // Each builds a standalone shared library (`libquicksilver_backend_<name>.{dylib,so}`) installed by `qpk`
+    // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna|hip>`).
+    // Each builds a standalone shared library (`libquick<name>.{dylib,so}`) installed by `qpk`
     // into `.quickpack/backends/` and dynamically discovered via `QUICKSILVER_BACKEND_PATH`.
-    const backends_step = b.step("backends", "Build all 4 modular GPU backend extensions (metal, cuda, rdna, hip)");
+    const backends_step = b.step("backends", "Build all 4 modular GPU backend extensions (quickmetal, quickcuda, quickrdna, quickhip)");
     const backend_specs = [_]struct {
         cli: []const u8,
         lib_name: []const u8,
@@ -237,28 +237,28 @@ pub fn build(b: *std.Build) void {
         desc: []const u8,
     }{
         .{
-            .cli = "backend-metal",
-            .lib_name = "quicksilver_backend_metal",
-            .src = "packages/backends/quicksilver-metal/src/plugin.zig",
-            .desc = "Build the standalone Apple Metal + NAX backend extension",
+            .cli = "quickmetal",
+            .lib_name = "quickmetal",
+            .src = "packages/backends/quickmetal/src/plugin.zig",
+            .desc = "Build the standalone Apple Metal + NAX backend extension (libquickmetal)",
         },
         .{
-            .cli = "backend-cuda",
-            .lib_name = "quicksilver_backend_cuda",
-            .src = "packages/backends/quicksilver-cuda/src/plugin.zig",
-            .desc = "Build the standalone NVIDIA CUDA backend extension",
+            .cli = "quickcuda",
+            .lib_name = "quickcuda",
+            .src = "packages/backends/quickcuda/src/plugin.zig",
+            .desc = "Build the standalone NVIDIA CUDA backend extension (libquickcuda)",
         },
         .{
-            .cli = "backend-rdna",
-            .lib_name = "quicksilver_backend_rdna",
-            .src = "packages/backends/quicksilver-rdna/src/plugin.zig",
-            .desc = "Build the standalone Direct AMD RDNA HSA-AQL backend extension",
+            .cli = "quickrdna",
+            .lib_name = "quickrdna",
+            .src = "packages/backends/quickrdna/src/plugin.zig",
+            .desc = "Build the standalone Direct AMD RDNA HSA-AQL backend extension (libquickrdna)",
         },
         .{
-            .cli = "backend-hip",
-            .lib_name = "quicksilver_backend_hip",
-            .src = "packages/backends/quicksilver-hip/src/plugin.zig",
-            .desc = "Build the standalone AMD ROCm/HIP backend extension",
+            .cli = "quickhip",
+            .lib_name = "quickhip",
+            .src = "packages/backends/quickhip/src/plugin.zig",
+            .desc = "Build the standalone AMD ROCm/HIP backend extension (libquickhip)",
         },
     };
     for (backend_specs) |spec| {

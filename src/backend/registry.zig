@@ -608,7 +608,9 @@ fn scanBackendDir(dir_path: []const u8) usize {
     while (std.c.readdir(dir)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
         if (!std.mem.endsWith(u8, name, suffix)) continue;
-        if (std.mem.indexOf(u8, name, "quicksilver_backend_") == null) continue;
+        const is_backend_lib = std.mem.startsWith(u8, name, "libquick") or
+            std.mem.indexOf(u8, name, "quicksilver_backend_") != null;
+        if (!is_backend_lib) continue;
         if (dir_path.len + 1 + name.len >= path_buf.len) continue;
         @memcpy(path_buf[0..dir_path.len], dir_path);
         path_buf[dir_path.len] = '/';

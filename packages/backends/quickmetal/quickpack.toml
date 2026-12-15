@@ -1,5 +1,5 @@
 [package]
-name = "quicksilver-metal"
+name = "quickmetal"
 version = "0.1.0"
 description = "Apple Metal 3.2 / 4.0 NAX MPP GPU Backend Extension for Quicksilver"
 
@@ -8,4 +8,4 @@ quicksilver = "main"
 repo = "https://github.com/quicksilver-ai/quicksilver"
 
 [scripts]
-build = "zig build backend-metal -Doptimize=ReleaseFast"
+build = "zig build quickmetal -Doptimize=ReleaseFast"

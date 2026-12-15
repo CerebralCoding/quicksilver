@@ -4,7 +4,7 @@
 const qs = @import("quicksilver");
 const reg = qs.BackendRegistry;
 
-const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.cuda.vtable, "quicksilver-cuda", "0.1.0");
+const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.cuda.vtable, "quickcuda", "0.1.0");
 
 pub export fn qs_backend_plugin_init(
     out_vt: *?*const reg.QsBackendVTable,
