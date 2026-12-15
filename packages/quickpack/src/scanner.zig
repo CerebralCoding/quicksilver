@@ -338,7 +338,7 @@ fn matchesPipeToShell(line: []const u8) bool {
             if (startsWithIgnoreCase(rem, sh)) {
                 if (rem.len == sh.len) return true;
                 const next = rem[sh.len];
-                if (isIdentChar(next) or next == ',' or next == '.' or next == ':') continue;
+                if (isIdentChar(next) or next == ',' or next == '.' or next == ':' or next == '[' or next == '(' or next == '=') continue;
                 // Ignore Zig payload captures like `for (shapes) |sh| {` where `|sh|` has no piped command.
                 if (next == '|') {
                     const after_bar = rem[sh.len + 1 ..];
