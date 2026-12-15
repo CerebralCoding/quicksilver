@@ -23,6 +23,78 @@ inline bfloat16_t uint16_to_bfloat16(const uint16_t x) {
     return as_type<bfloat16_t>(x);
 }
 
+// Public-MSL `bfloat16_t` math & SIMD overloads (matching MLX `bf16_math.h` semantics
+// so `metal::abs(bf)`, `metal::exp(bf)`, `simd_sum(bf)`, etc. are unambiguous in MSL 3.2/4.1).
+namespace metal {
+METAL_FUNC bfloat16_t abs(bfloat16_t x) { return static_cast<bfloat16_t>(metal::fabs(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t fabs(bfloat16_t x) { return static_cast<bfloat16_t>(metal::fabs(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t exp(bfloat16_t x) { return static_cast<bfloat16_t>(metal::exp(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t exp2(bfloat16_t x) { return static_cast<bfloat16_t>(metal::exp2(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t log(bfloat16_t x) { return static_cast<bfloat16_t>(metal::log(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t log2(bfloat16_t x) { return static_cast<bfloat16_t>(metal::log2(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t log10(bfloat16_t x) { return static_cast<bfloat16_t>(metal::log10(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t sqrt(bfloat16_t x) { return static_cast<bfloat16_t>(metal::sqrt(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t rsqrt(bfloat16_t x) { return static_cast<bfloat16_t>(metal::rsqrt(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t sin(bfloat16_t x) { return static_cast<bfloat16_t>(metal::sin(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t cos(bfloat16_t x) { return static_cast<bfloat16_t>(metal::cos(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t tan(bfloat16_t x) { return static_cast<bfloat16_t>(metal::tan(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t tanh(bfloat16_t x) { return static_cast<bfloat16_t>(metal::tanh(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t ceil(bfloat16_t x) { return static_cast<bfloat16_t>(metal::ceil(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t floor(bfloat16_t x) { return static_cast<bfloat16_t>(metal::floor(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t round(bfloat16_t x) { return static_cast<bfloat16_t>(metal::round(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t trunc(bfloat16_t x) { return static_cast<bfloat16_t>(metal::trunc(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t fma(bfloat16_t a, bfloat16_t b, bfloat16_t c) {
+    return static_cast<bfloat16_t>(metal::fma(static_cast<float>(a), static_cast<float>(b), static_cast<float>(c)));
+}
+METAL_FUNC bfloat16_t pow(bfloat16_t a, bfloat16_t b) {
+    return static_cast<bfloat16_t>(metal::pow(static_cast<float>(a), static_cast<float>(b)));
+}
+METAL_FUNC bfloat16_t min(bfloat16_t a, bfloat16_t b) {
+    return static_cast<bfloat16_t>(metal::fmin(static_cast<float>(a), static_cast<float>(b)));
+}
+METAL_FUNC bfloat16_t max(bfloat16_t a, bfloat16_t b) {
+    return static_cast<bfloat16_t>(metal::fmax(static_cast<float>(a), static_cast<float>(b)));
+}
+METAL_FUNC bfloat16_t fmin(bfloat16_t a, bfloat16_t b) {
+    return static_cast<bfloat16_t>(metal::fmin(static_cast<float>(a), static_cast<float>(b)));
+}
+METAL_FUNC bfloat16_t fmax(bfloat16_t a, bfloat16_t b) {
+    return static_cast<bfloat16_t>(metal::fmax(static_cast<float>(a), static_cast<float>(b)));
+}
+METAL_FUNC bfloat16_t simd_sum(bfloat16_t x) {
+    return static_cast<bfloat16_t>(metal::simd_sum(static_cast<float>(x)));
+}
+METAL_FUNC bfloat16_t simd_max(bfloat16_t x) {
+    return static_cast<bfloat16_t>(metal::simd_max(static_cast<float>(x)));
+}
+METAL_FUNC bfloat16_t simd_min(bfloat16_t x) {
+    return static_cast<bfloat16_t>(metal::simd_min(static_cast<float>(x)));
+}
+METAL_FUNC bfloat16_t simd_shuffle_xor(bfloat16_t x, uint16_t mask) {
+    return uint16_to_bfloat16(metal::simd_shuffle_xor(bfloat16_to_uint16(x), mask));
+}
+METAL_FUNC bfloat16_t simd_shuffle_down(bfloat16_t x, uint16_t delta) {
+    return uint16_to_bfloat16(metal::simd_shuffle_down(bfloat16_to_uint16(x), delta));
+}
+METAL_FUNC bfloat16_t simd_shuffle_up(bfloat16_t x, uint16_t delta) {
+    return uint16_to_bfloat16(metal::simd_shuffle_up(bfloat16_to_uint16(x), delta));
+}
+METAL_FUNC bfloat16_t simd_shuffle(bfloat16_t x, uint16_t lane) {
+    return uint16_to_bfloat16(metal::simd_shuffle(bfloat16_to_uint16(x), lane));
+}
+} // namespace metal
+
+template <typename T, typename U>
+inline T ceildiv(T N, U M) {
+    return (N + M - 1) / M;
+}
+
+inline float log1p(float x) {
+    float xp1 = 1.0f + x;
+    if (xp1 == 1.0f) return x;
+    return x * (metal::log(xp1) / (xp1 - 1.0f));
+}
+
 template <typename U>
 struct WorkPerThread {
     static_assert(sizeof(U) <= 8, "Type too large");
