@@ -1,0 +1,541 @@
+// Quicksilver Foundation Compute Kernels (100% deterministic, zero float atomics).
+// Replaces all remaining stock MLX compute ops across DFlash2, 40L Trunk Decode, and Prefill.
+#include <metal_stdlib>
+#include <metal_math>
+
+using namespace metal;
+
+typedef bfloat bfloat16_t;
+typedef half float16_t;
+
+// ---------------------------------------------------------------------------
+// 1. Embedding Lookup (`qs_embed_take_bf16`) & Fused Tile (`qs_embed_take_tile_bf16`)
+// ---------------------------------------------------------------------------
+struct QsEmbedParams {
+    uint M;
+    uint H;
+    uint V;
+    uint tile_copies; // 1 for plain take, hc_count (4) for fused Seg-0 take+tile
+};
+
+kernel void qs_embed_take_bf16(
+    const device bfloat16_t* table [[buffer(0)]],
+    const device int* ids          [[buffer(1)]],
+    device bfloat16_t* out         [[buffer(2)]],
+    constant QsEmbedParams& p      [[buffer(3)]],
+    uint2 gid                      [[thread_position_in_grid]]) {
+    const uint m = gid.y;
+    const uint h8 = gid.x;
+    if (m >= p.M) return;
+    int id = ids[m];
+    if (id < 0) id += int(p.V);
+    const uint uid = (id >= 0 && uint(id) < p.V) ? uint(id) : 0u;
+
+    const uint h_base = h8 * 8u;
+    if (h_base >= p.H) return;
+
+    const device bfloat16_t* src = table + size_t(uid) * size_t(p.H) + h_base;
+    const uint copies = p.tile_copies;
+    if (h_base + 8u <= p.H && (p.H & 7u) == 0u) {
+        const uint4 v = *(const device uint4*)src;
+        for (uint c = 0; c < copies; ++c) {
+            device bfloat16_t* dst = out + (size_t(m) * size_t(copies) + size_t(c)) * size_t(p.H) + h_base;
+            *(device uint4*)dst = v;
+        }
+    } else {
+        for (uint k = 0; k < 8u && h_base + k < p.H; ++k) {
+            const bfloat16_t val = src[k];
+            for (uint c = 0; c < copies; ++c) {
+                out[(size_t(m) * size_t(copies) + size_t(c)) * size_t(p.H) + h_base + k] = val;
+            }
+        }
+    }
+}
+
+kernel void qs_embed_take_f32(
+    const device float* table  [[buffer(0)]],
+    const device int* ids      [[buffer(1)]],
+    device float* out          [[buffer(2)]],
+    constant QsEmbedParams& p  [[buffer(3)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    const uint m = gid.y;
+    const uint h = gid.x;
+    if (m >= p.M || h >= p.H) return;
+    int id = ids[m];
+    if (id < 0) id += int(p.V);
+    const uint uid = (id >= 0 && uint(id) < p.V) ? uint(id) : 0u;
+    const float val = table[size_t(uid) * size_t(p.H) + h];
+    for (uint c = 0; c < p.tile_copies; ++c) {
+        out[(size_t(m) * size_t(p.tile_copies) + size_t(c)) * size_t(p.H) + h] = val;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic RMSNorm (`qs_rms_norm_bf16`, `qs_rms_norm_f32`)
+//    1 threadgroup (256 threads = 8 simdgroups) per row m.
+//    Deterministic ascending thread order + simd_sum + 8-slot TG reduction.
+// ---------------------------------------------------------------------------
+struct QsRmsNormParams {
+    uint M;
+    uint H;
+    float eps;
+    uint has_weight;
+};
+
+kernel void qs_rms_norm_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device bfloat16_t* w [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= p.M) return;
+    const device bfloat16_t* x_row = x + size_t(tgid) * size_t(p.H);
+    device bfloat16_t* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float sg_sums[8];
+    float sum_sq = 0.0f;
+    for (uint h = tid; h < p.H; h += 256u) {
+        const float v = float(x_row[h]);
+        sum_sq = metal::fma(v, v, sum_sq);
+    }
+    const float sg = simd_sum(sum_sq);
+    if (lane == 0u) sg_sums[sgi] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = 0.0f;
+    if (tid == 0u) {
+        for (uint s = 0; s < 8u; ++s) total += sg_sums[s];
+        sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sums[0];
+
+    if (p.has_weight != 0u) {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = bfloat16_t(float(x_row[h]) * inv_rms * float(w[h]));
+        }
+    } else {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = bfloat16_t(float(x_row[h]) * inv_rms);
+        }
+    }
+}
+
+kernel void qs_rms_norm_f32(
+    const device float* x      [[buffer(0)]],
+    const device float* w      [[buffer(1)]],
+    device float* out          [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= p.M) return;
+    const device float* x_row = x + size_t(tgid) * size_t(p.H);
+    device float* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float sg_sums[8];
+    float sum_sq = 0.0f;
+    for (uint h = tid; h < p.H; h += 256u) {
+        const float v = x_row[h];
+        sum_sq = metal::fma(v, v, sum_sq);
+    }
+    const float sg = simd_sum(sum_sq);
+    if (lane == 0u) sg_sums[sgi] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint s = 0; s < 8u; ++s) total += sg_sums[s];
+        sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sums[0];
+
+    if (p.has_weight != 0u) {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = x_row[h] * inv_rms * w[h];
+        }
+    } else {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = x_row[h] * inv_rms;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Deterministic BF16 GEMV/GEMM (`qs_bf16_gemm_nt`, `qs_bf16_gemm_nn`)
+//    Row-invariant across M: each threadgroup computes (m, BN=8 columns).
+//    Grid: (M, ceil(N / 8), 1) threadgroups, TG: (64, 1, 1) (2 simdgroups, 4 rows/sg, 8 lanes/row).
+// ---------------------------------------------------------------------------
+struct QsGemmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint _pad;
+};
+
+kernel void qs_bf16_gemm_nt(
+    const device bfloat16_t* x [[buffer(0)]], // [M, K]
+    const device bfloat16_t* w [[buffer(1)]], // [N, K]
+    device bfloat16_t* y       [[buffer(2)]], // [M, N]
+    constant QsGemmParams& p   [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]]) {
+    const uint m = tgid.x;
+    const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
+    const uint lk = lane & 7u;
+    if (m >= p.M || n >= p.N) return;
+
+    const device bfloat16_t* x_row = x + size_t(m) * size_t(p.K);
+    const device bfloat16_t* w_row = w + size_t(n) * size_t(p.K);
+
+    float acc = 0.0f;
+    const bool vec8 = ((p.K & 63u) == 0u) &&
+                      ((reinterpret_cast<ulong>(x_row) & 15ul) == 0ul) &&
+                      ((reinterpret_cast<ulong>(w_row) & 15ul) == 0ul);
+    if (vec8) {
+        for (uint kb = 0; kb < p.K; kb += 64u) {
+            const uint k = kb + lk * 8u;
+            const uint4 xu = *(const device uint4*)(x_row + k);
+            const uint4 wu = *(const device uint4*)(w_row + k);
+            const float4 x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+            const float4 x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+            const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
+            const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
+            float4 dp = x0 * w0;
+            dp = metal::fma(x1, w1, dp);
+            acc += (dp.x + dp.y) + (dp.z + dp.w);
+        }
+    } else {
+        for (uint k = lk; k < p.K; k += 8u) {
+            acc = metal::fma(float(x_row[k]), float(w_row[k]), acc);
+        }
+    }
+    // Deterministic 8-lane butterfly reduction.
+    acc += simd_shuffle_xor(acc, 4);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 1);
+    if (lk == 0u) {
+        y[size_t(m) * size_t(p.N) + size_t(n)] = bfloat16_t(acc);
+    }
+}
+
+kernel void qs_bf16_gemm_nn(
+    const device bfloat16_t* x [[buffer(0)]], // [M, K]
+    const device bfloat16_t* w [[buffer(1)]], // [K, N]
+    device bfloat16_t* y       [[buffer(2)]], // [M, N]
+    constant QsGemmParams& p   [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]]) {
+    const uint m = tgid.x;
+    const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
+    const uint lk = lane & 7u;
+    if (m >= p.M || n >= p.N) return;
+
+    const device bfloat16_t* x_row = x + size_t(m) * size_t(p.K);
+    float acc = 0.0f;
+    for (uint k = lk; k < p.K; k += 8u) {
+        acc = metal::fma(float(x_row[k]), float(w[size_t(k) * size_t(p.N) + size_t(n)]), acc);
+    }
+    acc += simd_shuffle_xor(acc, 4);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 1);
+    if (lk == 0u) {
+        y[size_t(m) * size_t(p.N) + size_t(n)] = bfloat16_t(acc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Deterministic Row-Invariant Affine Q4-G64 GEMM (`qs_q4_g64_gemm_bf16`)
+//    Matches MLX `quantized_matmul(x, w_q, scales, biases, transpose=true, group_size=64, bits=4)`.
+//    Grid: (M, ceil(N / 8), 1) threadgroups, TG: (64, 1, 1).
+// ---------------------------------------------------------------------------
+kernel void qs_q4_g64_gemm_bf16(
+    const device bfloat16_t* x      [[buffer(0)]], // [M, K]
+    const device uint* w_q          [[buffer(1)]], // [N, K/8]
+    const device bfloat16_t* scales [[buffer(2)]], // [N, K/64]
+    const device bfloat16_t* biases [[buffer(3)]], // [N, K/64]
+    device bfloat16_t* y            [[buffer(4)]], // [M, N]
+    constant QsGemmParams& p        [[buffer(5)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint sgi                        [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]]) {
+    const uint m = tgid.x;
+    const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
+    const uint lk = lane & 7u;
+    if (m >= p.M || n >= p.N) return;
+
+    const uint ng64 = p.K >> 6;
+    const device bfloat16_t* x_row = x + size_t(m) * size_t(p.K);
+    const device uint* w_row = w_q + size_t(n) * size_t(p.K >> 3);
+    const device bfloat16_t* s_row = scales + size_t(n) * size_t(ng64);
+    const device bfloat16_t* b_row = biases + size_t(n) * size_t(ng64);
+
+    const ushort4 q4_mask = ushort4(0x6400u);
+    const half4 q4_bias = half4(1024.0h);
+    const bool x_al16 = (reinterpret_cast<ulong>(x_row) & 15ul) == 0ul;
+
+    float acc = 0.0f;
+    // 8 lanes cover one 64-element group (8 elements = 1 uint32 word per lane).
+    for (uint g = 0; g < ng64; ++g) {
+        const uint k = g * 64u + lk * 8u;
+        const uint uv = w_row[g * 8u + lk];
+        const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
+        const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
+        const float4 w0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
+        const float4 w1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+
+        float4 x0, x1;
+        if (x_al16) {
+            const uint4 xu = *(const device uint4*)(x_row + k);
+            x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+            x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+        } else {
+            x0 = float4(float(x_row[k + 0]), float(x_row[k + 1]), float(x_row[k + 2]), float(x_row[k + 3]));
+            x1 = float4(float(x_row[k + 4]), float(x_row[k + 5]), float(x_row[k + 6]), float(x_row[k + 7]));
+        }
+        float4 dp = metal::fma(x0, w0, float4(0.0f));
+        dp = metal::fma(x1, w1, dp);
+        const float4 xs = x0 + x1;
+        const float d = (dp.x + dp.y) + (dp.z + dp.w);
+        const float s_sum = (xs.x + xs.y) + (xs.z + xs.w);
+        const float ws = float(s_row[g]);
+        const float wb = float(b_row[g]);
+        acc = metal::fma(d, ws, metal::fma(s_sum, wb, acc));
+    }
+
+    acc += simd_shuffle_xor(acc, 4);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 1);
+    if (lk == 0u) {
+        y[size_t(m) * size_t(p.N) + size_t(n)] = bfloat16_t(acc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Strided 3D Slice Copy (`qs_strided_slice_copy_bf16`)
+//    Extracts `[B, q_start : q_start + E_d, H]` -> contiguous `[B * E_d, H]`.
+// ---------------------------------------------------------------------------
+struct QsSliceCopyParams {
+    uint B;
+    uint Q;
+    uint q_start;
+    uint E_d;
+    uint H;
+    uint _pad;
+};
+
+kernel void qs_strided_slice_copy_bf16(
+    const device bfloat16_t* src   [[buffer(0)]],
+    device bfloat16_t* dst         [[buffer(1)]],
+    constant QsSliceCopyParams& p  [[buffer(2)]],
+    uint2 gid                      [[thread_position_in_grid]]) {
+    const uint out_row = gid.y; // 0 .. B * E_d - 1
+    const uint h8 = gid.x;
+    const uint total_rows = p.B * p.E_d;
+    if (out_row >= total_rows) return;
+    const uint b = out_row / p.E_d;
+    const uint e = out_row - b * p.E_d;
+    const uint in_row = b * p.Q + (p.q_start + e);
+    const uint h_base = h8 * 8u;
+    if (h_base >= p.H) return;
+
+    const device bfloat16_t* sp = src + size_t(in_row) * size_t(p.H) + h_base;
+    device bfloat16_t* dp = dst + size_t(out_row) * size_t(p.H) + h_base;
+    if (h_base + 8u <= p.H && (p.H & 7u) == 0u) {
+        *(device uint4*)dp = *(const device uint4*)sp;
+    } else {
+        for (uint k = 0; k < 8u && h_base + k < p.H; ++k) dp[k] = sp[k];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Generic 2-Input Concat Along Axis (`qs_concat2_bf16`, `qs_concat2_f32`)
+//    Logical shape: A = [outer, a_dim, inner], B = [outer, b_dim, inner]
+//    Output:        O = [outer, a_dim + b_dim, inner]
+// ---------------------------------------------------------------------------
+struct QsConcatParams {
+    uint outer;
+    uint a_dim;
+    uint b_dim;
+    uint inner;
+};
+
+kernel void qs_concat2_bf16(
+    const device bfloat16_t* a [[buffer(0)]],
+    const device bfloat16_t* b [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsConcatParams& p [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    const uint out_dim = p.a_dim + p.b_dim;
+    const uint total = p.outer * out_dim * p.inner;
+    if (tid >= total) return;
+    const uint in_idx = tid % p.inner;
+    const uint rem = tid / p.inner;
+    const uint d = rem % out_dim;
+    const uint o = rem / out_dim;
+    if (d < p.a_dim) {
+        out[tid] = a[(size_t(o) * size_t(p.a_dim) + size_t(d)) * size_t(p.inner) + size_t(in_idx)];
+    } else {
+        out[tid] = b[(size_t(o) * size_t(p.b_dim) + size_t(d - p.a_dim)) * size_t(p.inner) + size_t(in_idx)];
+    }
+}
+
+kernel void qs_concat2_f32(
+    const device float* a      [[buffer(0)]],
+    const device float* b      [[buffer(1)]],
+    device float* out          [[buffer(2)]],
+    constant QsConcatParams& p [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    const uint out_dim = p.a_dim + p.b_dim;
+    const uint total = p.outer * out_dim * p.inner;
+    if (tid >= total) return;
+    const uint in_idx = tid % p.inner;
+    const uint rem = tid / p.inner;
+    const uint d = rem % out_dim;
+    const uint o = rem / out_dim;
+    if (d < p.a_dim) {
+        out[tid] = a[(size_t(o) * size_t(p.a_dim) + size_t(d)) * size_t(p.inner) + size_t(in_idx)];
+    } else {
+        out[tid] = b[(size_t(o) * size_t(p.b_dim) + size_t(d - p.a_dim)) * size_t(p.inner) + size_t(in_idx)];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Elementwise & Buffer Utility Kernels (add, mul, silu_mul, fill)
+// ---------------------------------------------------------------------------
+struct QsElemParams {
+    uint count;
+    uint op;     // 0=add, 1=mul, 2=silu_mul
+    float val_f;
+    uint val_u;
+};
+
+kernel void qs_elemwise_bf16(
+    const device bfloat16_t* a [[buffer(0)]],
+    const device bfloat16_t* b [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsElemParams& p   [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    const float fa = float(a[tid]);
+    const float fb = float(b[tid]);
+    float r = 0.0f;
+    if (p.op == 0u) {
+        r = fa + fb;
+    } else if (p.op == 1u) {
+        r = fa * fb;
+    } else {
+        const float s = fa / (1.0f + metal::exp(-fa));
+        r = s * fb;
+    }
+    out[tid] = bfloat16_t(r);
+}
+
+kernel void qs_fill_bf16(
+    device bfloat16_t* out   [[buffer(0)]],
+    constant QsElemParams& p [[buffer(1)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    out[tid] = bfloat16_t(p.val_f);
+}
+
+kernel void qs_fill_u32(
+    device uint* out         [[buffer(0)]],
+    constant QsElemParams& p [[buffer(1)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    if (tid >= p.count) return;
+    out[tid] = p.val_u;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Deterministic Dense GQA SDPA (`qs_dense_sdpa_bf16`)
+//    Supports Q [B, HQ, SQ, D], K/V [B, HKV, SK, D] (D <= 256), causal or full.
+//    1 threadgroup (32 threads = 1 simdgroup) per (b, hq, sq).
+// ---------------------------------------------------------------------------
+struct QsSdpaParams {
+    uint B;
+    uint HQ;
+    uint HKV;
+    uint SQ;
+    uint SK;
+    uint D;
+    uint causal_offset; // if causal!=0, allow k <= causal_offset + sq
+    uint is_causal;
+    float scale;
+    uint _pad;
+};
+
+kernel void qs_dense_sdpa_bf16(
+    const device bfloat16_t* Q [[buffer(0)]],
+    const device bfloat16_t* K [[buffer(1)]],
+    const device bfloat16_t* V [[buffer(2)]],
+    device bfloat16_t* O       [[buffer(3)]],
+    constant QsSdpaParams& p   [[buffer(4)]],
+    uint3 tgid                 [[threadgroup_position_in_grid]],
+    uint lane                  [[thread_index_in_simdgroup]]) {
+    const uint sq = tgid.x;
+    const uint hq = tgid.y;
+    const uint b = tgid.z;
+    if (sq >= p.SQ || hq >= p.HQ || b >= p.B) return;
+
+    const uint gqa = p.HQ / p.HKV;
+    const uint hkv = hq / gqa;
+    const uint D = p.D;
+    const uint max_k = (p.is_causal != 0u) ? min(p.SK, p.causal_offset + sq + 1u) : p.SK;
+
+    const device bfloat16_t* q_ptr = Q + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
+    const device bfloat16_t* k_base = K + ((size_t(b) * p.HKV + hkv) * p.SK * D);
+    const device bfloat16_t* v_base = V + ((size_t(b) * p.HKV + hkv) * p.SK * D);
+    device bfloat16_t* o_ptr = O + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
+
+    // Up to 8 dims per lane -> supports D <= 256 completely in registers!
+    float q_reg[8];
+    float acc[8];
+    const uint n_elem = (D + 31u) >> 5;
+    for (uint i = 0; i < n_elem; ++i) {
+        const uint d = i * 32u + lane;
+        q_reg[i] = (d < D) ? float(q_ptr[d]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint k = 0; k < max_k; ++k) {
+        const device bfloat16_t* k_ptr = k_base + size_t(k) * D;
+        const device bfloat16_t* v_ptr = v_base + size_t(k) * D;
+        float dot = 0.0f;
+        for (uint i = 0; i < n_elem; ++i) {
+            const uint d = i * 32u + lane;
+            const float kv = (d < D) ? float(k_ptr[d]) : 0.0f;
+            dot = metal::fma(q_reg[i], kv, dot);
+        }
+        dot = simd_sum(dot) * p.scale;
+
+        const float m_new = metal::max(m_max, dot);
+        const float alpha = (m_max == -INFINITY) ? 0.0f : metal::exp(m_max - m_new);
+        const float w_k = metal::exp(dot - m_new);
+        l_sum = l_sum * alpha + w_k;
+        for (uint i = 0; i < n_elem; ++i) {
+            const uint d = i * 32u + lane;
+            const float vv = (d < D) ? float(v_ptr[d]) : 0.0f;
+            acc[i] = metal::fma(w_k, vv, acc[i] * alpha);
+        }
+        m_max = m_new;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (uint i = 0; i < n_elem; ++i) {
+        const uint d = i * 32u + lane;
+        if (d < D) {
+            o_ptr[d] = bfloat16_t(acc[i] * inv_l);
+        }
+    }
+}

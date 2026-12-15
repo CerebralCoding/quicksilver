@@ -1,0 +1,14 @@
+.{
+    .name = .quicksilver,
+    .version = "0.1.0",
+    .fingerprint = 0xfdc7434333d273bf,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "docs",
+        "README.md",
+    },
+    .dependencies = .{},
+}

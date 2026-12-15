@@ -1,0 +1,524 @@
+//! Live Apple Silicon Metal + Metal 4.0 NAX GPU verification suite for Quicksilver.
+//! Run ONLY on Apple Silicon GPU target hosts (e.g., `eigen-mac512-1`).
+
+const std = @import("std");
+const qs = @import("quicksilver");
+
+fn lcgNext(state: *u64) u32 {
+    state.* = state.* *% 6364136223846793005 +% 1442695040888963407;
+    return @intCast(state.* >> 32);
+}
+
+fn randUniform(state: *u64, lo: f32, hi: f32) f32 {
+    const u: f32 = @as(f32, @floatFromInt(lcgNext(state) & 0x00ff_ffff)) / 16777216.0;
+    return lo + (hi - lo) * u;
+}
+
+test "gpu: device info & Metal 4.0 NAX capability" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    std.debug.print(
+        "\n[quicksilver] GPU: {s} | Metal {d}.{d} | unified={} | NAX={} | max_buf={d} GiB\n",
+        .{
+            ctx.dev.info.name(),
+            ctx.dev.info.metalMajor(),
+            ctx.dev.info.metalMinor(),
+            ctx.dev.info.has_unified_memory,
+            ctx.dev.info.supports_nax,
+            ctx.dev.info.max_buffer_length / (1024 * 1024 * 1024),
+        },
+    );
+    try std.testing.expect(ctx.dev.info.has_unified_memory);
+    try std.testing.expect(ctx.dev.info.max_buffer_length >= 1024 * 1024 * 1024);
+}
+
+test "gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const V: i32 = 128;
+    const H: i32 = 2048;
+    const M: i32 = 12;
+    const HC: u32 = 4;
+
+    const table = try arena.allocTensor(&.{ V, H }, .bfloat16);
+    const ids = try arena.allocTensor(&.{M}, .int32);
+    const out = try arena.allocTensor(&.{ M, @as(i32, @intCast(HC)) * H }, .bfloat16);
+
+    var rng: u64 = 0x1111_2222_3333_4444;
+    const t_slice = table.hostSlice(u16).?;
+    for (t_slice) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+    const id_slice = ids.hostSlice(i32).?;
+    for (id_slice, 0..) |*id, i| id.* = @intCast((i * 17 + 5) % @as(usize, @intCast(V)));
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, table, ids, out, HC);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const o_slice = out.hostSlice(u16).?;
+    for (0..@intCast(M)) |m| {
+        const row: usize = @intCast(id_slice[m]);
+        for (0..HC) |c| {
+            for (0..@intCast(H)) |h| {
+                const exp = t_slice[row * @as(usize, @intCast(H)) + h];
+                const got = o_slice[(m * HC + c) * @as(usize, @intCast(H)) + h];
+                try std.testing.expectEqual(exp, got);
+            }
+        }
+    }
+}
+
+test "gpu: rmsNorm (M=16, H=2048) accuracy & 0-ULP repeat determinism" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: i32 = 16;
+    const H: i32 = 2048;
+    const eps: f32 = 1e-6;
+
+    const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const w = try arena.allocTensor(&.{H}, .bfloat16);
+    const y1 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const y2 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+
+    var rng: u64 = 0xabcd_ef01_2345_6789;
+    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -3.0, 3.0));
+    for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+
+    // Run twice to verify bit-for-bit repeat determinism.
+    inline for (.{ y1, y2 }) |dst| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, w, dst, eps);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const xs = x.hostSlice(u16).?;
+    const ws = w.hostSlice(u16).?;
+    const y1s = y1.hostSlice(u16).?;
+    const y2s = y2.hostSlice(u16).?;
+    try std.testing.expectEqualSlices(u16, y1s, y2s);
+
+    var max_err: f32 = 0.0;
+    for (0..@intCast(M)) |m| {
+        var sum_sq: f64 = 0.0;
+        for (0..@intCast(H)) |h| {
+            const fv: f64 = qs.bf16ToF32(xs[m * @as(usize, @intCast(H)) + h]);
+            sum_sq += fv * fv;
+        }
+        const inv: f32 = @floatCast(1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(H)) + eps));
+        for (0..@intCast(H)) |h| {
+            const idx = m * @as(usize, @intCast(H)) + h;
+            const ref = qs.bf16ToF32(xs[idx]) * inv * qs.bf16ToF32(ws[h]);
+            const got = qs.bf16ToF32(y1s[idx]);
+            max_err = @max(max_err, @abs(ref - got));
+        }
+    }
+    try std.testing.expect(max_err <= 0.03);
+}
+
+test "gpu: bf16GemmNt (DFlash2 conv shape M=12, K=2048, N=512) & determinism" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: i32 = 12;
+    const K: i32 = 2048;
+    const N: i32 = 512;
+
+    const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
+    const w = try arena.allocTensor(&.{ N, K }, .bfloat16);
+    const y1 = try arena.allocTensor(&.{ M, N }, .bfloat16);
+    const y2 = try arena.allocTensor(&.{ M, N }, .bfloat16);
+
+    var rng: u64 = 0x55aa_1234_9988_7766;
+    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
+    for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
+
+    inline for (.{ y1, y2 }) |dst| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x, w, dst);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const xs = x.hostSlice(u16).?;
+    const ws = w.hostSlice(u16).?;
+    const y1s = y1.hostSlice(u16).?;
+    const y2s = y2.hostSlice(u16).?;
+    try std.testing.expectEqualSlices(u16, y1s, y2s);
+
+    var max_err: f32 = 0.0;
+    for (0..@intCast(M)) |m| {
+        for (0..@intCast(N)) |n| {
+            var acc: f64 = 0.0;
+            for (0..@intCast(K)) |k| {
+                acc += @as(f64, qs.bf16ToF32(xs[m * @as(usize, @intCast(K)) + k])) *
+                    @as(f64, qs.bf16ToF32(ws[n * @as(usize, @intCast(K)) + k]));
+            }
+            const ref = qs.bf16ToF32(qs.f32ToBf16(@floatCast(acc)));
+            const got = qs.bf16ToF32(y1s[m * @as(usize, @intCast(N)) + n]);
+            max_err = @max(max_err, @abs(ref - got));
+        }
+    }
+    try std.testing.expect(max_err <= 0.05);
+}
+
+test "gpu: q4G64Gemm (DFlash2 affine Q4-G64) exact parity & strict M=1 vs M=12 0-ULP row invariance" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: i32 = 12;
+    const K: i32 = 256;
+    const N: i32 = 64;
+    const NG64: i32 = K / 64;
+
+    const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
+    const wq = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
+    const sc = try arena.allocTensor(&.{ N, NG64 }, .bfloat16);
+    const bi = try arena.allocTensor(&.{ N, NG64 }, .bfloat16);
+    const y_batch = try arena.allocTensor(&.{ M, N }, .bfloat16);
+    const y_solo = try arena.allocTensor(&.{ 1, N }, .bfloat16);
+
+    var rng: u64 = 0xfeed_face_cafebabe;
+    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    for (wq.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
+    for (sc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.05));
+    for (bi.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.3, 0.3));
+
+    const x_row5 = try x.sliceDim0(5, 1);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x, wq, sc, bi, y_batch);
+    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_row5, wq, sc, bi, y_solo);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // Row 5 of M=12 MUST be 0-ULP bit-for-bit identical to solo M=1!
+    const yb = y_batch.hostSlice(u16).?;
+    const ys = y_solo.hostSlice(u16).?;
+    const n_u: usize = @intCast(N);
+    try std.testing.expectEqualSlices(u16, yb[5 * n_u .. 6 * n_u], ys[0..n_u]);
+
+    // Check numerical accuracy vs CPU FP64 dequant reference.
+    const xs = x.hostSlice(u16).?;
+    const wqs = wq.hostSlice(u32).?;
+    const scs = sc.hostSlice(u16).?;
+    const bis = bi.hostSlice(u16).?;
+    var max_err: f32 = 0.0;
+    for (0..@intCast(M)) |m| {
+        for (0..n_u) |n| {
+            var acc: f64 = 0.0;
+            for (0..@intCast(K)) |k| {
+                const word = wqs[n * @as(usize, @intCast(K / 8)) + (k / 8)];
+                const nib: f64 = @floatFromInt((word >> @intCast((k % 8) * 4)) & 0xf);
+                const g = k / 64;
+                const s: f64 = qs.bf16ToF32(scs[n * @as(usize, @intCast(NG64)) + g]);
+                const b: f64 = qs.bf16ToF32(bis[n * @as(usize, @intCast(NG64)) + g]);
+                const wv = nib * s + b;
+                acc += @as(f64, qs.bf16ToF32(xs[m * @as(usize, @intCast(K)) + k])) * wv;
+            }
+            const got = qs.bf16ToF32(yb[m * n_u + n]);
+            max_err = @max(max_err, @abs(@as(f32, @floatCast(acc)) - got));
+        }
+    }
+    try std.testing.expect(max_err <= 0.1);
+}
+
+test "gpu: stridedSliceCopyBf16 & concatAxis2 0-ULP exact" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. Strided slice `[B=4, Q=5, H=64]` -> `[B*E_d=12, H=64]` starting at q_start=1, E_d=3.
+    const src = try arena.allocTensor(&.{ 4, 5, 64 }, .bfloat16);
+    const dst = try arena.allocTensor(&.{ 12, 64 }, .bfloat16);
+    for (src.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast((i * 13 + 7) & 0xffff);
+
+    // 2. Concat `[outer=2, a_dim=3, inner=8]` + `[outer=2, b_dim=5, inner=8]`.
+    const ca = try arena.allocTensor(&.{ 2, 3, 8 }, .bfloat16);
+    const cb_t = try arena.allocTensor(&.{ 2, 5, 8 }, .bfloat16);
+    const co = try arena.allocTensor(&.{ 2, 8, 8 }, .bfloat16);
+    for (ca.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(100 + i);
+    for (cb_t.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(500 + i);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.stridedSliceCopyBf16(ctx.dev, &ctx.pipelines, &enc, src, dst, 4, 5, 1, 3, 64);
+    try qs.ops.concatAxis2(ctx.dev, &ctx.pipelines, &enc, ca, cb_t, co, 2, 3, 5, 8);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const ss = src.hostSlice(u16).?;
+    const ds = dst.hostSlice(u16).?;
+    for (0..4) |b| {
+        for (0..3) |e| {
+            for (0..64) |h| {
+                try std.testing.expectEqual(ss[(b * 5 + (1 + e)) * 64 + h], ds[(b * 3 + e) * 64 + h]);
+            }
+        }
+    }
+
+    const cas = ca.hostSlice(u16).?;
+    const cbs = cb_t.hostSlice(u16).?;
+    const cos = co.hostSlice(u16).?;
+    for (0..2) |o| {
+        for (0..8) |d| {
+            for (0..8) |in_i| {
+                const exp = if (d < 3) cas[(o * 3 + d) * 8 + in_i] else cbs[(o * 5 + (d - 3)) * 8 + in_i];
+                try std.testing.expectEqual(exp, cos[(o * 8 + d) * 8 + in_i]);
+            }
+        }
+    }
+}
+
+test "gpu: denseSdpaBf16 (GQA HQ=16, HKV=2, D=256 causal) parity" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const B: i32 = 1;
+    const HQ: i32 = 16;
+    const HKV: i32 = 2;
+    const SQ: i32 = 4;
+    const SK: i32 = 32;
+    const D: i32 = 256;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, D));
+    const causal_off: u32 = 28; // last 4 tokens of 32-token context
+
+    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const o = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+
+    var rng: u64 = 0x1234_5678_9abc_def0;
+    for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, o, scale, true, causal_off);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const qs_s = q.hostSlice(u16).?;
+    const ks_s = k.hostSlice(u16).?;
+    const vs_s = v.hostSlice(u16).?;
+    const os_s = o.hostSlice(u16).?;
+
+    var max_err: f32 = 0.0;
+    for (0..@intCast(HQ)) |hq| {
+        const hkv = hq / 8;
+        for (0..@intCast(SQ)) |sq| {
+            const max_k = @min(@as(usize, @intCast(SK)), causal_off + sq + 1);
+            var scores: [32]f64 = undefined;
+            var m_max: f64 = -std.math.inf(f64);
+            for (0..max_k) |sk| {
+                var dot: f64 = 0.0;
+                for (0..@intCast(D)) |d| {
+                    const qv: f64 = qs.bf16ToF32(qs_s[(hq * @as(usize, @intCast(SQ)) + sq) * 256 + d]);
+                    const kv: f64 = qs.bf16ToF32(ks_s[(hkv * @as(usize, @intCast(SK)) + sk) * 256 + d]);
+                    dot += qv * kv;
+                }
+                scores[sk] = dot * scale;
+                if (scores[sk] > m_max) m_max = scores[sk];
+            }
+            var l_sum: f64 = 0.0;
+            for (0..max_k) |sk| {
+                scores[sk] = @exp(scores[sk] - m_max);
+                l_sum += scores[sk];
+            }
+            for (0..@intCast(D)) |d| {
+                var acc: f64 = 0.0;
+                for (0..max_k) |sk| {
+                    const vv: f64 = qs.bf16ToF32(vs_s[(hkv * @as(usize, @intCast(SK)) + sk) * 256 + d]);
+                    acc += (scores[sk] / l_sum) * vv;
+                }
+                const got = qs.bf16ToF32(os_s[(hq * @as(usize, @intCast(SQ)) + sq) * 256 + d]);
+                max_err = @max(max_err, @abs(@as(f32, @floatCast(acc)) - got));
+            }
+        }
+    }
+    try std.testing.expect(max_err <= 0.02);
+}
+
+test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const a = try arena.allocTensor(&.{ 1, 256 }, .float32);
+    const b = try arena.allocTensor(&.{ 1, 256 }, .float32);
+    const out1 = try arena.allocTensor(&.{ 1, 256 }, .float32);
+    const out2 = try arena.allocTensor(&.{ 1, 256 }, .float32);
+
+    for (a.hostSlice(f32).?, 0..) |*v, i| v.* = @floatFromInt(i);
+    for (b.hostSlice(f32).?, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
+
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = "axpby_test",
+        .input_names = &.{ "a", "b" },
+        .output_names = &.{"out"},
+        .source =
+        \\  const uint tid = thread_position_in_grid.x;
+        \\  const uint N = uint(a_shape[1]);
+        \\  if (tid < N) {
+        \\    out[tid] = float(SCALE_INT) * a[tid] + b[tid];
+        \\  }
+        ,
+    };
+
+    var ev = try ctx.dev.createSharedEvent();
+    defer ev.deinit();
+
+    // Direct CustomKernel dispatch with SharedEvent signal (value 1).
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.custom_kernel.dispatch(
+            std.testing.allocator,
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            desc,
+            &.{ a, b },
+            &.{out1},
+            &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
+            .{ 256, 1, 1 },
+            .{ 64, 1, 1 },
+        );
+        enc.end();
+        try cb.signalSharedEvent(ev, 1);
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u64, 1), ev.signaledValue());
+
+    // Now test ReplayGraph waiting on SharedEvent=1 and signaling SharedEvent=2 with patched output!
+    var gen = try qs.custom_kernel.generateSource(
+        std.testing.allocator,
+        desc,
+        &.{ a, b },
+        &.{out1},
+        &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
+    );
+    defer gen.deinit(std.testing.allocator);
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var cmd = graph.beginCmd();
+    try cmd.bindTensor(0, a);
+    try cmd.bindBytes(1, std.mem.sliceAsBytes(a.shape[0..2]));
+    try cmd.bindTensor(2, b);
+    try cmd.bindPatchSlot(3, 0); // patched output tensor!
+    try cmd.finish(pso, .{ 256, 1, 1 }, .{ 64, 1, 1 }, false, false);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        try cb.waitSharedEvent(ev, 1);
+        var enc = try cb.beginCompute();
+        try graph.replay(&enc, &.{out2});
+        enc.end();
+        try cb.signalSharedEvent(ev, 2);
+        const timing = try cb.commitAndWait();
+        std.debug.print("[quicksilver] ReplayGraph GPU time: {d:.4} ms\n", .{timing.elapsedMs()});
+    }
+    try std.testing.expectEqual(@as(u64, 2), ev.signaledValue());
+
+    const o1 = out1.hostSlice(f32).?;
+    const o2 = out2.hostSlice(f32).?;
+    for (0..256) |i| {
+        const exp: f32 = 3.0 * @as(f32, @floatFromInt(i)) + (@as(f32, @floatFromInt(i)) * 0.5 + 1.0);
+        try std.testing.expectEqual(exp, o1[i]);
+        try std.testing.expectEqual(o1[i], o2[i]);
+    }
+}
+
+test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supports_nax) {
+        std.debug.print("[quicksilver] Skipping NAX MPP test (Metal 4.0 / Apple9+ unavailable)\n", .{});
+        return;
+    }
+
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 32x32x32 FP16/BF16 -> FP32 NAX matmul2d using Apple MetalPerformancePrimitives!
+    const A = try arena.allocTensor(&.{ 32, 32 }, .float16);
+    const B = try arena.allocTensor(&.{ 32, 32 }, .float16);
+    const C = try arena.allocTensor(&.{ 32, 32 }, .float32);
+
+    const a_h = A.hostSlice(f16).?;
+    const b_h = B.hostSlice(f16).?;
+    for (0..32) |r| {
+        for (0..32) |c_idx| {
+            a_h[r * 32 + c_idx] = if (r == c_idx) @as(f16, 2.0) else @as(f16, 0.0);
+            b_h[r * 32 + c_idx] = @floatFromInt(r + c_idx + 1);
+        }
+    }
+
+    const nax_msl =
+        \\#include <metal_stdlib>
+        \\#include <metal_tensor>
+        \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        \\using namespace metal;
+        \\using namespace mpp::tensor_ops;
+        \\
+        \\kernel void qs_nax_matmul32(
+        \\    device half* A [[buffer(0)]],
+        \\    device half* B [[buffer(1)]],
+        \\    device float* C [[buffer(2)]]) {
+        \\    auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(32, 32));
+        \\    auto tB = tensor<device half, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(32, 32));
+        \\    auto tC = tensor<device float, dextents<int, 2>, tensor_inline>(C, dextents<int, 2>(32, 32));
+        \\    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply);
+        \\    matmul2d<desc, execution_simdgroups<4>> op;
+        \\    auto c = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        \\    op.run(tA, tB, c);
+        \\    c.store(tC);
+        \\}
+    ;
+
+    const pso = ctx.pipelines.getOrCompile(ctx.dev, nax_msl, "qs_nax_matmul32", .fast) catch |err| {
+        std.debug.print("[quicksilver] NAX compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    enc.setPipeline(pso);
+    try enc.setTensor(A, 0);
+    try enc.setTensor(B, 1);
+    try enc.setTensor(C, 2);
+    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+    enc.end();
+    const timing = try cb.commitAndWait();
+    std.debug.print("[quicksilver] Native Metal 4.0 NAX matmul2d 32x32x32 PASS ({d:.4} ms)\n", .{timing.elapsedMs()});
+
+    const c_f = C.hostSlice(f32).?;
+    for (0..32) |r| {
+        for (0..32) |c_idx| {
+            const exp: f32 = 2.0 * @as(f32, @floatFromInt(r + c_idx + 1));
+            try std.testing.expectApproxEqAbs(exp, c_f[r * 32 + c_idx], 1e-3);
+        }
+    }
+}

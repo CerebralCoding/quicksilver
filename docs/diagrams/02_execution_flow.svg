@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="720" viewBox="0 0 1400 720">
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif; font-size: 25px; font-weight: 700; fill: #f8fafc; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 14.5px; fill: #94a3b8; }
+      .step-num { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif; font-size: 16px; font-weight: 800; fill: #0f172a; }
+      .box-title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 15.5px; font-weight: 700; fill: #f8fafc; }
+      .box-sub { font-family: "SF Mono", Menlo, monospace; font-size: 12px; fill: #cbd5e1; }
+      .box-desc { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 13px; fill: #cbd5e1; }
+      .lane-lbl { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 13px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
+      .arrow { stroke: #38bdf8; stroke-width: 2.3; fill: none; }
+      .arrow-warm { stroke: #34d399; stroke-width: 2.5; fill: none; }
+      .arrow-cold { stroke: #f59e0b; stroke-width: 2.2; fill: none; stroke-dasharray: 5,4; }
+    </style>
+    <marker id="ah-blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8" />
+    </marker>
+    <marker id="ah-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#34d399" />
+    </marker>
+    <marker id="ah-amber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#f59e0b" />
+    </marker>
+  </defs>
+
+  <rect width="1400" height="720" class="bg" rx="14" />
+
+  <!-- Header -->
+  <text x="44" y="48" class="title">Quicksilver Decode Execution Flow (Steps 1–6)</text>
+  <text x="44" y="74" class="subtitle">Step numbers match Section 4 of DESIGN.md. Cold step 3 runs once per shape; steady-state decode takes the fast path (step 4).</text>
+
+  <!-- Step 1 -->
+  <rect x="44" y="106" width="380" height="126" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6" />
+  <circle cx="72" cy="134" r="14" fill="#38bdf8" />
+  <text x="67" y="140" class="step-num">1</text>
+  <text x="98" y="140" class="box-title">Wrap or Bind Inputs on CPU</text>
+  <text x="64" y="166" class="box-desc">Weights &amp; KV pools: cached 16 KB WrapCache</text>
+  <text x="64" y="186" class="box-desc">Token IDs / meta (&lt;= 4 KB): inline setBytes</text>
+  <text x="64" y="210" class="box-sub">0 bytes copied  |  0 small-page faults</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="424" y1="169" x2="494" y2="169" class="arrow" marker-end="url(#ah-blue)" />
+
+  <!-- Step 2 -->
+  <rect x="502" y="106" width="396" height="126" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6" />
+  <circle cx="530" cy="134" r="14" fill="#38bdf8" />
+  <text x="525" y="140" class="step-num">2</text>
+  <text x="556" y="140" class="box-title">Open 1 Command Buffer + GPU Wait</text>
+  <text x="522" y="166" class="box-desc">ctx.beginCommandBuffer(unretained=true)</text>
+  <text x="522" y="186" class="box-desc">Optional: cb.waitSharedEvent(ev, v) on GPU</text>
+  <text x="522" y="210" class="box-sub">Zero CPU stall waiting for prior MLX work</text>
+
+  <!-- Branch arrows from Step 2 to Step 3 (Cold) and Step 4 (Steady State) -->
+  <path d="M 700 232 L 700 264 L 340 264 L 340 292" class="arrow-cold" marker-end="url(#ah-amber)" />
+  <text x="415" y="256" class="box-sub" fill="#fbbf24">First hit of (B, Q, ctx_bucket)</text>
+
+  <path d="M 700 232 L 700 264 L 1060 264 L 1060 292" class="arrow-warm" marker-end="url(#ah-green)" />
+  <text x="808" y="256" class="box-sub" fill="#34d399">Steady state (Steps 2..N — Fast Path)</text>
+
+  <!-- Step 3 (Cold Path) -->
+  <rect x="44" y="298" width="592" height="146" rx="10" fill="#272010" stroke="#f59e0b" stroke-width="1.6" />
+  <circle cx="72" cy="326" r="14" fill="#f59e0b" />
+  <text x="67" y="332" class="step-num">3</text>
+  <text x="98" y="332" class="box-title">Cold First Step: Compile PSOs &amp; Record ReplayGraph</text>
+  <text x="64" y="358" class="box-desc">Run model layer loop once against static Arena scratch tensors.</text>
+  <text x="64" y="380" class="box-desc">Compile missing MSL/NAX shaders into thread-safe PipelineCache.</text>
+  <text x="64" y="402" class="box-desc">Record every DispatchCmd (PSO, static slots, patch IDs) in ReplayGraph.</text>
+  <text x="64" y="426" class="box-sub">CustomKernel compiles TurboNAX &amp; plugin MSL verbatim</text>
+
+  <!-- Step 4 (Warm Path) -->
+  <rect x="764" y="298" width="592" height="146" rx="10" fill="#06281e" stroke="#34d399" stroke-width="2.0" />
+  <circle cx="792" cy="326" r="14" fill="#34d399" />
+  <text x="787" y="332" class="step-num">4</text>
+  <text x="818" y="332" class="box-title">Repeat Steps: Zero-Allocation ReplayGraph Encoding</text>
+  <text x="784" y="358" class="box-desc">Skip the model layer loop and MLX DAG construction completely.</text>
+  <text x="784" y="380" class="box-desc">Call graph.replay(&amp;enc, patch_tensors) over flat DispatchCmd slice.</text>
+  <text x="784" y="402" class="box-desc">Patch only dynamic I/O slots; reuse exact static Arena GPU pages.</text>
+  <text x="784" y="426" class="box-sub">0 heap allocs  |  0 graph walk  |  slot &lt; 31 asserted</text>
+
+  <!-- Merge arrows from Step 3 & Step 4 to Step 5 -->
+  <path d="M 340 444 L 340 476 L 540 476 L 540 502" class="arrow-cold" marker-end="url(#ah-amber)" />
+  <path d="M 1060 444 L 1060 476 L 540 476 L 540 502" class="arrow-warm" marker-end="url(#ah-green)" />
+
+  <!-- Step 5 -->
+  <rect x="44" y="508" width="626" height="142" rx="10" fill="#172554" stroke="#60a5fa" stroke-width="1.8" />
+  <circle cx="72" cy="536" r="14" fill="#60a5fa" />
+  <text x="67" y="542" class="step-num">5</text>
+  <text x="98" y="542" class="box-title">End Encoder, Signal SharedEvent &amp; Commit to GPU</text>
+  <text x="64" y="568" class="box-desc">enc.end() closes the single MTLComputeCommandEncoder.</text>
+  <text x="64" y="590" class="box-desc">Optional: cb.signalSharedEvent(ev, v + 1) wakes downstream GPU queue.</text>
+  <text x="64" y="612" class="box-desc">cb.commitAsync() (pipelined overlap) or cb.commitAndWait() (sync).</text>
+  <text x="64" y="636" class="box-sub">GPU executes all layers back-to-back with no mid-round CPU gaps</text>
+
+  <!-- Arrow 5 -> 6 -->
+  <line x1="670" y1="579" x2="730" y2="579" class="arrow-warm" marker-end="url(#ah-green)" />
+
+  <!-- Step 6 -->
+  <rect x="738" y="508" width="618" height="142" rx="10" fill="#1e293b" stroke="#34d399" stroke-width="1.8" />
+  <circle cx="766" cy="536" r="14" fill="#34d399" />
+  <text x="761" y="542" class="step-num">6</text>
+  <text x="792" y="542" class="box-title">Read Outputs Zero-Copy on Unified Memory</text>
+  <text x="758" y="568" class="box-desc">Standalone engine: read token IDs/logits via tensor.hostSlice(...).</text>
+  <text x="758" y="590" class="box-desc">Stock mlx-serve plugin: hand buffer back via mlx_array_new_data_managed_payload.</text>
+  <text x="758" y="612" class="box-desc">Reset scratch Arena pointer (arena.reset()) for next decode round.</text>
+  <text x="758" y="636" class="box-sub">Bit-for-bit deterministic output  |  0-ULP verified</text>
+
+  <!-- Footer legend -->
+  <text x="44" y="692" class="box-sub" fill="#94a3b8">Legend:   Amber dashed = cold first-hit capture (once per shape)   |   Green solid = steady-state zero-alloc fast path</text>
+</svg>

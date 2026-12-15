@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="780" viewBox="0 0 1400 780">
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif; font-size: 26px; font-weight: 700; fill: #f8fafc; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; font-size: 15px; fill: #94a3b8; }
+      .zone-label { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 13px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; }
+      .box-title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 16px; font-weight: 700; fill: #f8fafc; }
+      .box-sub { font-family: "SF Mono", Menlo, Monaco, monospace; font-size: 12.5px; fill: #cbd5e1; }
+      .box-desc { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 13px; fill: #cbd5e1; }
+      .badge { font-family: "SF Mono", Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: #e2e8f0; }
+      .arrow { stroke: #64748b; stroke-width: 2.2; fill: none; }
+      .arrow-accent { stroke: #38bdf8; stroke-width: 2.4; fill: none; }
+      .arrow-green { stroke: #34d399; stroke-width: 2.4; fill: none; }
+    </style>
+    <marker id="ah-slate" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#64748b" />
+    </marker>
+    <marker id="ah-blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8" />
+    </marker>
+    <marker id="ah-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#34d399" />
+    </marker>
+  </defs>
+
+  <rect width="1400" height="780" class="bg" rx="14" />
+
+  <!-- Header -->
+  <text x="44" y="50" class="title">Quicksilver: Four-Layer Direct Apple Metal Architecture</text>
+  <text x="44" y="76" class="subtitle">Zero MLX dependency in core runtime. Public Apple Metal &amp; Foundation only. Runs inside stock mlx-serve or standalone.</text>
+
+  <!-- Consumers Top Row -->
+  <rect x="44" y="102" width="630" height="82" rx="10" fill="#1e293b" stroke="#475569" stroke-width="1.5" />
+  <text x="64" y="130" class="box-title">Stock Unpatched mlx-serve + Model Plugins</text>
+  <text x="64" y="153" class="box-desc">HTTP/SSE, tokenizer, chat templates, batch scheduler, sampler (HostGpu.event_metal)</text>
+  <text x="64" y="172" class="box-sub">qwen4_hint8  |  turbonax (.metal + NAX MPP)  |  future DeepSeek / GLM plugins</text>
+
+  <rect x="706" y="102" width="650" height="82" rx="10" fill="#1e293b" stroke="#475569" stroke-width="1.5" />
+  <text x="726" y="130" class="box-title">Standalone LLM Engines (Zig / C / Swift / Python — Phase 4)</text>
+  <text x="726" y="153" class="box-desc">Direct inference without MLX or mlx-serve via versioned C ABI (libquicksilver)</text>
+  <text x="726" y="172" class="box-sub">Dense GQA Transformers  |  MoE  |  Hybrid GDN / SSM  |  Speculative Decoding</text>
+
+  <!-- Down arrows into Quicksilver -->
+  <line x1="360" y1="184" x2="360" y2="222" class="arrow-accent" marker-end="url(#ah-blue)" />
+  <line x1="1030" y1="184" x2="1030" y2="222" class="arrow-accent" marker-end="url(#ah-blue)" />
+
+  <!-- Host CPU Zone -->
+  <rect x="44" y="226" width="1312" height="332" rx="12" fill="#111c33" stroke="#1d4ed8" stroke-width="1.6" stroke-dasharray="6,4" />
+  <text x="64" y="252" class="zone-label" fill="#60a5fa">HOST CPU — QUICKSILVER RUNTIME (ZIG 0.17.1 + HIDDEN OBJ-C ARC SHIM)</text>
+
+  <!-- Layer 3 -->
+  <rect x="64" y="268" width="1272" height="84" rx="10" fill="#172554" stroke="#3b82f6" stroke-width="1.6" />
+  <text x="84" y="294" class="box-title">Layer 3: Kernel Compilation &amp; Graph Replay</text>
+  <text x="1150" y="294" class="badge">CPU Setup / Replay</text>
+  <rect x="84" y="305" width="380" height="36" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-width="1" />
+  <text x="98" y="328" class="box-sub">PipelineCache (Wyhash + Metal 4.0/4.1)</text>
+  <rect x="482" y="305" width="420" height="36" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-width="1" />
+  <text x="496" y="328" class="box-sub">CustomKernel (100% MLX metal_kernel MSL)</text>
+  <rect x="920" y="305" width="396" height="36" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-width="1" />
+  <text x="934" y="328" class="box-sub">ReplayGraph (Flat DispatchCmd, 0 alloc)</text>
+
+  <!-- Layer 2 -->
+  <rect x="64" y="366" width="1272" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6" />
+  <text x="84" y="392" class="box-title">Layer 2: Core Zig Runtime (Zero-Malloc Steady State)</text>
+  <text x="1135" y="392" class="badge">Zero MLX Dependency</text>
+  <rect x="84" y="403" width="224" height="36" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="98" y="426" class="box-sub">Tensor (Views, 0-copy)</text>
+  <rect x="322" y="403" width="234" height="36" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="336" y="426" class="box-sub">Arena (256B Bump Pool)</text>
+  <rect x="570" y="403" width="254" height="36" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="584" y="426" class="box-sub">WrapCache (16KB / &lt;=4KB)</text>
+  <rect x="838" y="403" width="236" height="36" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="852" y="426" class="box-sub">Encoder (Slot &lt; 31)</text>
+  <rect x="1088" y="403" width="228" height="36" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="1102" y="426" class="box-sub">SharedEvent (Async)</text>
+
+  <!-- Layer 1 -->
+  <rect x="64" y="464" width="1272" height="78" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.6" />
+  <text x="84" y="490" class="box-title">Layer 1: Public Metal Objective-C ARC Shim (src/c/qs_metal.h, src/c/qs_metal.m)</text>
+  <text x="1115" y="490" class="badge">Hidden Visibility</text>
+  <text x="84" y="514" class="box-desc">Lazy MTLCreateSystemDefaultDevice()  |  @autoreleasepool per call  |  MTLCommandQueue  |  MTLBuffer (StorageModeShared)  |  MTLSharedEvent</text>
+  <text x="84" y="532" class="box-sub">Links only public Apple Metal.framework and Foundation.framework (no metal-cpp, no private APIs)</text>
+
+  <!-- Arrows from Layer 1 to GPU -->
+  <line x1="420" y1="542" x2="420" y2="594" class="arrow-green" marker-end="url(#ah-green)" />
+  <text x="432" y="576" class="box-sub" fill="#34d399">1 MTLCommandBuffer + GPU SharedEvent Wait/Signal</text>
+  <line x1="1080" y1="542" x2="1080" y2="594" class="arrow-green" marker-end="url(#ah-green)" />
+  <text x="1092" y="576" class="box-sub" fill="#34d399">Unified Memory (0 Copy)</text>
+
+  <!-- Apple Silicon GPU Zone -->
+  <rect x="44" y="598" width="1312" height="148" rx="12" fill="#06281e" stroke="#10b981" stroke-width="1.8" />
+  <text x="64" y="624" class="zone-label" fill="#34d399">APPLE SILICON GPU — LAYER 4: DETERMINISTIC COMPUTE KERNELS + UNIFIED MEMORY</text>
+
+  <rect x="64" y="638" width="420" height="90" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
+  <text x="82" y="663" class="box-title">Foundation Ops (qs_ops.metal)</text>
+  <text x="82" y="685" class="box-sub">embed_take[_tile], rms_norm, bf16_gemm,</text>
+  <text x="82" y="704" class="box-sub">q4_g64_gemm (row-inv), strided_slice,</text>
+  <text x="82" y="721" class="box-sub">concat2, elemwise, causal dense_sdpa</text>
+
+  <rect x="504" y="638" width="420" height="90" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
+  <text x="522" y="663" class="box-title">Verbatim TurboNAX &amp; Plugin MSL</text>
+  <text x="522" y="685" class="box-sub">HC, PLE, GDN 1-dispatch, MoE HINT4L/8,</text>
+  <text x="522" y="704" class="box-sub">QSA sparse attn, Q2+HINT8 LM Head,</text>
+  <text x="522" y="721" class="box-sub">DFlash2 conv/attn/fork + NAX matmul2d</text>
+
+  <rect x="944" y="638" width="392" height="90" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
+  <text x="962" y="663" class="box-title">Apple Unified RAM (StorageModeShared)</text>
+  <text x="962" y="685" class="box-sub">Model Weights (mmap / WrapCache 16KB)</text>
+  <text x="962" y="704" class="box-sub">Static Scratch Arena (256B aligned)</text>
+  <text x="962" y="721" class="box-sub">KV &amp; GDN State Pools (1M ctx ready)</text>
+</svg>

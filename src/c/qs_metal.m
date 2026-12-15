@@ -1,0 +1,453 @@
+// Quicksilver Objective-C ARC implementation over public Apple <Metal/Metal.h>.
+// - Hidden symbol visibility (safe inside plugin dylibs).
+// - Every entry point drains its own @autoreleasepool (safe on worker threads).
+// - Strictly lazy MTLCreateSystemDefaultDevice() (never runs at load / headless CI).
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "qs_metal.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define QS_HIDDEN __attribute__((visibility("hidden")))
+
+static _Thread_local char g_qs_err[1024];
+
+static void set_err(const char* msg) {
+    if (msg == NULL) {
+        g_qs_err[0] = '\0';
+        return;
+    }
+    snprintf(g_qs_err, sizeof(g_qs_err), "%s", msg);
+}
+
+static void set_err_ns(const char* prefix, NSError* err) {
+    if (err != nil && err.localizedDescription != nil) {
+        snprintf(g_qs_err, sizeof(g_qs_err), "%s: %s", prefix, err.localizedDescription.UTF8String);
+    } else {
+        snprintf(g_qs_err, sizeof(g_qs_err), "%s", prefix);
+    }
+}
+
+static MTLLanguageVersion detect_metal_version(void) {
+    if (@available(macOS 27, *)) {
+        return (MTLLanguageVersion)((4u << 16) | 1u);
+    }
+    if (@available(macOS 26, *)) {
+        return (MTLLanguageVersion)(4u << 16);
+    }
+    if (@available(macOS 15, *)) {
+        return MTLLanguageVersion3_2;
+    }
+    return MTLLanguageVersion3_1;
+}
+
+QS_HIDDEN const char* qs_metal_last_error(void) {
+    return g_qs_err;
+}
+
+QS_HIDDEN void* qs_device_default(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (dev == nil) {
+            set_err("MTLCreateSystemDefaultDevice returned nil");
+            return NULL;
+        }
+        return (void*)CFBridgingRetain(dev);
+    }
+}
+
+QS_HIDDEN void qs_device_release(void* dev) {
+    if (dev == NULL) return;
+    @autoreleasepool {
+        id<MTLDevice> d = (id<MTLDevice>)CFBridgingRelease(dev);
+        (void)d;
+    }
+}
+
+QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info) {
+    if (dev == NULL || out_info == NULL) {
+        set_err("qs_device_info: null argument");
+        return -1;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        const char* nm = d.name ? d.name.UTF8String : "Apple GPU";
+        snprintf(out_info->name, sizeof(out_info->name), "%s", nm);
+        out_info->max_buffer_length = (uint64_t)d.maxBufferLength;
+        out_info->max_recommended_working_set_size = (uint64_t)d.recommendedMaxWorkingSetSize;
+        out_info->max_threadgroup_memory_length = (uint32_t)d.maxThreadgroupMemoryLength;
+        out_info->max_threads_per_threadgroup = (uint32_t)d.maxThreadsPerThreadgroup.width;
+        out_info->language_version = (uint32_t)detect_metal_version();
+        out_info->has_unified_memory = d.hasUnifiedMemory ? 1 : 0;
+        // Metal 4.0 (macOS 26+) + Apple GPU family 9/10+ supports MPP / NAX tensor ops.
+        uint8_t nax = 0;
+        if (out_info->language_version >= (4u << 16)) {
+            if ([d supportsFamily:MTLGPUFamilyApple9]) {
+                nax = 1;
+            }
+        }
+        out_info->supports_nax = nax;
+        return 0;
+    }
+}
+
+QS_HIDDEN void* qs_queue_create(void* dev) {
+    if (dev == NULL) {
+        set_err("qs_queue_create: null device");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        id<MTLCommandQueue> q = [d newCommandQueue];
+        if (q == nil) {
+            set_err("newCommandQueue returned nil");
+            return NULL;
+        }
+        return (void*)CFBridgingRetain(q);
+    }
+}
+
+QS_HIDDEN void qs_queue_release(void* queue) {
+    if (queue == NULL) return;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = (id<MTLCommandQueue>)CFBridgingRelease(queue);
+        (void)q;
+    }
+}
+
+QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length) {
+    if (dev == NULL) {
+        set_err("qs_buffer_alloc: null device");
+        return NULL;
+    }
+    if (length == 0) length = 16;
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        id<MTLBuffer> b = [d newBufferWithLength:(NSUInteger)length options:MTLResourceStorageModeShared];
+        if (b == nil) {
+            set_err("newBufferWithLength returned nil");
+            return NULL;
+        }
+        return (void*)CFBridgingRetain(b);
+    }
+}
+
+QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t page_aligned_len) {
+    if (dev == NULL || page_aligned_ptr == NULL || page_aligned_len == 0) {
+        set_err("qs_buffer_wrap_nocopy: invalid argument");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        id<MTLBuffer> b = [d newBufferWithBytesNoCopy:page_aligned_ptr
+                                               length:(NSUInteger)page_aligned_len
+                                              options:MTLResourceStorageModeShared
+                                          deallocator:nil];
+        if (b == nil) {
+            set_err("newBufferWithBytesNoCopy returned nil");
+            return NULL;
+        }
+        return (void*)CFBridgingRetain(b);
+    }
+}
+
+QS_HIDDEN void* qs_buffer_retain(void* buf) {
+    if (buf == NULL) return NULL;
+    @autoreleasepool {
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        return (void*)CFBridgingRetain(b);
+    }
+}
+
+QS_HIDDEN void qs_buffer_release(void* buf) {
+    if (buf == NULL) return;
+    @autoreleasepool {
+        id<MTLBuffer> b = (id<MTLBuffer>)CFBridgingRelease(buf);
+        (void)b;
+    }
+}
+
+QS_HIDDEN void* qs_buffer_contents(void* buf) {
+    if (buf == NULL) return NULL;
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+    return [b contents];
+}
+
+QS_HIDDEN size_t qs_buffer_length(void* buf) {
+    if (buf == NULL) return 0;
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+    return (size_t)[b length];
+}
+
+QS_HIDDEN void* qs_pipeline_compile(
+    void* dev,
+    const char* source,
+    size_t source_len,
+    const char* fn_name,
+    int math_mode,
+    uint32_t* out_max_tg_threads,
+    uint32_t* out_simd_width) {
+    if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL) {
+        set_err("qs_pipeline_compile: invalid argument");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        NSString* src = [[NSString alloc] initWithBytes:source length:source_len encoding:NSUTF8StringEncoding];
+        if (src == nil) {
+            set_err("qs_pipeline_compile: invalid UTF-8 MSL source");
+            return NULL;
+        }
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        opts.languageVersion = detect_metal_version();
+        if (@available(macOS 15, *)) {
+            if (math_mode == QS_MATH_PRECISE) {
+                opts.mathMode = MTLMathModeSafe;
+            } else if (math_mode == QS_MATH_RELAXED) {
+                opts.mathMode = MTLMathModeRelaxed;
+            } else {
+                opts.mathMode = MTLMathModeFast;
+            }
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = (math_mode == QS_MATH_FAST) ? YES : NO;
+#pragma clang diagnostic pop
+        }
+
+        NSError* err = nil;
+        id<MTLLibrary> lib = [d newLibraryWithSource:src options:opts error:&err];
+        if (lib == nil) {
+            set_err_ns("MSL compile failed", err);
+            return NULL;
+        }
+
+        NSString* ns_fn = [NSString stringWithUTF8String:fn_name];
+        id<MTLFunction> fn = [lib newFunctionWithName:ns_fn];
+        if (fn == nil) {
+            snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' not found in compiled library", fn_name);
+            return NULL;
+        }
+
+        err = nil;
+        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithFunction:fn error:&err];
+        if (pso == nil) {
+            set_err_ns("newComputePipelineStateWithFunction failed", err);
+            return NULL;
+        }
+        if (out_max_tg_threads != NULL) {
+            *out_max_tg_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
+        }
+        if (out_simd_width != NULL) {
+            *out_simd_width = (uint32_t)pso.threadExecutionWidth;
+        }
+        return (void*)CFBridgingRetain(pso);
+    }
+}
+
+QS_HIDDEN void qs_pipeline_release(void* pso) {
+    if (pso == NULL) return;
+    @autoreleasepool {
+        id<MTLComputePipelineState> p = (id<MTLComputePipelineState>)CFBridgingRelease(pso);
+        (void)p;
+    }
+}
+
+QS_HIDDEN void* qs_shared_event_create(void* dev) {
+    if (dev == NULL) {
+        set_err("qs_shared_event_create: null device");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        id<MTLSharedEvent> ev = [d newSharedEvent];
+        if (ev == nil) {
+            set_err("newSharedEvent returned nil");
+            return NULL;
+        }
+        return (void*)CFBridgingRetain(ev);
+    }
+}
+
+QS_HIDDEN void qs_shared_event_release(void* ev) {
+    if (ev == NULL) return;
+    @autoreleasepool {
+        id<MTLSharedEvent> e = (id<MTLSharedEvent>)CFBridgingRelease(ev);
+        (void)e;
+    }
+}
+
+QS_HIDDEN uint64_t qs_shared_event_value(void* ev) {
+    if (ev == NULL) return 0;
+    id<MTLSharedEvent> e = (__bridge id<MTLSharedEvent>)ev;
+    return e.signaledValue;
+}
+
+QS_HIDDEN void qs_shared_event_signal_cpu(void* ev, uint64_t value) {
+    if (ev == NULL) return;
+    id<MTLSharedEvent> e = (__bridge id<MTLSharedEvent>)ev;
+    e.signaledValue = value;
+}
+
+QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained) {
+    if (queue == NULL) {
+        set_err("qs_cmdbuf_begin: null queue");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
+        id<MTLCommandBuffer> cb = unretained ? [q commandBufferWithUnretainedReferences] : [q commandBuffer];
+        if (cb == nil) {
+            set_err("commandBuffer allocation failed");
+            return NULL;
+        }
+        return (void*)CFBridgingRetain(cb);
+    }
+}
+
+QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t value) {
+    if (cb == NULL || shared_event == NULL) {
+        set_err("qs_cmdbuf_wait_shared_event: null argument");
+        return -1;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
+        [b encodeWaitForEvent:ev value:value];
+        return 0;
+    }
+}
+
+QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64_t value) {
+    if (cb == NULL || shared_event == NULL) {
+        set_err("qs_cmdbuf_signal_shared_event: null argument");
+        return -1;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
+        [b encodeSignalEvent:ev value:value];
+        return 0;
+    }
+}
+
+QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb) {
+    if (cb == NULL) {
+        set_err("qs_cmdbuf_begin_compute: null cb");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        id<MTLComputeCommandEncoder> enc = [b computeCommandEncoder];
+        if (enc == nil) {
+            set_err("computeCommandEncoder returned nil");
+            return NULL;
+        }
+        return (void*)CFBridgingRetain(enc);
+    }
+}
+
+QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso) {
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
+    [e setComputePipelineState:p];
+}
+
+QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index) {
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+    [e setBuffer:b offset:(NSUInteger)offset atIndex:(NSUInteger)index];
+}
+
+QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index) {
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    [e setBytes:bytes length:(NSUInteger)length atIndex:(NSUInteger)index];
+}
+
+QS_HIDDEN void qs_encoder_set_tgmem(void* enc, size_t length, uint32_t index) {
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    [e setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index];
+}
+
+QS_HIDDEN void qs_encoder_barrier_buffers(void* enc) {
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+QS_HIDDEN void qs_encoder_dispatch_threadgroups(
+    void* enc,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz) {
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    [e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+}
+
+QS_HIDDEN void qs_encoder_dispatch_threads(
+    void* enc,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz) {
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    uint32_t cx = tx < gx ? tx : gx;
+    uint32_t cy = ty < gy ? ty : gy;
+    uint32_t cz = tz < gz ? tz : gz;
+    [e dispatchThreads:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(cx, cy, cz)];
+}
+
+QS_HIDDEN void qs_encoder_end(void* enc) {
+    if (enc == NULL) return;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> e = (id<MTLComputeCommandEncoder>)CFBridgingRelease(enc);
+        [e endEncoding];
+    }
+}
+
+QS_HIDDEN int qs_cmdbuf_commit(void* cb) {
+    if (cb == NULL) {
+        set_err("qs_cmdbuf_commit: null cb");
+        return -1;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> b = (__bridge id<MTLCommandBuffer>)cb;
+        [b commit];
+        return 0;
+    }
+}
+
+QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s) {
+    if (out_gpu_start_s != NULL) *out_gpu_start_s = 0.0;
+    if (out_gpu_end_s != NULL) *out_gpu_end_s = 0.0;
+    if (cb == NULL) {
+        set_err("qs_cmdbuf_wait: null cb");
+        return -1;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(cb);
+        [b waitUntilCompleted];
+        if (out_gpu_start_s != NULL) *out_gpu_start_s = b.GPUStartTime;
+        if (out_gpu_end_s != NULL) *out_gpu_end_s = b.GPUEndTime;
+        if (b.status != MTLCommandBufferStatusCompleted) {
+            set_err_ns("Metal command buffer failed", b.error);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s) {
+    if (qs_cmdbuf_commit(cb) != 0) {
+        qs_cmdbuf_release(cb);
+        return -1;
+    }
+    return qs_cmdbuf_wait(cb, out_gpu_start_s, out_gpu_end_s);
+}
+
+QS_HIDDEN void qs_cmdbuf_release(void* cb) {
+    if (cb == NULL) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(cb);
+        (void)b;
+    }
+}
