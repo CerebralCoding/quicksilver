@@ -23,6 +23,12 @@ for name in sorted(native):
     if inputs and name not in {'mlx_expand_dims','mlx_repeat_axis','mlx_topk','mlx_argpartition_axis'}:
         calls.append(f'RUN("{name}",{name}(&y,{inputs},s));')
 
+def require_coverage(covered, total):
+    # Keep both the validated baseline and the ratio as the ABI grows.
+    if covered < 240 or covered * 10 <= total * 9:
+        sys.exit(f'Need at least 240 shared exports and >90% coverage, got {covered}/{total}')
+
+
 def inventory():
     shared = (here/'values.h').read_text()
     sources = {'stock comparison': shared+(here/'parity.c').read_text()+'\n'+'\n'.join(calls),
@@ -41,8 +47,7 @@ def inventory():
     if missing:
         sys.exit('Missing test calls: '+', '.join(missing))
     covered = sum('stock comparison' in row for row in rows if row.split('\t')[0] in native)
-    if covered * 10 <= len(native) * 9:
-        sys.exit(f'Stock comparison coverage below target: {covered}/{len(native)}')
+    require_coverage(covered, len(native))
     return '\n'.join(rows)+'\n'
 
 
@@ -53,7 +58,15 @@ if sys.argv[1:] == ['--write']:
 if path.read_text() != inventory():
     sys.exit('Stale test map. Review new cases and run scripts/abi/parity.py --write')
 if sys.argv[1:] == ['--check']:
-    print('All native exports have test call sites')
+    # Exercise boundary conditions even in jobs without a GPU.
+    require_coverage(240, 256)
+    for count, total in [(239, 256), (243, 270), (240, 270)]:
+        try:
+            require_coverage(count, total)
+        except SystemExit:
+            continue
+        sys.exit(f'Coverage gate accepted regression {count}/{total}')
+    print('All native exports have test call sites. Coverage guard passed.')
     sys.exit(0)
 
 
@@ -90,8 +103,7 @@ with tempfile.TemporaryDirectory() as path:
     both = stock_calls & native_calls
     print(f'Executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
     print('Unreached:', ', '.join(sorted(native - both)))
-    if len(both)*10 <= len(native)*9:
-        sys.exit('Runtime coverage must exceed 90%')
+    require_coverage(len(both), len(native))
     mapped = {line.split('\t')[0] for line in (root/'docs/METAL-TESTS.tsv').read_text().splitlines()
               if 'stock comparison' in line} & native
     if mapped != both:
