@@ -4,6 +4,96 @@ const Buffer = @import("buffer.zig").Buffer;
 const CommandBuffer = @import("encoder.zig").CommandBuffer;
 const ops = @import("ops.zig");
 
+const llm = @import("ext/llm.zig");
+
+test "CUDA fusedGateUp SwiGLU and GeGLU across rows and tails" {
+    const scalar = @import("types.zig");
+    const a = std.testing.allocator;
+    var dev = try device.Device.initBackend(.cuda);
+    defer dev.deinit();
+    var stream = try dev.createStream();
+    defer stream.deinit();
+    var cache = device.PipelineCache.init(a);
+    defer cache.deinit();
+    const gates = [_]f32{ -96, -80, -21, -4, -2, -0.5, 0, 0.25, 1, 3, 22, 96 };
+    for ([_]usize{ 1, 31, 255, 256, 257, 513 }) |width| {
+        const input = try a.alloc(u16, 4 * 2 * width);
+        defer a.free(input);
+        const output = try a.alloc(u16, 4 * width);
+        defer a.free(output);
+        for (0..4) |row| {
+            const offset = row * 2 * width;
+            for (0..width) |col| {
+                input[offset + col] = scalar.f32ToBf16(gates[(row * 5 + col) % gates.len]);
+                input[offset + width + col] = scalar.f32ToBf16(@as(f32, @floatFromInt((row + col) % 9)) * 0.375 - 1.25);
+            }
+        }
+        var xb = try Buffer.alloc(dev, 2 * input.len);
+        defer xb.deinit();
+        var yb = try Buffer.alloc(dev, 2 * output.len);
+        defer yb.deinit();
+        try xb.copyFromHost(stream, 0, std.mem.sliceAsBytes(input));
+        const x = try xb.asTensor(&.{ 2, 2, @intCast(2 * width) }, .bfloat16);
+        const y = try yb.asTensor(&.{ 2, 2, @intCast(width) }, .bfloat16);
+        for ([_]bool{ false, true }) |gelu| {
+            @memset(output, 0x7fc0);
+            try yb.copyFromHost(stream, 0, std.mem.sliceAsBytes(output));
+            var cmd = try CommandBuffer.begin(stream, false);
+            defer cmd.release();
+            {
+                var enc = try cmd.beginCompute();
+                defer enc.end();
+                if (gelu) try llm.fusedGeglu(dev, &cache, &enc, x, y) else try llm.fusedSwiglu(dev, &cache, &enc, x, y);
+            }
+            _ = try cmd.commitAndWait();
+            try yb.copyToHost(stream, std.mem.sliceAsBytes(output), 0);
+            for (output, 0..) |bits, i| {
+                const j = (i / width) * 2 * width + i % width;
+                const g: f64 = scalar.bf16ToF32(input[j]);
+                const u: f64 = scalar.bf16ToF32(input[j + width]);
+                const activation = if (gelu)
+                    0.5 * g * (1 + std.math.tanh(0.7978845608 * (g + 0.044715 * g * g * g)))
+                else
+                    g / (1 + @exp(-g));
+                const expected = activation * u;
+                try std.testing.expectApproxEqAbs(expected, @as(f64, scalar.bf16ToF32(bits)), 1e-6 + 0.00392 * @abs(expected));
+            }
+        }
+    }
+    try std.testing.expectEqual(1, cache.count());
+}
+
+test "CUDA fusedGateUp rejects incompatible shapes, layouts and dtypes" {
+    var dev = try device.Device.initBackend(.cuda);
+    defer dev.deinit();
+    var stream = try dev.createStream();
+    defer stream.deinit();
+    var cache = device.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+    var buf = try Buffer.alloc(dev, 32);
+    defer buf.deinit();
+    const x = try buf.asTensor(&.{ 2, 4 }, .bfloat16);
+    const y = try buf.asTensor(&.{ 2, 2 }, .bfloat16);
+    var cmd = try CommandBuffer.begin(stream, false);
+    defer cmd.release();
+    var enc = try cmd.beginCompute();
+    defer enc.end();
+    const reject = std.testing.expectError;
+    try reject(error.InvalidDType, llm.fusedSwiglu(dev, &cache, &enc, try buf.asTensor(&.{ 2, 4 }, .float32), y));
+    try reject(error.InvalidDType, llm.fusedGeglu(dev, &cache, &enc, x, try buf.asTensor(&.{ 2, 2 }, .float16)));
+    try reject(error.InvalidShape, llm.fusedSwiglu(dev, &cache, &enc, try buf.asTensor(&.{ 2, 3 }, .bfloat16), y));
+    try reject(error.InvalidShape, llm.fusedGeglu(dev, &cache, &enc, x, try buf.asTensor(&.{ 1, 4 }, .bfloat16)));
+    try reject(error.InvalidShape, llm.fusedSwiglu(dev, &cache, &enc, x, try buf.asTensor(&.{ 2, 1 }, .bfloat16)));
+    try reject(error.UnsupportedOperation, llm.fusedGeglu(dev, &cache, &enc, x, y));
+    const data = [_]u16{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const inline_x = try @import("types.zig").Tensor.initInline(&data, &.{ 2, 4 }, .bfloat16);
+    try reject(error.UnsupportedOperation, llm.fusedSwiglu(dev, &cache, &enc, inline_x, y));
+    var strided = x;
+    strided.strides[0] = 5;
+    try reject(error.InvalidShape, llm.fusedSwiglu(dev, &cache, &enc, strided, y));
+    try std.testing.expectEqual(0, cache.count());
+}
+
 test "high-level CUDA RMSNorm weighted and unweighted tails" {
     var dev = try device.Device.initBackend(.cuda);
     defer dev.deinit();

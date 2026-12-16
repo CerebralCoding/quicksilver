@@ -26,10 +26,13 @@ const KernelBundle = device.KernelBundle;
 
 pub const LLM_MSL = @embedFile("../metal/qs_llm.metal");
 
+const gate_up_entry = "qs_llm_fused_gate_up_bf16";
+
 fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = LLM_MSL,
+        .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
         .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
@@ -159,13 +162,30 @@ pub fn fusedGateUp(
     const two_i: u32 = @intCast(gate_up.shape[gate_up.ndim - 1]);
     if (two_i == 0 or (two_i & 1) != 0) return Error.InvalidShape;
     const I = two_i >> 1;
+    if (dev.vt.kind == .cuda) {
+        comptime std.debug.assert(@sizeOf(QsGateUpParams) == 16);
+        const last = gate_up.ndim - 1;
+        if (out.ndim != gate_up.ndim or out.shape[last] != I or
+            !std.mem.eql(i32, gate_up.shape[0..last], out.shape[0..last])) return Error.InvalidShape;
+        if (gate_up.elemCount() == 0) return;
+        // The shared dispatch maps flattened rows to CUDA grid.y.
+        if (gate_up.elemCount() / two_i > 65535) return Error.UnsupportedOperation;
+        for ([_]Tensor{ gate_up, out }) |t| {
+            if (t.mtl_buf == null) return Error.UnsupportedOperation;
+            if (t.byte_offset % 2 != 0) return Error.InvalidShape;
+        }
+        // Compact output can overwrite another block's unread gate or up values.
+        if (gate_up.mtl_buf == out.mtl_buf and
+            gate_up.byte_offset < out.byte_offset +| out.nbytes() and
+            out.byte_offset < gate_up.byte_offset +| gate_up.nbytes()) return Error.UnsupportedOperation;
+    }
     const M: u32 = @intCast(gate_up.elemCount() / two_i);
     if (M == 0) return;
     const expected_out = std.math.mul(usize, @as(usize, M), @as(usize, I)) catch return Error.InvalidShape;
     if (out.elemCount() < expected_out) return Error.InvalidShape;
 
-    const params: QsGateUpParams = .{ .M = M, .I = I, .mode = @intFromEnum(kind) };
-    const pso = try getLlmPso(dev, cache, "qs_llm_fused_gate_up_bf16");
+    const params: QsGateUpParams = .{ .M = M, .I = I, .mode = @backingInt(kind) };
+    const pso = try getLlmPso(dev, cache, gate_up_entry);
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(gate_up, 0);
     try enc.setTensor(out, 1);
