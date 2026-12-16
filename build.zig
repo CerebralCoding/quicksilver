@@ -229,9 +229,12 @@ pub fn build(b: *std.Build) void {
     });
     const qq_tests = b.addTest(.{
         .name = "quickquant-test",
+        .filters = filters,
         .root_module = qq_test_mod,
     });
-    test_step.dependOn(&b.addRunArtifact(qq_tests).step);
+    const run_quant = b.addRunArtifact(qq_tests);
+    test_step.dependOn(&run_quant.step);
+    b.step("quickquant-test", "Run QuickQuant headless tests").dependOn(&run_quant.step);
 
     const qpk_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickpack/src/tests.zig"),
