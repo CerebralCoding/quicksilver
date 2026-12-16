@@ -99,6 +99,7 @@ pub const c = struct {
     pub extern "c" fn qs_cmdbuf_begin_compute_concurrent(cb: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_encoder_set_pso(enc: ?*anyopaque, pso: ?*anyopaque) void;
     pub extern "c" fn qs_encoder_set_buffer(enc: ?*anyopaque, buf: ?*anyopaque, offset: usize, index: u32) void;
+    pub extern "c" fn qs_encoder_set_buffers(enc: ?*anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_index: u32, count: u32) void;
     pub extern "c" fn qs_encoder_set_bytes(enc: ?*anyopaque, bytes: *const anyopaque, length: usize, index: u32) void;
     pub extern "c" fn qs_encoder_set_tgmem(enc: ?*anyopaque, length: usize, index: u32) void;
     pub extern "c" fn qs_encoder_barrier_buffers(enc: ?*anyopaque) void;
@@ -411,6 +412,10 @@ fn encSetBuffer(enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void
     c.qs_encoder_set_buffer(enc, buf, offset, slot);
 }
 
+fn encSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) void {
+    c.qs_encoder_set_buffers(enc, bufs, offsets, start_slot, count);
+}
+
 fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {
     c.qs_encoder_set_bytes(enc, ptr, len, slot);
 }
@@ -485,6 +490,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .cmdBeginComputeConcurrent = cmdBeginComputeConcurrent,
     .encSetKernel = encSetKernel,
     .encSetBuffer = encSetBuffer,
+    .encSetBuffers = encSetBuffers,
     .encSetBytes = encSetBytes,
     .encSetSharedMem = encSetSharedMem,
     .encBarrier = encBarrier,

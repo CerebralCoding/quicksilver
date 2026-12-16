@@ -93,6 +93,7 @@ QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb);
 QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb);
 QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso);
 QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index);
+QS_HIDDEN void qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_index, uint32_t count);
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index);
 QS_HIDDEN void qs_encoder_set_tgmem(void* enc, size_t length, uint32_t index);
 QS_HIDDEN void qs_encoder_barrier_buffers(void* enc);

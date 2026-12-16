@@ -1545,6 +1545,15 @@ pub fn fillU32(
     const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = value };
+    if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 64) {
+        const n_vec16 = ceilDiv(count, 16);
+        const pso = try getOpPso(dev, cache, "qs_fill_u32_vec16");
+        enc.setPipeline(pso);
+        try enc.setTensor(out, 0);
+        try enc.setValue(QsElemParams, &params, 1);
+        try enc.dispatchThreads(.{ n_vec16, 1, 1 }, .{ @min(n_vec16, 256), 1, 1 });
+        return;
+    }
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 4) {
         const n_vec = ceilDiv(count, 4);
         const pso = try getOpPso(dev, cache, "qs_fill_u32_vec4");
@@ -1572,7 +1581,16 @@ pub fn fillF32(
     if (!out.isRowContiguous()) return Error.InvalidShape;
     const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
     if (count == 0) return;
-    const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = 0 };
+    const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = @bitCast(value) };
+    if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 64) {
+        const n_vec16 = ceilDiv(count, 16);
+        const pso = try getOpPso(dev, cache, "qs_fill_u32_vec16");
+        enc.setPipeline(pso);
+        try enc.setTensor(out, 0);
+        try enc.setValue(QsElemParams, &params, 1);
+        try enc.dispatchThreads(.{ n_vec16, 1, 1 }, .{ @min(n_vec16, 256), 1, 1 });
+        return;
+    }
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 4) {
         const n_vec = ceilDiv(count, 4);
         const pso = try getOpPso(dev, cache, "qs_fill_f32_vec4");
@@ -2906,7 +2924,8 @@ pub fn kvAppendBf16(
     if (dst.strides[0] < 0 or dst.strides[1] < 0 or dst.strides[2] < 0) return Error.InvalidShape;
     if (B == 0 or HKV == 0 or S_new == 0 or D == 0) return;
 
-    const total_rows = std.math.mul(u32, std.math.mul(u32, B, HKV) catch return Error.InvalidShape, S_new) catch return Error.InvalidShape;
+    const bh_total = std.math.mul(u32, B, HKV) catch return Error.InvalidShape;
+    _ = std.math.mul(u32, bh_total, S_new) catch return Error.InvalidShape;
     const params: QsKvAppendParams = .{
         .B = B,
         .HKV = HKV,
@@ -2928,8 +2947,8 @@ pub fn kvAppendBf16(
 
     const d_vecs = ceilDiv(D, 8);
     const tg_x = @min(d_vecs, 256);
-    const tg_y = @min(total_rows, 256 / tg_x);
-    try enc.dispatchThreads(.{ d_vecs, total_rows, 1 }, .{ tg_x, tg_y, 1 });
+    const tg_y = @min(S_new, 256 / tg_x);
+    try enc.dispatchThreads(.{ d_vecs, S_new, bh_total }, .{ tg_x, tg_y, 1 });
 }
 
 /// Fused 1-launch in-place K+V append when K and V share identical shapes and strides.

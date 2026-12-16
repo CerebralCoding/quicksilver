@@ -1054,6 +1054,24 @@ kernel void qs_fill_u64(device uint64_t* out [[buffer(0)]], constant QsFill64Par
     if (tid >= p.count) return;
     out[tid] = p.val_u64;
 }
+kernel void qs_fill_u128x4(device uint4* out [[buffer(0)]], constant QsFill64Params& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    const size_t base = size_t(tid) * 4ul;
+    const size_t cnt16 = size_t(p.count);
+    if (base >= cnt16) return;
+    const uint lo = uint(p.val_u64 & 0xFFFFFFFFul);
+    const uint hi = uint(p.val_u64 >> 32);
+    const uint4 v = uint4(lo, hi, lo, hi);
+    if (base + 4ul <= cnt16) {
+        out[base + 0ul] = v;
+        out[base + 1ul] = v;
+        out[base + 2ul] = v;
+        out[base + 3ul] = v;
+    } else {
+        for (size_t i = base; i < cnt16; ++i) {
+            out[i] = v;
+        }
+    }
+}
 
 struct QsStrided64Params {
     uint total;

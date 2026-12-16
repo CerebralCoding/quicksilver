@@ -1088,6 +1088,19 @@ QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32
     [e setBuffer:b offset:(NSUInteger)offset atIndex:(NSUInteger)index];
 }
 
+QS_HIDDEN void qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_index, uint32_t count) {
+    _Static_assert(sizeof(NSUInteger) == sizeof(size_t), "NSUInteger and size_t must match");
+    if (count == 0u || start_index >= 31u || count > 31u - start_index) return;
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    id<MTLBuffer> __unsafe_unretained tmp[31];
+    for (uint32_t i = 0u; i < count; ++i) {
+        tmp[i] = (__bridge id<MTLBuffer>)bufs[i];
+    }
+    [e setBuffers:tmp
+          offsets:(const NSUInteger*)offsets
+        withRange:NSMakeRange((NSUInteger)start_index, (NSUInteger)count)];
+}
+
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index) {
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e setBytes:bytes length:(NSUInteger)length atIndex:(NSUInteger)index];

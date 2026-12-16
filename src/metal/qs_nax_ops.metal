@@ -971,26 +971,21 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
     }
 
     for (int k = int(sgi) * BK; k < K; k += WK * BK) {
+        const size_t kw = size_t((k / 32) * 4);
+        const uint4 v00 = *(const device uint4*)(w_base + kw);
+        const uint4 v01 = *(const device uint4*)(w_base + 8ul * size_t(row_words) + kw);
+        const uint4 v10 = *(const device uint4*)(w_base + 16ul * size_t(row_words) + kw);
+        const uint4 v11 = *(const device uint4*)(w_base + 24ul * size_t(row_words) + kw);
+
         const int g = (k + k_lane) >> 6;
-        uint ws[TN][2][4];
-        float ss[TN][2];
-        float bs[TN][2];
-        #pragma clang loop unroll(full)
-        for (short t = 0; t < TN; ++t) {
-            #pragma clang loop unroll(full)
-            for (short r = 0; r < 2; ++r) {
-                const int row = 16 * int(t) + 8 * int(r);
-                const device uint* wt = w_base + size_t(row) * size_t(row_words) + size_t((k / 32) * 4);
-                const uint4 v = *(const device uint4*)wt;
-                ws[t][r][0] = v.x;
-                ws[t][r][1] = v.y;
-                ws[t][r][2] = v.z;
-                ws[t][r][3] = v.w;
-                const size_t sg = size_t(row) * size_t(row_groups) + size_t(g);
-                ss[t][r] = float(s_base[sg]);
-                bs[t][r] = float(b_base[sg]);
-            }
-        }
+        const size_t g00 = size_t(g);
+        const size_t g01 = 8ul * size_t(row_groups) + size_t(g);
+        const size_t g10 = 16ul * size_t(row_groups) + size_t(g);
+        const size_t g11 = 24ul * size_t(row_groups) + size_t(g);
+        const float s00 = float(s_base[g00]), b00 = float(b_base[g00]);
+        const float s01 = float(s_base[g01]), b01 = float(b_base[g01]);
+        const float s10 = float(s_base[g10]), b10 = float(b_base[g10]);
+        const float s11 = float(s_base[g11]), b11 = float(b_base[g11]);
 
         const device uint4* xp0 = (const device uint4*)(x_base + size_t(k));
         const device uint4* xp1 = (const device uint4*)(x_base + 8ul * size_t(K) + size_t(k));
@@ -999,6 +994,10 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
         for (short word = 0; word < TK / 2; ++word) {
             const uint4 xv0 = x_row0 ? xp0[word] : uint4(0u);
             const uint4 xv1 = x_row1 ? xp1[word] : uint4(0u);
+            const uint w00 = v00[word];
+            const uint w01 = v01[word];
+            const uint w10 = v10[word];
+            const uint w11 = v11[word];
 
             #pragma clang loop unroll(full)
             for (short sub = 0; sub < 2; ++sub) {
@@ -1014,18 +1013,16 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
                 ct_a[7] = a1[3];
 
                 const short shift = sub ? 16 : 0;
+                const uint q00 = w00 >> shift;
+                const uint q01 = w01 >> shift;
+                const uint q10 = w10 >> shift;
+                const uint q11 = w11 >> shift;
                 #pragma clang loop unroll(full)
-                for (short t = 0; t < TN; ++t) {
-                    #pragma clang loop unroll(full)
-                    for (short r = 0; r < 2; ++r) {
-                        const uint q = ws[t][r][word] >> shift;
-                        const float sc = ss[t][r];
-                        const float bi = bs[t][r];
-                        #pragma clang loop unroll(full)
-                        for (short j = 0; j < 4; ++j) {
-                            ct_b[8 * t + 4 * r + j] = bfloat16_t(sc * float((q >> (4 * j)) & 0xFu) + bi);
-                        }
-                    }
+                for (short j = 0; j < 4; ++j) {
+                    ct_b[0  + j] = bfloat16_t(s00 * float((q00 >> (4 * j)) & 0xFu) + b00);
+                    ct_b[4  + j] = bfloat16_t(s01 * float((q01 >> (4 * j)) & 0xFu) + b01);
+                    ct_b[8  + j] = bfloat16_t(s10 * float((q10 >> (4 * j)) & 0xFu) + b10);
+                    ct_b[12 + j] = bfloat16_t(s11 * float((q11 >> (4 * j)) & 0xFu) + b11);
                 }
                 gemm_op.run(ct_a, ct_b, ct_c);
             }
@@ -1065,10 +1062,163 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
             const int out_r = int(fm) + int(r) * 8;
             if (out_r < M) {
                 device bfloat16_t* yr = y_out + size_t(out_r) * size_t(N);
+                vec<bfloat16_t, 4> o0, o1;
                 #pragma clang loop unroll(full)
                 for (short j = 0; j < 4; ++j) {
-                    yr[int(fn) + int(j)] = bfloat16_t(ct_c[r * 4 + j]);
-                    yr[16 + int(fn) + int(j)] = bfloat16_t(ct_c[8 + r * 4 + j]);
+                    o0[j] = bfloat16_t(ct_c[r * 4 + j]);
+                    o1[j] = bfloat16_t(ct_c[8 + r * 4 + j]);
+                }
+                if ((reinterpret_cast<ulong>(yr) & 7ul) == 0ul) {
+                    *(device vec<bfloat16_t, 4>*)(yr + int(fn)) = o0;
+                    *(device vec<bfloat16_t, 4>*)(yr + 16 + int(fn)) = o1;
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (short j = 0; j < 4; ++j) {
+                        yr[int(fn) + int(j)] = o0[j];
+                        yr[16 + int(fn) + int(j)] = o1[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Compact M <= 8 specialization (`qs_q4_g64_mlx_qmv_nax_m8_bf16`):
+// Cuts TG SRAM in half (7,392 B vs 14,784 B) and skips upper 8 rows (r=1) for 0-ULP exact DFlash2 decode.
+kernel void qs_q4_g64_mlx_qmv_nax_m8_bf16(
+    const device bfloat16_t* x      [[buffer(0)]],
+    const device uint* w_q          [[buffer(1)]],
+    const device bfloat16_t* scales [[buffer(2)]],
+    const device bfloat16_t* biases [[buffer(3)]],
+    device bfloat16_t* y            [[buffer(4)]],
+    constant QsGemmParams& p        [[buffer(5)]],
+    uint3 tgid                      [[threadgroup_position_in_grid]],
+    uint sgi                        [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]]) {
+    constexpr int WK = 8;
+    constexpr int BN = 32;
+    constexpr int BK = 128;
+    constexpr short TK = BK / 16;
+
+    const int M = int(p.M);
+    const int N = int(p.N);
+    const int K = int(p.K);
+    const int y_col = int(tgid.x) * BN;
+    if (y_col >= N) return;
+
+    const ushort qid = ushort(lane) >> 2;
+    const short fm = short((qid & 4u) | ((ushort(lane) >> 1) & 3u));
+    const short fn = short(((qid & 2u) | (ushort(lane) & 1u)) * 4u);
+
+    const int k_lane = 8 * int(fn);
+    const int row_words = (K / 32) * 4;
+    const int row_groups = K / 64;
+
+    const device uint* w_base = w_q + size_t(y_col + int(fm)) * size_t(row_words) + size_t((k_lane / 32) * 4);
+    const device bfloat16_t* s_base = scales + size_t(y_col + int(fm)) * size_t(row_groups);
+    const device bfloat16_t* b_base = biases + size_t(y_col + int(fm)) * size_t(row_groups);
+    const device bfloat16_t* x_base = x + size_t(fm) * size_t(K) + size_t(k_lane);
+    device bfloat16_t* y_out = y + size_t(y_col);
+    const bool x_row0 = int(fm) < M;
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> gemm_op;
+    auto ct_a = gemm_op.get_left_input_cooperative_tensor<bfloat16_t, bfloat16_t, float>();
+    auto ct_b = gemm_op.get_right_input_cooperative_tensor<bfloat16_t, bfloat16_t, float>();
+    auto ct_c = gemm_op.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>,
+        metal::remove_addrspace_t<decltype(ct_b)>,
+        float>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 16; ++i) ct_c[i] = 0.0f;
+
+    for (int k = int(sgi) * BK; k < K; k += WK * BK) {
+        const size_t kw = size_t((k / 32) * 4);
+        const uint4 v00 = *(const device uint4*)(w_base + kw);
+        const uint4 v01 = *(const device uint4*)(w_base + 8ul * size_t(row_words) + kw);
+        const uint4 v10 = *(const device uint4*)(w_base + 16ul * size_t(row_words) + kw);
+        const uint4 v11 = *(const device uint4*)(w_base + 24ul * size_t(row_words) + kw);
+
+        const int g = (k + k_lane) >> 6;
+        const size_t g00 = size_t(g);
+        const size_t g01 = 8ul * size_t(row_groups) + size_t(g);
+        const size_t g10 = 16ul * size_t(row_groups) + size_t(g);
+        const size_t g11 = 24ul * size_t(row_groups) + size_t(g);
+        const float s00 = float(s_base[g00]), b00 = float(b_base[g00]);
+        const float s01 = float(s_base[g01]), b01 = float(b_base[g01]);
+        const float s10 = float(s_base[g10]), b10 = float(b_base[g10]);
+        const float s11 = float(s_base[g11]), b11 = float(b_base[g11]);
+
+        const device uint4* xp0 = (const device uint4*)(x_base + size_t(k));
+        #pragma clang loop unroll(full)
+        for (short word = 0; word < TK / 2; ++word) {
+            const uint4 xv0 = x_row0 ? xp0[word] : uint4(0u);
+            const uint w00 = v00[word];
+            const uint w01 = v01[word];
+            const uint w10 = v10[word];
+            const uint w11 = v11[word];
+
+            #pragma clang loop unroll(full)
+            for (short sub = 0; sub < 2; ++sub) {
+                const vec<bfloat16_t, 4> a0 = as_type<vec<bfloat16_t, 4>>(sub == 0 ? xv0.xy : xv0.zw);
+                ct_a[0] = a0[0]; ct_a[1] = a0[1]; ct_a[2] = a0[2]; ct_a[3] = a0[3];
+                ct_a[4] = bfloat16_t(0.0f); ct_a[5] = bfloat16_t(0.0f);
+                ct_a[6] = bfloat16_t(0.0f); ct_a[7] = bfloat16_t(0.0f);
+
+                const short shift = sub ? 16 : 0;
+                const uint q00 = w00 >> shift;
+                const uint q01 = w01 >> shift;
+                const uint q10 = w10 >> shift;
+                const uint q11 = w11 >> shift;
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 4; ++j) {
+                    ct_b[0  + j] = bfloat16_t(s00 * float((q00 >> (4 * j)) & 0xFu) + b00);
+                    ct_b[4  + j] = bfloat16_t(s01 * float((q01 >> (4 * j)) & 0xFu) + b01);
+                    ct_b[8  + j] = bfloat16_t(s10 * float((q10 >> (4 * j)) & 0xFu) + b10);
+                    ct_b[12 + j] = bfloat16_t(s11 * float((q11 >> (4 * j)) & 0xFu) + b11);
+                }
+                gemm_op.run(ct_a, ct_b, ct_c);
+            }
+        }
+    }
+
+    constexpr int BN_STRIDE = BN + 1;
+    threadgroup float Ps[(WK - 1) * 8 * BN_STRIDE];
+    if (sgi > 0u) {
+        threadgroup float* dst = Ps + (sgi - 1u) * 8u * uint(BN_STRIDE) + uint(fm) * uint(BN_STRIDE);
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+            dst[int(fn) + int(j)] = ct_c[j];
+            dst[16 + int(fn) + int(j)] = ct_c[8 + j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 0u) {
+        for (int i = 0; i < WK - 1; ++i) {
+            const threadgroup float* src = Ps + i * 8 * BN_STRIDE + int(fm) * BN_STRIDE;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) {
+                ct_c[j] += src[int(fn) + int(j)];
+                ct_c[8 + j] += src[16 + int(fn) + int(j)];
+            }
+        }
+        if (int(fm) < M) {
+            device bfloat16_t* yr = y_out + size_t(fm) * size_t(N);
+            vec<bfloat16_t, 4> o0, o1;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) {
+                o0[j] = bfloat16_t(ct_c[j]);
+                o1[j] = bfloat16_t(ct_c[8 + j]);
+            }
+            if ((reinterpret_cast<ulong>(yr) & 7ul) == 0ul) {
+                *(device vec<bfloat16_t, 4>*)(yr + int(fn)) = o0;
+                *(device vec<bfloat16_t, 4>*)(yr + 16 + int(fn)) = o1;
+            } else {
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 4; ++j) {
+                    yr[int(fn) + int(j)] = o0[j];
+                    yr[16 + int(fn) + int(j)] = o1[j];
                 }
             }
         }

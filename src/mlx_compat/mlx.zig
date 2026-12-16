@@ -275,10 +275,12 @@ pub fn check(ret: c_int) !void {
 // ── Auto-Pipelined Single-Queue Stream + 16-Entry Epoch Ring + TinyConstRing ─
 
 const DEFAULT_CB_DISPATCHES: u32 = 48;
-const DEFAULT_PREFILL_EARLY_KICK_DISPATCHES: u32 = 8;
+const DEFAULT_GRAPH_CB_DISPATCHES: u32 = 2048;
+const DEFAULT_PREFILL_EARLY_KICK_DISPATCHES: u32 = 64;
 const DEFAULT_PREFILL_CB_DISPATCHES: u32 = 4096;
-// True prefill threshold (>= 4M elems, e.g. 2048 tokens * 2048 hidden) so decode/commit/draft
-// tensors (GDN state_out 524K elems, DFlash2 attn split partials 704K elems) keep 48-dispatch CBs.
+// True prefill threshold (>= 4M elems, e.g. 2048 tokens * 2048 hidden) so eager decode/commit/draft
+// tensors (GDN state_out 524K elems, DFlash2 attn split partials 704K elems) keep 48-dispatch CBs,
+// while precompiled NativeGraph decode CBs coalesce up to DEFAULT_GRAPH_CB_DISPATCHES.
 const HEAVY_OP_ELEM_THRESHOLD: usize = 4 * 1024 * 1024;
 const DEFAULT_ASYNC_EVAL_MIN_DISPATCHES: u32 = 4096;
 const DEFAULT_DIRECT_EARLY_KICK: u32 = 64;
@@ -409,6 +411,22 @@ fn resolveCbDispatchThreshold() u32 {
         } else |_| {}
     }
     return DEFAULT_CB_DISPATCHES;
+}
+
+fn resolveGraphCbDispatchThreshold() u32 {
+    if (std.c.getenv("QS_GRAPH_CB_DISPATCHES")) |p| {
+        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+        if (std.fmt.parseInt(u32, s, 10)) |v| {
+            return std.math.clamp(v, 1, 8192);
+        } else |_| {}
+    }
+    if (std.c.getenv("QS_CB_DISPATCHES")) |p| {
+        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+        if (std.fmt.parseInt(u32, s, 10)) |v| {
+            return std.math.clamp(v, 1, 8192);
+        } else |_| {}
+    }
+    return DEFAULT_GRAPH_CB_DISPATCHES;
 }
 
 fn resolvePrefillCbDispatchThreshold() u32 {
@@ -858,8 +876,10 @@ const ActiveStream = struct {
     open_epoch: u64 = 0,
     pending_dispatches: u32 = 0,
     cb_has_heavy_op: bool = false,
+    cb_has_graph_replay: bool = false,
     prefill_early_kicked: bool = false,
     max_dispatches_per_cb: u32 = DEFAULT_CB_DISPATCHES,
+    graph_dispatches_per_cb: u32 = DEFAULT_GRAPH_CB_DISPATCHES,
     prefill_early_kick_dispatches: u32 = DEFAULT_PREFILL_EARLY_KICK_DISPATCHES,
     prefill_dispatches_per_cb: u32 = DEFAULT_PREFILL_CB_DISPATCHES,
     async_eval_min_dispatches: u32 = DEFAULT_ASYNC_EVAL_MIN_DISPATCHES,
@@ -901,8 +921,10 @@ const ActiveStream = struct {
         self.open_epoch = 0;
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
+        self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
         self.max_dispatches_per_cb = resolveCbDispatchThreshold();
+        self.graph_dispatches_per_cb = resolveGraphCbDispatchThreshold();
         self.prefill_dispatches_per_cb = resolvePrefillCbDispatchThreshold();
         self.prefill_early_kick_dispatches = @min(resolvePrefillEarlyKickThreshold(), self.prefill_dispatches_per_cb);
         self.async_eval_min_dispatches = resolveAsyncEvalMinDispatches();
@@ -1012,6 +1034,7 @@ const ActiveStream = struct {
         self.open_epoch_atomic.store(self.open_epoch, .release);
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
+        self.cb_has_graph_replay = false;
         self.barrier_tracker.enabled = use_concurrent or (self.fence != null);
         self.barrier_tracker.reset();
         self.has_open_cb.store(true, .release);
@@ -1062,6 +1085,7 @@ const ActiveStream = struct {
         self.open_epoch_atomic.store(self.open_epoch, .release);
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
+        self.cb_has_graph_replay = false;
         self.barrier_tracker.enabled = use_concurrent or (self.fence != null);
         self.barrier_tracker.reset();
         self.has_open_cb.store(true, .release);
@@ -1073,6 +1097,9 @@ const ActiveStream = struct {
                 return self.prefill_early_kick_dispatches;
             }
             return self.prefill_dispatches_per_cb;
+        }
+        if (self.cb_has_graph_replay) {
+            return self.graph_dispatches_per_cb;
         }
         return self.max_dispatches_per_cb;
     }
@@ -1133,6 +1160,7 @@ const ActiveStream = struct {
         const was_heavy = self.cb_has_heavy_op;
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
+        self.cb_has_graph_replay = false;
         if (was_heavy) {
             self.prefill_early_kicked = true;
         }
@@ -1253,7 +1281,10 @@ const ActiveStream = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.isEpochCompleted(target_epoch)) return;
-        if (self.open_cb != null and target_epoch >= self.open_epoch) {
+        // Always flush any open CB before blocking on an earlier epoch: otherwise the CPU holds
+        // `self.open_cb` open and unsubmitted across `wait_cb.wait()` (e.g. waiting on overlapped
+        // DFlash2 draft while `commitRound` sits unsubmitted), leaving a ~0.45 ms dead GPU bubble.
+        if (self.open_cb != null) {
             try self.flushAsyncLocked();
         }
         if (self.isEpochCompleted(target_epoch)) {
@@ -3533,6 +3564,7 @@ pub const NativeGraph = struct {
 
             const added = enc.dispatch_count -| before;
             rt.streams[0].pending_dispatches += @max(added, 1);
+            rt.streams[0].cb_has_graph_replay = true;
             const limit = rt.streams[0].currentCbLimit();
             if (rt.streams[0].pending_dispatches >= limit) {
                 try rt.streams[0].flushAsyncLocked();
@@ -6444,21 +6476,37 @@ fn fillBoxConstant(out: *ArrayBox, val_f64: f64, raw_bits_opt: ?u64) ext.Error!v
         .int64 => @bitCast(safeFloatToInt(i64, val_f64)),
     };
 
-    // Vectorized 64-bit fill fast path (4x fewer threads for BF16/F16, 2x for F32/I32, 8x for U8/bool)
-    // whenever the contiguous destination buffer is 8-byte aligned and >= 64 bytes.
+    // Vectorized 128-bit x4 (64 B/thread) or 64-bit fill fast path whenever contiguous.
     const nb = out.tensor.nbytes();
     const elem_bs = dt.byteSize();
     if (out.tensor.mtl_buf != null and out.tensor.isRowContiguous() and
         nb >= 64 and (nb & 7) == 0 and (out.tensor.byte_offset & 7) == 0)
     {
+        const pat64: u64 = switch (elem_bs) {
+            1 => (bits & 0xFF) * 0x0101_0101_0101_0101,
+            2 => (bits & 0xFFFF) * 0x0001_0001_0001_0001,
+            4 => (bits & 0xFFFF_FFFF) | ((bits & 0xFFFF_FFFF) << 32),
+            8 => bits,
+            else => return ext.Error.InvalidDType,
+        };
+        if (nb >= 256 and (nb & 15) == 0 and (out.tensor.byte_offset & 15) == 0) {
+            if (std.math.cast(u32, nb >> 4)) |cnt16| {
+                const params128: QsFill64Params = .{ .count = cnt16, .val_u64 = pat64 };
+                const Runner128 = struct {
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, ot: ext.Tensor, p: QsFill64Params) ext.Error!void {
+                        const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_fill_u128x4");
+                        enc.setPipeline(pso);
+                        try enc.setTensor(ot, 0);
+                        try enc.setValue(QsFill64Params, &p, 1);
+                        const n_thr = (p.count - 1) / 4 + 1;
+                        try enc.dispatchThreads(.{ n_thr, 1, 1 }, .{ @min(n_thr, 256), 1, 1 });
+                    }
+                };
+                try encodeOp(&.{}, &.{out}, Runner128.run, .{ out.tensor, params128 });
+                return;
+            }
+        }
         if (std.math.cast(u32, nb >> 3)) |cnt64| {
-            const pat64: u64 = switch (elem_bs) {
-                1 => (bits & 0xFF) * 0x0101_0101_0101_0101,
-                2 => (bits & 0xFFFF) * 0x0001_0001_0001_0001,
-                4 => (bits & 0xFFFF_FFFF) | ((bits & 0xFFFF_FFFF) << 32),
-                8 => bits,
-                else => return ext.Error.InvalidDType,
-            };
             const params64: QsFill64Params = .{ .count = cnt64, .val_u64 = pat64 };
             const Runner64 = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, ot: ext.Tensor, p: QsFill64Params) ext.Error!void {
