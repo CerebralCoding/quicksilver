@@ -136,10 +136,15 @@ const TEXT_RULES = [_]PatternRule{
     .{ .needle = "subprocess.Popen", .severity = .medium, .rule = "shell-exec", .require_word_end = true },
     .{ .needle = "subprocess.run", .severity = .medium, .rule = "shell-exec", .require_word_end = true },
     .{ .needle = "subprocess.call", .severity = .medium, .rule = "shell-exec", .require_word_end = true },
-    .{ .needle = "eval(", .severity = .medium, .rule = "dynamic-eval", .require_word_start = true },
-    .{ .needle = "exec(", .severity = .medium, .rule = "dynamic-exec", .require_word_start = true },
     .{ .needle = "addSystemCommand", .severity = .medium, .rule = "build-exec", .require_word_start = true, .require_word_end = true },
     .{ .needle = "std.process.Child", .severity = .medium, .rule = "process-spawn", .require_word_start = true, .require_word_end = true },
+};
+
+// Dynamic source evaluation builtins. Zig has no runtime `eval`/`exec`, so only these rules are
+// skipped for `.zig` sources (where `fn eval(` and `p.eval()` are ordinary identifiers).
+const DYNAMIC_CODE_RULES = [_]PatternRule{
+    .{ .needle = "eval(", .severity = .medium, .rule = "dynamic-eval", .require_word_start = true },
+    .{ .needle = "exec(", .severity = .medium, .rule = "dynamic-exec", .require_word_start = true },
 };
 
 const UNSAFE_WEIGHT_EXTS = [_][]const u8{
@@ -209,6 +214,10 @@ fn pathBasename(path: []const u8) []const u8 {
 
 fn isCargoBuildScript(path: []const u8) bool {
     return std.ascii.eqlIgnoreCase(pathBasename(path), "build.rs");
+}
+
+fn isZigSource(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".zig");
 }
 
 fn isCMakeFile(path: []const u8) bool {
@@ -558,6 +567,13 @@ fn scanLine(report: *ScanReport, path: []const u8, line_no: usize, line: []const
     for (TEXT_RULES) |rule| {
         if (ruleMatchesLine(line, rule)) {
             try report.addFinding(rule.severity, path, line_no, rule.rule, capped);
+        }
+    }
+    if (!isZigSource(path)) {
+        for (DYNAMIC_CODE_RULES) |rule| {
+            if (ruleMatchesLine(line, rule)) {
+                try report.addFinding(rule.severity, path, line_no, rule.rule, capped);
+            }
         }
     }
     try scanBuildScriptLine(report, path, line_no, line, capped);
@@ -1062,6 +1078,7 @@ test "quickpack.scanner: extended rules (pipe variants, base64 -D, exec, subproc
         \\echo aGVsbG8= | BASE64 -D
         \\AutoModel.from_pretrained("x", trust_remote_code = True)
         \\exec(compile(src, "x", "exec"))
+        \\eval("1 + 1")
         \\subprocess.run(["id"])
         \\subprocess.call(["id"])
         \\b.addSystemCommand(&.{"sh"})
@@ -1071,11 +1088,45 @@ test "quickpack.scanner: extended rules (pipe variants, base64 -D, exec, subproc
     try std.testing.expect(hasFindingRule(&rep, .high, "pipe-to-shell"));
     try std.testing.expect(hasFindingRule(&rep, .high, "obfuscated-payload"));
     try std.testing.expect(hasFindingRule(&rep, .high, "remote-code-exec"));
+    try std.testing.expect(hasFindingRule(&rep, .medium, "dynamic-eval"));
     try std.testing.expect(hasFindingRule(&rep, .medium, "dynamic-exec"));
     try std.testing.expect(hasFindingRule(&rep, .medium, "shell-exec"));
     try std.testing.expect(hasFindingRule(&rep, .medium, "build-exec"));
     try std.testing.expect(hasFindingRule(&rep, .medium, "process-spawn"));
     try std.testing.expect(rep.high_count >= 5);
+}
+
+test "quickpack.scanner: Zig eval/exec methods are not dynamic-eval findings, other languages still flagged" {
+    var zig_rep = ScanReport.init(std.testing.allocator);
+    defer zig_rep.deinit();
+
+    const zig_src =
+        \\const PpExprParser = struct {
+        \\    fn eval(self: *PpExprParser) ?i64 {
+        \\        return self.exec();
+        \\    }
+        \\};
+        \\fn parse(p: *PpExprParser) ?i64 {
+        \\    return p.eval();
+        \\}
+    ;
+    try scanTextBuffer(&zig_rep, "src/custom_kernel.zig", zig_src);
+    try std.testing.expectEqual(@as(usize, 0), zig_rep.medium_count);
+    try std.testing.expectEqual(@as(usize, 0), zig_rep.high_count);
+
+    // Case-insensitive extension match must also stay clean.
+    try scanTextBuffer(&zig_rep, "src/other.ZIG", zig_src);
+    try std.testing.expectEqual(@as(usize, 0), zig_rep.medium_count);
+
+    var py_rep = ScanReport.init(std.testing.allocator);
+    defer py_rep.deinit();
+    const py_src =
+        \\result = eval(user_input)
+        \\exec(user_input)
+    ;
+    try scanTextBuffer(&py_rep, "pkg/install.py", py_src);
+    try std.testing.expect(hasFindingRule(&py_rep, .medium, "dynamic-eval"));
+    try std.testing.expect(hasFindingRule(&py_rep, .medium, "dynamic-exec"));
 }
 
 test "quickpack.scanner: nonexistent target, symlinks, FIFO, spoofed weights, NUL in text, >2 MiB padding, and .git/hooks" {
