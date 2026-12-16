@@ -155,13 +155,23 @@ class Inputs(unittest.TestCase):
         archive = self.lib.parent/"demo.tar.gz"
         with tarfile.open(archive, "w:gz") as out:
             out.add(self.lib, arcname="nested/math")
+        requests = []
         def serve(*args, **kw):
+            requests.append(True)
             return http.server.SimpleHTTPRequestHandler(*args, directory=self.lib.parent, **kw)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             url = f"http://127.0.0.1:{server.server_port}"
             try:
+                for suffix in ("", "#sha256=abc", "#sha256="+"z"*64):
+                    self.call("add", f"{url}/math/data.txt{suffix}", "--name", "invalid", reject=True)
+                self.assertEqual(requests, [])
+                (self.lib.parent/"invalid.tar.gz").write_bytes(b"invalid archive")
+                bad = subprocess.run([qpk, "install", f"{url}/invalid.tar.gz//nested/math#sha256={'0'*64}"],
+                                     cwd=self.project, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("SHA-256 mismatch", bad.stderr)
                 self.call("add", f"{url}/math/data.txt#sha256={digest}", "--name", "text")
                 self.call("add", f"{url}/demo.tar.gz//nested/math", "--name", "archive",
                           "--sha256", hashlib.sha256(archive.read_bytes()).hexdigest())

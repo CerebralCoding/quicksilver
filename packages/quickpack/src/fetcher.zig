@@ -78,6 +78,15 @@ fn formatHex32(digest: [32]u8) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
+fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8, expected: []const u8) FetchError!void {
+    try runCmd(io, &.{ "curl", "-q", "-fL", "--proto", "=http,https", "--retry", "3", "-o", path, "--", url }, .inherit);
+    const digest = try sha256File(a, path);
+    if (!std.ascii.eqlIgnoreCase(expected, &digest)) {
+        std.debug.print("qpk: SHA-256 mismatch for download: expected {s}, got {s}\n", .{ expected, digest });
+        return FetchError.HashMismatch;
+    }
+}
+
 /// Computes streaming SHA-256 of a single file using constant 64 KiB memory (safe for 50 GB weights!).
 pub fn sha256File(allocator: Allocator, path: []const u8) FetchError![64]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
@@ -856,7 +865,6 @@ pub fn installDepWithOptions(
 
     var url_dest_file: ?[]u8 = null;
     defer if (url_dest_file) |df| allocator.free(df);
-    var archive_file_digest: ?[64]u8 = null;
     var computed_pre_digest: ?[64]u8 = null;
 
     // Clean up partially downloaded or hash-mismatched installs on any error.
@@ -899,6 +907,11 @@ pub fn installDepWithOptions(
             }
         },
         .url => {
+            const expected = dep.sha256 orelse "";
+            if (!manifest.validDigest(expected)) {
+                std.debug.print("qpk: direct download '{s}' requires a 64-digit publisher SHA-256 via --sha256 or #sha256=\n", .{dep.name});
+                return FetchError.HashMismatch;
+            }
             const url = dep.url orelse return FetchError.MissingSourceField;
             if (!(std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) or !manifest.isSafeGitUrl(url)) {
                 return FetchError.MissingSourceField;
@@ -915,8 +928,7 @@ pub fn installDepWithOptions(
 
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
-                try runCmd(io, &.{ "curl", "-fL", "--retry", "3", "-o", archive_file, "--", url }, .inherit);
-                archive_file_digest = try sha256File(allocator, archive_file);
+                try downloadVerified(allocator, io, url, archive_file, expected);
                 computed_pre_digest = try extractArchiveSubdirInStaging(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent);
                 resolved = try std.fmt.allocPrint(allocator, "{s}//{s}", .{ url, subdir });
             } else {
@@ -924,7 +936,7 @@ pub fn installDepWithOptions(
                 cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                 const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
                 url_dest_file = dest_file;
-                try runCmd(io, &.{ "curl", "-fL", "--retry", "3", "-o", dest_file, "--", url }, .inherit);
+                try downloadVerified(allocator, io, url, dest_file, expected);
                 resolved = try allocator.dupe(u8, url);
             }
         },
@@ -1128,16 +1140,10 @@ pub fn installDepWithOptions(
     try runParanoidScan(allocator, install_rel, dep.name);
 
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
-    // For direct `.url` downloads/archives, accept either the downloaded file/archive's raw SHA-256
-    // or the extracted directory tree hash.
+    // URL downloads have already been checked against their raw bytes.
     const pre_digest = computed_pre_digest orelse try sha256Path(allocator, install_rel);
     if (dep.sha256) |expected| {
-        var matched = std.ascii.eqlIgnoreCase(expected, &pre_digest);
-        if (!matched) {
-            if (archive_file_digest) |ad| {
-                if (std.ascii.eqlIgnoreCase(expected, &ad)) matched = true;
-            }
-        }
+        var matched = dep.source == .url or std.ascii.eqlIgnoreCase(expected, &pre_digest);
         if (!matched) {
             if (url_dest_file) |df| {
                 const file_digest = try sha256File(allocator, df);

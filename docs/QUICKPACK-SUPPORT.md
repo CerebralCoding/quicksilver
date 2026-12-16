@@ -53,7 +53,7 @@ qpk add "https://example.org/archive.tar.gz//project/pkg#sha256=$SHA256" --name 
 qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 ```
 
-Use a known digest from the publisher. A direct file needs license evidence, for example an SPDX header in a supported text file. The archive form extracts the named subdirectory. Local directories are copied, so edits to the installed copy do not edit the source. Use a full install before frozen replay when only some roots have been installed.
+Direct HTTP and HTTPS assets require a 64-digit SHA-256 from the publisher. For archives use the digest of the downloaded archive. Quickpack checks it before extraction. Replace older extracted-tree pins with the publisher’s archive digest before upgrading. A direct file needs license evidence, for example an SPDX header in a supported text file. The archive form extracts the named subdirectory. Local directories are copied, so edits to the installed copy do not edit the source. Use a full install before frozen replay when only some roots have been installed.
 
 ## Reproduce acceptance
 

@@ -1475,7 +1475,7 @@ pub const LockEntry = struct {
     }
 };
 
-fn validDigest(value: []const u8) bool {
+pub fn validDigest(value: []const u8) bool {
     if (value.len != 64) return false;
     for (value) |c| if (!std.ascii.isHex(c)) return false;
     return true;
