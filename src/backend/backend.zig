@@ -181,6 +181,7 @@ pub const VTable = struct {
     cmdBeginComputeConcurrent: ?*const fn (cmd: *anyopaque) Error!*anyopaque = null,
     encSetKernel: *const fn (enc: *anyopaque, kernel: *anyopaque) void,
     encSetBuffer: *const fn (enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void,
+    encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) void = null,
     encSetBytes: *const fn (enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void,
     encSetSharedMem: *const fn (enc: *anyopaque, len: usize, slot: u32) void,
     encBarrier: *const fn (enc: *anyopaque) void,

@@ -39,6 +39,7 @@ QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info);
 QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap);
 
 QS_HIDDEN void* qs_queue_create(void* dev);
+QS_HIDDEN void* qs_queue_create_sharing_residency(void* dev, void* primary_queue);
 QS_HIDDEN void qs_queue_release(void* queue);
 QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf);
@@ -69,10 +70,18 @@ QS_HIDDEN void* qs_pipeline_compile(
     uint32_t* out_simd_width);
 QS_HIDDEN void qs_pipeline_release(void* pso);
 
+typedef void (*QsEventNotifyFn)(void* ctx);
+
 QS_HIDDEN void* qs_shared_event_create(void* dev);
 QS_HIDDEN void qs_shared_event_release(void* ev);
 QS_HIDDEN uint64_t qs_shared_event_value(void* ev);
 QS_HIDDEN void qs_shared_event_signal_cpu(void* ev, uint64_t value);
+QS_HIDDEN int qs_shared_event_notify(void* ev, uint64_t value, QsEventNotifyFn fn, void* ctx);
+
+QS_HIDDEN void* qs_fence_create(void* dev);
+QS_HIDDEN void qs_fence_release(void* fence);
+QS_HIDDEN void qs_encoder_wait_fence(void* enc, void* fence);
+QS_HIDDEN void qs_encoder_update_fence(void* enc, void* fence);
 
 QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained);
 QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t value);
@@ -84,6 +93,7 @@ QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb);
 QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb);
 QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso);
 QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index);
+QS_HIDDEN void qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_index, uint32_t count);
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index);
 QS_HIDDEN void qs_encoder_set_tgmem(void* enc, size_t length, uint32_t index);
 QS_HIDDEN void qs_encoder_barrier_buffers(void* enc);

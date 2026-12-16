@@ -23,9 +23,13 @@ pub const MIN_CLASS_BYTES: usize = @as(usize, 1) << MIN_CLASS_SHIFT;
 pub const MAX_POOLED_BYTES: usize = @as(usize, 1) << MAX_CLASS_SHIFT;
 pub const RESIDENCY_MAX_BYTES: usize = 768 * 1024 * 1024; // 768 MiB (keeps 18K prefill slabs resident)
 pub const HAZARD_FRESH_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap for barrier-avoidance fresh alloc
+pub const CROSS_STREAM_FRESH_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for cross-stream fresh alloc; huge slabs reuse with GPU event fence
 pub const HAZARD_FRESH_MAX_BUCKET_LEN: usize = 8; // max pooled slabs/class before oldest-FIFO fallback
 pub const DEFAULT_MAX_POOL_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB
 pub const UNPOOLED_CLASS: u8 = 0xFF;
+pub const MAX_STREAMS: usize = 4;
+pub const EpochVec = [MAX_STREAMS]u64;
+pub const ZERO_EPOCHS: EpochVec = @splat(0);
 
 /// 17 powers of two (4 KiB .. 256 MiB) + 16 half-steps (6 KiB .. 192 MiB) = 33 classes.
 pub const NUM_CLASSES: usize = (@as(usize, MAX_CLASS_SHIFT - MIN_CLASS_SHIFT) * 2) + 1;
@@ -72,18 +76,21 @@ pub const PooledBuf = struct {
     class_idx: u8,
     capacity: usize,
     from_pool: bool,
+    /// Non-zero entries indicate cross-stream GPU epochs that MUST be waited on
+    /// (`encodeWaitForEvent`) before the acquiring stream writes to `buf`.
+    retired_epochs: EpochVec = ZERO_EPOCHS,
 };
 
 const BucketEntry = struct {
     buf: buffer.Buffer,
     capacity: usize,
-    retired_epoch: u64,
+    retired_epochs: EpochVec,
     lru_seq: u64,
 };
 
 const PendingFree = struct {
     buf: buffer.Buffer,
-    retired_epoch: u64,
+    retired_epochs: EpochVec,
 };
 
 fn resolveDefaultMaxPoolBytes() usize {
@@ -96,14 +103,26 @@ fn resolveDefaultMaxPoolBytes() usize {
     return DEFAULT_MAX_POOL_BYTES;
 }
 
+var g_pool_miss_log: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on, 2=off
+
+inline fn poolMissLogEnabled() bool {
+    const v = g_pool_miss_log.load(.monotonic);
+    if (v != 0) return v == 1;
+    const on = if (std.c.getenv("QUICKSILVER_POOL_MISS_LOG")) |p| p[0] == '1' else false;
+    g_pool_miss_log.store(if (on) 1 else 2, .monotonic);
+    return on;
+}
+
 pub const SlabPool = struct {
     allocator: std.mem.Allocator,
     dev: device.Device,
     queue: device.Stream,
     event: device.Event,
+    stream_events: [MAX_STREAMS]?device.Event = @splat(null),
+    has_secondary_streams: bool = false,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     next_epoch: u64 = 0,
-    cached_completed_epoch: u64 = 0,
+    cached_completed: EpochVec = ZERO_EPOCHS,
     reap_probe_counter: u32 = 0,
     max_pool_bytes: usize = DEFAULT_MAX_POOL_BYTES,
     live_pooled_bytes: usize = 0,
@@ -118,14 +137,37 @@ pub const SlabPool = struct {
         var pending: std.ArrayListUnmanaged(PendingFree) = .empty;
         pending.ensureTotalCapacity(allocator, 64) catch return types.Error.OutOfMemory;
 
+        var stream_evs: [MAX_STREAMS]?device.Event = @splat(null);
+        stream_evs[0] = ev;
+
         return .{
             .allocator = allocator,
             .dev = dev,
             .queue = queue,
             .event = ev,
+            .stream_events = stream_evs,
             .max_pool_bytes = resolveDefaultMaxPoolBytes(),
             .pending_free = pending,
         };
+    }
+
+    /// Register a secondary stream's `Event` (non-owning) so cross-stream slab reuse and
+    /// deferred frees observe completion across all active GPU queues.
+    pub fn registerStreamEvent(self: *SlabPool, stream_id: u8, ev: device.Event) void {
+        if (stream_id == 0 or stream_id >= MAX_STREAMS) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.stream_events[stream_id] = ev;
+        self.has_secondary_streams = true;
+    }
+
+    /// Unregister a secondary stream's `Event` after syncing and before releasing that `Event`.
+    pub fn unregisterStreamEvent(self: *SlabPool, stream_id: u8) void {
+        if (stream_id == 0 or stream_id >= MAX_STREAMS) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.stream_events[stream_id] = null;
+        self.cached_completed[stream_id] = std.math.maxInt(u64);
     }
 
     pub fn deinit(self: *SlabPool) void {
@@ -169,36 +211,39 @@ pub const SlabPool = struct {
         return self.event.signaledValue();
     }
 
-    /// Acquire a GPU buffer for CPU host writes (strictly waits for `retired_epoch <= completed`).
+    /// Acquire a GPU buffer for CPU host writes (strictly waits for all streams' `retired_epochs <= completed`).
     pub fn acquire(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, false, &.{}, &.{});
+        return self.acquireImpl(min_bytes, false, 0, &.{}, &.{});
     }
 
-    /// Acquire a GPU buffer strictly for GPU-written dispatches on the SAME serial command queue.
-    /// Metal serial queues execute FIFO, so any idle slab freed on the same serial queue can be
-    /// immediately reused by the next GPU dispatch without waiting for `completedEpoch()` (eliminates
-    /// 250+ GB of fresh VM page-faulting buffers during 40-layer 16K/1M prefill!).
-    /// Uses FIFO (oldest-released first) ordering so consecutive concurrent waves rotate through
-    /// distinct slabs instead of immediately re-acquiring a just-freed buffer.
+    /// Acquire a GPU buffer strictly for GPU-written dispatches on stream 0.
     pub fn acquireForGpu(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, true, &.{}, &.{});
+        return self.acquireImpl(min_bytes, true, 0, &.{}, &.{});
     }
 
-    /// Barrier-aware FIFO GPU acquire for `MTLDispatchTypeConcurrent` encoders.
-    /// Picks the oldest (lowest-index) ready slab in the size class whose raw `MTLBuffer` handle
-    /// is NOT in `avoid_a` (`dirty_writes`) or `avoid_b` (`recent_reads`), eliminating false
-    /// GPU-wide WAR/WAW `memoryBarrierBuffers()` stalls across independent concurrent ops.
-    /// If every pooled slab in the class is currently referenced by the open encoder, allocates a
-    /// fresh slab when `class_bytes <= HAZARD_FRESH_MAX_BYTES`, `bucket.items.len < HAZARD_FRESH_MAX_BUCKET_LEN`,
-    /// and `live_pooled_bytes + class_bytes <= max_pool_bytes`; otherwise falls back to oldest-FIFO
-    /// reuse (where `ConcurrentBarrierTracker` inserts the exact WAR/WAW barrier for 0-ULP safety).
+    /// Barrier-aware FIFO GPU acquire on stream 0 for `MTLDispatchTypeConcurrent` encoders.
     pub fn acquireForGpuAvoiding(
         self: *SlabPool,
         min_bytes: usize,
         avoid_a: []const *anyopaque,
         avoid_b: []const *anyopaque,
     ) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, true, avoid_a, avoid_b);
+        return self.acquireImpl(min_bytes, true, 0, avoid_a, avoid_b);
+    }
+
+    /// Multi-stream barrier-aware FIFO GPU acquire on `stream_id` (`0..MAX_STREAMS-1`).
+    /// Prefers slabs completed on all other streams; for huge slabs (> 64 MiB) or when at
+    /// bucket/pool cap, returns the slab with its exact `retired_epochs` fence so the caller
+    /// encodes a GPU-side `encodeWaitForEvent` before writing.
+    pub fn acquireForGpuOnStream(
+        self: *SlabPool,
+        min_bytes: usize,
+        stream_id: u8,
+        avoid_a: []const *anyopaque,
+        avoid_b: []const *anyopaque,
+    ) types.Error!PooledBuf {
+        const sid: u8 = if (stream_id < MAX_STREAMS) stream_id else 0;
+        return self.acquireImpl(min_bytes, true, sid, avoid_a, avoid_b);
     }
 
     inline fn isAvoided(raw: *anyopaque, avoid_a: []const *anyopaque, avoid_b: []const *anyopaque) bool {
@@ -211,20 +256,49 @@ pub const SlabPool = struct {
         return false;
     }
 
-    inline fn refreshCompletedLocked(self: *SlabPool) u64 {
-        const hw = self.event.signaledValue();
-        if (hw > self.cached_completed_epoch) {
-            self.cached_completed_epoch = hw;
+    inline fn allCompleted(eps: EpochVec, completed: EpochVec) bool {
+        inline for (0..MAX_STREAMS) |k| {
+            if (eps[k] > completed[k]) return false;
         }
-        return self.cached_completed_epoch;
+        return true;
+    }
+
+    inline fn otherStreamsCompleted(eps: EpochVec, completed: EpochVec, stream_id: u8) bool {
+        inline for (0..MAX_STREAMS) |k| {
+            if (k != stream_id and eps[k] > completed[k]) return false;
+        }
+        return true;
+    }
+
+    inline fn uncompletedEpochs(eps: EpochVec, completed: EpochVec) EpochVec {
+        var out = eps;
+        inline for (0..MAX_STREAMS) |k| {
+            if (out[k] <= completed[k]) out[k] = 0;
+        }
+        return out;
+    }
+
+    inline fn refreshCompletedLocked(self: *SlabPool) EpochVec {
+        const hw0 = self.event.signaledValue();
+        if (hw0 > self.cached_completed[0]) {
+            self.cached_completed[0] = hw0;
+        }
+        if (self.has_secondary_streams) {
+            inline for (1..MAX_STREAMS) |k| {
+                if (self.stream_events[k]) |ev| {
+                    const hwk = ev.signaledValue();
+                    if (hwk > self.cached_completed[k]) {
+                        self.cached_completed[k] = hwk;
+                    }
+                }
+            }
+        }
+        return self.cached_completed;
     }
 
     /// Lazily reap `pending_free` without issuing an Obj-C `[MTLSharedEvent signaledValue]`
     /// call when `pending_free` is empty (the 99.9%+ steady-state hot path).
-    /// When `pending_free` is non-empty, first reaps using `cached_completed_epoch`, then queries
-    /// the live event when `force_refresh` is true, backlog reaches >= 8, or every 16th probe so
-    /// even a single deferred unpooled buffer is reclaimed promptly once its GPU epoch finishes.
-    fn reapPendingLazyLocked(self: *SlabPool, refreshed: *bool, completed: *u64, force_refresh: bool) void {
+    fn reapPendingLazyLocked(self: *SlabPool, refreshed: *bool, completed: *EpochVec, force_refresh: bool) void {
         if (self.pending_free.items.len == 0) return;
 
         self.reapCompletedLocked(completed.*);
@@ -247,6 +321,7 @@ pub const SlabPool = struct {
         self: *SlabPool,
         min_bytes: usize,
         same_serial_gpu_only: bool,
+        stream_id: u8,
         avoid_a: []const *anyopaque,
         avoid_b: []const *anyopaque,
     ) types.Error!PooledBuf {
@@ -257,16 +332,17 @@ pub const SlabPool = struct {
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
             var refreshed = false;
-            var completed = self.cached_completed_epoch;
+            var completed = self.cached_completed;
 
             if (class_opt) |cidx| {
                 const bucket = &self.buckets[cidx];
                 if (same_serial_gpu_only) {
-                    // Barrier-aware FIFO reuse for GPU-only dispatches on the same serial queue
-                    // with ZERO Obj-C `signaledValue()` calls when `pending_free` is empty.
+                    // Barrier-aware FIFO reuse for GPU-only dispatches on `stream_id`.
                     if (bucket.items.len > 0) {
                         const has_avoid = (avoid_a.len > 0 or avoid_b.len > 0);
-                        if (!has_avoid) {
+                        const multi = self.has_secondary_streams;
+
+                        if (!has_avoid and !multi) {
                             const ent = bucket.orderedRemove(0);
                             self.live_pooled_bytes -= ent.capacity;
                             if (self.pending_free.items.len > 0) {
@@ -277,11 +353,15 @@ pub const SlabPool = struct {
                                 .class_idx = cidx,
                                 .capacity = ent.capacity,
                                 .from_pool = true,
+                                .retired_epochs = uncompletedEpochs(ent.retired_epochs, completed),
                             };
                         }
 
+                        // Pass 1: find oldest (FIFO) non-avoided entry already completed on all other streams.
+                        var any_non_avoided_cross_busy = false;
                         for (bucket.items, 0..) |ent, idx| {
-                            if (!isAvoided(ent.buf.raw, avoid_a, avoid_b)) {
+                            if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
+                            if (!multi or otherStreamsCompleted(ent.retired_epochs, completed, stream_id)) {
                                 const picked = bucket.orderedRemove(idx);
                                 self.live_pooled_bytes -= picked.capacity;
                                 if (self.pending_free.items.len > 0) {
@@ -292,20 +372,68 @@ pub const SlabPool = struct {
                                     .class_idx = cidx,
                                     .capacity = picked.capacity,
                                     .from_pool = true,
+                                    .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed),
                                 };
+                            }
+                            any_non_avoided_cross_busy = true;
+                        }
+
+                        // Pass 2 (multi-stream only): refresh live events once before deciding to
+                        // allocate fresh or emit a cross-stream GPU wait fence.
+                        if (any_non_avoided_cross_busy and !refreshed) {
+                            completed = self.refreshCompletedLocked();
+                            refreshed = true;
+                            for (bucket.items, 0..) |ent, idx| {
+                                if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
+                                if (otherStreamsCompleted(ent.retired_epochs, completed, stream_id)) {
+                                    const picked = bucket.orderedRemove(idx);
+                                    self.live_pooled_bytes -= picked.capacity;
+                                    if (self.pending_free.items.len > 0) {
+                                        self.reapCompletedLocked(completed);
+                                    }
+                                    return .{
+                                        .buf = picked.buf,
+                                        .class_idx = cidx,
+                                        .capacity = picked.capacity,
+                                        .from_pool = true,
+                                        .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed),
+                                    };
+                                }
                             }
                         }
 
-                        // All pooled slabs in this class are tracked by the active concurrent encoder.
-                        // Prefer a bounded fresh slab for small/medium temps over a GPU-wide barrier.
+                        // Pass 3: every ready entry is either avoided by the open concurrent encoder
+                        // or still in-flight on another stream.
                         const class_bytes = CLASS_SIZES[cidx];
                         const has_headroom = self.live_pooled_bytes <= self.max_pool_bytes and
                             (self.max_pool_bytes - self.live_pooled_bytes) >= class_bytes;
-                        const alloc_fresh = class_bytes <= HAZARD_FRESH_MAX_BYTES and
+                        const fresh_cap = if (any_non_avoided_cross_busy)
+                            CROSS_STREAM_FRESH_MAX_BYTES
+                        else
+                            HAZARD_FRESH_MAX_BYTES;
+                        const alloc_fresh = class_bytes <= fresh_cap and
                             bucket.items.len < HAZARD_FRESH_MAX_BUCKET_LEN and
                             has_headroom;
                         if (!alloc_fresh) {
-                            const fallback = bucket.orderedRemove(0);
+                            // Prefer oldest non-avoided entry (carries exact cross-stream fence),
+                            // else oldest entry overall (preferring otherStreamsCompleted).
+                            var pick_idx: usize = 0;
+                            if (any_non_avoided_cross_busy) {
+                                for (bucket.items, 0..) |ent, idx| {
+                                    if (!has_avoid or !isAvoided(ent.buf.raw, avoid_a, avoid_b)) {
+                                        pick_idx = idx;
+                                        break;
+                                    }
+                                }
+                            } else if (multi) {
+                                for (bucket.items, 0..) |ent, idx| {
+                                    if (otherStreamsCompleted(ent.retired_epochs, completed, stream_id)) {
+                                        pick_idx = idx;
+                                        break;
+                                    }
+                                }
+                            }
+                            const fallback = bucket.orderedRemove(pick_idx);
                             self.live_pooled_bytes -= fallback.capacity;
                             if (self.pending_free.items.len > 0) {
                                 self.reapPendingLazyLocked(&refreshed, &completed, false);
@@ -315,15 +443,16 @@ pub const SlabPool = struct {
                                 .class_idx = cidx,
                                 .capacity = fallback.capacity,
                                 .from_pool = true,
+                                .retired_epochs = uncompletedEpochs(fallback.retired_epochs, completed),
                             };
                         }
                     }
                 } else {
-                    // CPU-writable acquire: LIFO scan against cached_completed_epoch first (0 Obj-C calls on hit).
+                    // CPU-writable acquire: LIFO scan against cached_completed first (0 Obj-C calls on hit).
                     var i: usize = bucket.items.len;
                     while (i > 0) {
                         i -= 1;
-                        if (bucket.items[i].retired_epoch <= completed) {
+                        if (allCompleted(bucket.items[i].retired_epochs, completed)) {
                             const ent = bucket.swapRemove(i);
                             self.live_pooled_bytes -= ent.capacity;
                             if (self.pending_free.items.len > 0) {
@@ -337,7 +466,7 @@ pub const SlabPool = struct {
                             };
                         }
                     }
-                    // Bucket non-empty but all entries exceed cached_completed_epoch: query live
+                    // Bucket non-empty but all entries exceed cached_completed: query live
                     // signaledValue() once so newly-completed slabs are reused instead of reallocating.
                     if (bucket.items.len > 0) {
                         completed = self.refreshCompletedLocked();
@@ -345,7 +474,7 @@ pub const SlabPool = struct {
                         var j: usize = bucket.items.len;
                         while (j > 0) {
                             j -= 1;
-                            if (bucket.items[j].retired_epoch <= completed) {
+                            if (allCompleted(bucket.items[j].retired_epochs, completed)) {
                                 const ent = bucket.swapRemove(j);
                                 self.live_pooled_bytes -= ent.capacity;
                                 if (self.pending_free.items.len > 0) {
@@ -393,6 +522,13 @@ pub const SlabPool = struct {
             try buffer.Buffer.allocDomain(self.dev, alloc_size, .unified_shared)
         else
             try buffer.Buffer.alloc(self.dev, alloc_size);
+        if (poolMissLogEnabled() and alloc_size >= (1024 * 1024)) {
+            std.debug.print("[qs-pool-miss] class={d} cap_mb={d:.2} req_mb={d:.2}\n", .{
+                class_opt orelse UNPOOLED_CLASS,
+                @as(f64, @floatFromInt(alloc_size)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(min_bytes)) / (1024.0 * 1024.0),
+            });
+        }
         if (self.shouldRegisterResidency(buf.len)) {
             // Mark residency dirty only — ActiveStream.flushAsyncLocked commits the
             // MTLResidencySet once per command buffer instead of issuing an IOGPU ioctl per alloc!
@@ -406,11 +542,15 @@ pub const SlabPool = struct {
         };
     }
 
-    /// Return a previously acquired buffer to the pool fenced on `last_use_epoch`.
-    /// Unpooled buffers (`> MAX_POOLED_BYTES`) or buffers exceeding `max_pool_bytes` are freed
-    /// immediately if `last_use_epoch <= cached_completed_epoch`, or deferred to `pending_free`.
-    /// Zero Obj-C `signaledValue()` calls on the normal pooled return path.
+    /// Return a previously acquired buffer to the pool fenced on stream 0's `last_use_epoch`.
     pub fn release(self: *SlabPool, pb: PooledBuf, last_use_epoch: u64) void {
+        var eps: EpochVec = ZERO_EPOCHS;
+        eps[0] = last_use_epoch;
+        self.releaseMulti(pb, eps);
+    }
+
+    /// Return a previously acquired buffer to the pool fenced on all streams' `retired_epochs`.
+    pub fn releaseMulti(self: *SlabPool, pb: PooledBuf, retired_epochs: EpochVec) void {
         var local_pb = pb;
 
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -421,13 +561,13 @@ pub const SlabPool = struct {
             local_pb.capacity <= self.max_pool_bytes;
 
         if (!is_poolable) {
-            self.freeOrDeferLocked(&local_pb.buf, last_use_epoch);
+            self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
             return;
         }
 
         const target = self.max_pool_bytes - local_pb.capacity;
         if (self.live_pooled_bytes > target) {
-            self.evictToLimitLocked(target, self.cached_completed_epoch);
+            self.evictToLimitLocked(target, self.cached_completed);
             if (self.live_pooled_bytes > target) {
                 const completed = self.refreshCompletedLocked();
                 if (self.pending_free.items.len > 0) {
@@ -439,7 +579,7 @@ pub const SlabPool = struct {
 
         if (self.live_pooled_bytes > target) {
             // Pool still at capacity with only in-flight slabs: free or defer this buffer.
-            self.freeOrDeferLocked(&local_pb.buf, last_use_epoch);
+            self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
             return;
         }
 
@@ -447,17 +587,17 @@ pub const SlabPool = struct {
         const entry: BucketEntry = .{
             .buf = local_pb.buf,
             .capacity = local_pb.capacity,
-            .retired_epoch = last_use_epoch,
+            .retired_epochs = retired_epochs,
             .lru_seq = self.lru_counter,
         };
         self.buckets[local_pb.class_idx].append(self.allocator, entry) catch {
-            self.freeOrDeferLocked(&local_pb.buf, last_use_epoch);
+            self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
             return;
         };
         self.live_pooled_bytes += local_pb.capacity;
     }
 
-    /// Free all `pending_free` buffers whose GPU epoch has completed.
+    /// Free all `pending_free` buffers whose GPU epochs have completed across all streams.
     pub fn reapCompleted(self: *SlabPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -468,7 +608,7 @@ pub const SlabPool = struct {
 
     /// Evict and free all idle completed buffers across every size-class bucket.
     /// Any still-in-flight entries in buckets are moved to `pending_free` so they are
-    /// freed on the next `reapCompleted` / `acquire` once their GPU epoch completes.
+    /// freed on the next `reapCompleted` / `acquire` once their GPU epochs complete.
     pub fn clearCache(self: *SlabPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -480,7 +620,7 @@ pub const SlabPool = struct {
         for (&self.buckets) |*bucket| {
             var i: usize = 0;
             while (i < bucket.items.len) {
-                if (bucket.items[i].retired_epoch <= completed) {
+                if (allCompleted(bucket.items[i].retired_epochs, completed)) {
                     var ent = bucket.swapRemove(i);
                     self.live_pooled_bytes -= ent.capacity;
                     if (self.shouldRegisterResidency(ent.buf.len)) {
@@ -492,7 +632,7 @@ pub const SlabPool = struct {
                     const ent = bucket.items[i];
                     if (self.pending_free.append(self.allocator, .{
                         .buf = ent.buf,
-                        .retired_epoch = ent.retired_epoch,
+                        .retired_epochs = ent.retired_epochs,
                     })) |_| {
                         _ = bucket.swapRemove(i);
                         self.live_pooled_bytes -= ent.capacity;
@@ -516,7 +656,7 @@ pub const SlabPool = struct {
         const prev = self.max_pool_bytes;
         self.max_pool_bytes = limit_bytes;
         if (self.live_pooled_bytes > limit_bytes) {
-            self.evictToLimitLocked(limit_bytes, self.cached_completed_epoch);
+            self.evictToLimitLocked(limit_bytes, self.cached_completed);
             if (self.live_pooled_bytes > limit_bytes) {
                 const completed = self.refreshCompletedLocked();
                 self.evictToLimitLocked(limit_bytes, completed);
@@ -549,28 +689,28 @@ pub const SlabPool = struct {
         buf.deinit();
     }
 
-    fn freeOrDeferLocked(self: *SlabPool, buf: *buffer.Buffer, last_use_epoch: u64) void {
-        if (last_use_epoch <= self.cached_completed_epoch) {
+    fn freeOrDeferLocked(self: *SlabPool, buf: *buffer.Buffer, retired_epochs: EpochVec) void {
+        if (allCompleted(retired_epochs, self.cached_completed)) {
             self.freeImmediateLocked(buf);
             return;
         }
         self.pending_free.append(self.allocator, .{
             .buf = buf.*,
-            .retired_epoch = last_use_epoch,
+            .retired_epochs = retired_epochs,
         }) catch {
-            // Host allocator OOM: re-check live event before giving up; if completed now, free safely.
-            if (last_use_epoch <= self.refreshCompletedLocked()) {
+            // Host allocator OOM: re-check live events before giving up; if completed now, free safely.
+            if (allCompleted(retired_epochs, self.refreshCompletedLocked())) {
                 self.freeImmediateLocked(buf);
             }
         };
     }
 
-    fn reapCompletedLocked(self: *SlabPool, completed: u64) void {
+    fn reapCompletedLocked(self: *SlabPool, completed: EpochVec) void {
         if (self.pending_free.items.len == 0) return;
         var evicted_residency = false;
         var i: usize = 0;
         while (i < self.pending_free.items.len) {
-            if (self.pending_free.items[i].retired_epoch <= completed) {
+            if (allCompleted(self.pending_free.items[i].retired_epochs, completed)) {
                 var pf = self.pending_free.swapRemove(i);
                 if (self.shouldRegisterResidency(pf.buf.len)) {
                     metal.evictBufferResident(self.queue.raw, pf.buf.raw);
@@ -586,7 +726,7 @@ pub const SlabPool = struct {
         }
     }
 
-    fn evictToLimitLocked(self: *SlabPool, target_bytes: usize, completed: u64) void {
+    fn evictToLimitLocked(self: *SlabPool, target_bytes: usize, completed: EpochVec) void {
         var evicted_residency = false;
         while (self.live_pooled_bytes > target_bytes) {
             var best_class: ?usize = null;
@@ -595,7 +735,7 @@ pub const SlabPool = struct {
 
             for (&self.buckets, 0..) |*bucket, cidx| {
                 for (bucket.items, 0..) |ent, idx| {
-                    if (ent.retired_epoch <= completed and ent.lru_seq < best_lru) {
+                    if (allCompleted(ent.retired_epochs, completed) and ent.lru_seq < best_lru) {
                         best_lru = ent.lru_seq;
                         best_class = cidx;
                         best_idx = idx;

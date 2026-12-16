@@ -429,6 +429,79 @@ kernel void qs_bin_bf16(
     }
 }
 
+struct QsBinBf16BcastV8Params {
+    uint cols_v8;
+    uint outer_rows;
+    uint outer_ndim;
+    uint op;
+    uint a_stride_last;
+    uint b_stride_last;
+    int shape[8];
+    int64_t a_strides[8];
+    int64_t b_strides[8];
+};
+
+// 128-bit coalesced (8 bfloat16/thread) binary op for contiguous or row/col broadcast bf16.
+// Runs the exact same per-lane float math as qs_bin_bf16 -> 0-ULP bit-exact.
+kernel void qs_bin_bf16_bcast_v8(
+    const device bfloat16_t* a         [[buffer(0)]],
+    const device bfloat16_t* b         [[buffer(1)]],
+    device bfloat16_t* out             [[buffer(2)]],
+    constant QsBinBf16BcastV8Params& p [[buffer(3)]],
+    uint2 gid                          [[thread_position_in_grid]]) {
+    const uint col_v8 = gid.x;
+    const uint row = gid.y;
+    if (col_v8 >= p.cols_v8 || row >= p.outer_rows) return;
+
+    uint rem = row;
+    int64_t oa_row = 0;
+    int64_t ob_row = 0;
+    for (int d = int(p.outer_ndim) - 1; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        oa_row += int64_t(idx) * p.a_strides[d];
+        ob_row += int64_t(idx) * p.b_strides[d];
+    }
+
+    const int64_t col8 = int64_t(col_v8) * 8;
+    vec<bfloat16_t, 4> a0, a1, b0, b1;
+    if (p.a_stride_last != 0u) {
+        a0 = *(const device vec<bfloat16_t, 4>*)(a + oa_row + col8);
+        a1 = *(const device vec<bfloat16_t, 4>*)(a + oa_row + col8 + 4);
+    } else {
+        const bfloat16_t av = a[oa_row];
+        a0 = vec<bfloat16_t, 4>(av);
+        a1 = vec<bfloat16_t, 4>(av);
+    }
+    if (p.b_stride_last != 0u) {
+        b0 = *(const device vec<bfloat16_t, 4>*)(b + ob_row + col8);
+        b1 = *(const device vec<bfloat16_t, 4>*)(b + ob_row + col8 + 4);
+    } else {
+        const bfloat16_t bv = b[ob_row];
+        b0 = vec<bfloat16_t, 4>(bv);
+        b1 = vec<bfloat16_t, 4>(bv);
+    }
+
+    vec<bfloat16_t, 4> r0, r1;
+    if (p.op == 7u) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            r0[i] = qs_logaddexp_bf16(a0[i], b0[i]);
+            r1[i] = qs_logaddexp_bf16(a1[i], b1[i]);
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            r0[i] = bfloat16_t(qs_apply_bin_f(float(a0[i]), float(b0[i]), p.op));
+            r1[i] = bfloat16_t(qs_apply_bin_f(float(a1[i]), float(b1[i]), p.op));
+        }
+    }
+    const uint64_t out_off = (uint64_t(row) * uint64_t(p.cols_v8) + uint64_t(col_v8)) * 8ul;
+    *(device vec<bfloat16_t, 4>*)(out + out_off) = r0;
+    *(device vec<bfloat16_t, 4>*)(out + out_off + 4ul) = r1;
+}
+
 kernel void qs_bin_f32(
     const device float* a      [[buffer(0)]],
     const device float* b      [[buffer(1)]],
@@ -981,6 +1054,24 @@ kernel void qs_fill_u64(device uint64_t* out [[buffer(0)]], constant QsFill64Par
     if (tid >= p.count) return;
     out[tid] = p.val_u64;
 }
+kernel void qs_fill_u128x4(device uint4* out [[buffer(0)]], constant QsFill64Params& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    const size_t base = size_t(tid) * 4ul;
+    const size_t cnt16 = size_t(p.count);
+    if (base >= cnt16) return;
+    const uint lo = uint(p.val_u64 & 0xFFFFFFFFul);
+    const uint hi = uint(p.val_u64 >> 32);
+    const uint4 v = uint4(lo, hi, lo, hi);
+    if (base + 4ul <= cnt16) {
+        out[base + 0ul] = v;
+        out[base + 1ul] = v;
+        out[base + 2ul] = v;
+        out[base + 3ul] = v;
+    } else {
+        for (size_t i = base; i < cnt16; ++i) {
+            out[i] = v;
+        }
+    }
+}
 
 struct QsStrided64Params {
     uint total;
@@ -1278,6 +1369,40 @@ kernel void qs_tile_general_u32(const device uint* src [[buffer(0)]], device uin
 kernel void qs_tile_general_u64(const device uint64_t* src [[buffer(0)]], device uint64_t* dst [[buffer(1)]], constant QsTileGeneralParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
     if (tid >= p.total) return;
     dst[tid] = src[qs_tile_coord(tid, p)];
+}
+
+struct QsTileVec16Params {
+    uint out_inner_v4;
+    uint outer_rows;
+    uint outer_ndim;
+    uint in_inner_v4;
+    int out_shape[8];
+    int in_shape[8];
+    int64_t in_strides_v4[8];
+};
+
+// 128-bit coalesced tile for row-contiguous 16B-aligned inner axes (`rep[last] >= 1`).
+// Bit-exact raw byte copy (0-ULP for all dtypes).
+kernel void qs_tile_vec16(
+    const device uint4* src [[buffer(0)]],
+    device uint4* dst [[buffer(1)]],
+    constant QsTileVec16Params& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint col = gid.x;
+    const uint row = gid.y;
+    if (col >= p.out_inner_v4 || row >= p.outer_rows) return;
+    uint rem = row;
+    int64_t src_row_v4 = 0;
+    for (int d = int(p.outer_ndim) - 1; d >= 0; --d) {
+        const uint od = uint(p.out_shape[d]);
+        const uint idx = rem % od;
+        rem /= od;
+        const uint id = uint(p.in_shape[d]);
+        src_row_v4 += int64_t(idx % id) * p.in_strides_v4[d];
+    }
+    const uint src_col = (p.out_inner_v4 == p.in_inner_v4) ? col : (col % p.in_inner_v4);
+    dst[uint64_t(row) * uint64_t(p.out_inner_v4) + uint64_t(col)] = src[src_row_v4 + int64_t(src_col)];
 }
 
 // ---------------------------------------------------------------------------

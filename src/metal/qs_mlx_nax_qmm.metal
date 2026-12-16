@@ -35,7 +35,8 @@ struct QsMlxQmmParams {
   int M;
   int k_partition_size;
   int64_t split_k_partition_stride;
-  int64_t _pad0;
+  int swizzle_log;
+  int tiles_n;
 };
 
 struct QsMlxQmmSplitKAccumParams {
@@ -235,17 +236,41 @@ QS_QMM_INSTANTIATE("qs_q4_g64_mlx_qmv_wide_u32_nv8_bf16", qs_q4_g64_mlx_qmv_wide
 
 inline float qs_mlx_q2_load_vec16(const device bfloat* xp, thread float* x_thread) {
   float sum = 0.0f;
-  QS_QMM_PRAGMA_UNROLL
-  for (int i = 0; i < 16; i += 4) {
-    const float x0 = float(xp[i + 0]);
-    const float x1 = float(xp[i + 1]);
-    const float x2 = float(xp[i + 2]);
-    const float x3 = float(xp[i + 3]);
-    sum += x0 + x1 + x2 + x3;
-    x_thread[i + 0] = x0;
-    x_thread[i + 1] = x1 / 4.0f;
-    x_thread[i + 2] = x2 / 16.0f;
-    x_thread[i + 3] = x3 / 64.0f;
+  if ((reinterpret_cast<ulong>(xp) & 15ul) == 0ul) {
+    const uint4 v0 = *(const device uint4*)(xp);
+    const uint4 v1 = *(const device uint4*)(xp + 8);
+    const vec<bfloat, 4> q[4] = {
+      as_type<vec<bfloat, 4>>(v0.xy),
+      as_type<vec<bfloat, 4>>(v0.zw),
+      as_type<vec<bfloat, 4>>(v1.xy),
+      as_type<vec<bfloat, 4>>(v1.zw),
+    };
+    QS_QMM_PRAGMA_UNROLL
+    for (int qi = 0; qi < 4; ++qi) {
+      const int i = qi * 4;
+      const float x0 = float(q[qi][0]);
+      const float x1 = float(q[qi][1]);
+      const float x2 = float(q[qi][2]);
+      const float x3 = float(q[qi][3]);
+      sum += x0 + x1 + x2 + x3;
+      x_thread[i + 0] = x0;
+      x_thread[i + 1] = x1 / 4.0f;
+      x_thread[i + 2] = x2 / 16.0f;
+      x_thread[i + 3] = x3 / 64.0f;
+    }
+  } else {
+    QS_QMM_PRAGMA_UNROLL
+    for (int i = 0; i < 16; i += 4) {
+      const float x0 = float(xp[i + 0]);
+      const float x1 = float(xp[i + 1]);
+      const float x2 = float(xp[i + 2]);
+      const float x3 = float(xp[i + 3]);
+      sum += x0 + x1 + x2 + x3;
+      x_thread[i + 0] = x0;
+      x_thread[i + 1] = x1 / 4.0f;
+      x_thread[i + 2] = x2 / 16.0f;
+      x_thread[i + 3] = x3 / 64.0f;
+    }
   }
   return sum;
 }
@@ -470,6 +495,38 @@ QS_QMM_INSTANTIATE("qs_q2_g64_mlx_qmv_wide_u16_nv8_bf16", qs_q2_g64_mlx_qmv_wide
 template <int VPT, int BITS>
 inline float qs_mlx_load_vec(const device bfloat* xp, thread float* x_thread) {
   float sum = 0.0f;
+  if constexpr (VPT == 16) {
+    if ((reinterpret_cast<ulong>(xp) & 15ul) == 0ul) {
+      const uint4 v0 = *(const device uint4*)(xp);
+      const uint4 v1 = *(const device uint4*)(xp + 8);
+      const vec<bfloat, 4> q[4] = {
+        as_type<vec<bfloat, 4>>(v0.xy),
+        as_type<vec<bfloat, 4>>(v0.zw),
+        as_type<vec<bfloat, 4>>(v1.xy),
+        as_type<vec<bfloat, 4>>(v1.zw),
+      };
+      QS_QMM_PRAGMA_UNROLL
+      for (int qi = 0; qi < 4; ++qi) {
+        const int i = qi * 4;
+        const float x0 = float(q[qi][0]);
+        const float x1 = float(q[qi][1]);
+        const float x2 = float(q[qi][2]);
+        const float x3 = float(q[qi][3]);
+        sum += x0 + x1 + x2 + x3;
+        x_thread[i + 0] = x0;
+        if constexpr (BITS == 2) {
+          x_thread[i + 1] = x1 / 4.0f;
+          x_thread[i + 2] = x2 / 16.0f;
+          x_thread[i + 3] = x3 / 64.0f;
+        } else {
+          x_thread[i + 1] = x1 / 16.0f;
+          x_thread[i + 2] = x2 / 256.0f;
+          x_thread[i + 3] = x3 / 4096.0f;
+        }
+      }
+      return sum;
+    }
+  }
   QS_QMM_PRAGMA_UNROLL
   for (int i = 0; i < VPT; i += 4) {
     const float x0 = float(xp[i + 0]);
@@ -526,6 +583,20 @@ inline float qs_mlx_qdot(
     float sum) {
   float accum = 0.0f;
   if constexpr (BITS == 2) {
+    if constexpr (VPT == 16) {
+      if ((reinterpret_cast<ulong>(wl) & 3ul) == 0ul) {
+        const uint w32 = *(const device uint*)wl;
+        QS_QMM_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          const uchar wb = uchar(w32 >> (8 * i));
+          accum += (x_thread[4 * i + 0] * float(wb & 0x03u) +
+                    x_thread[4 * i + 1] * float(wb & 0x0cu) +
+                    x_thread[4 * i + 2] * float(wb & 0x30u) +
+                    x_thread[4 * i + 3] * float(wb & 0xc0u));
+        }
+        return scale * accum + sum * bias;
+      }
+    }
     QS_QMM_PRAGMA_UNROLL
     for (int i = 0; i < (VPT / 4); ++i) {
       const uchar wb = wl[i];
@@ -535,6 +606,25 @@ inline float qs_mlx_qdot(
                 x_thread[4 * i + 3] * float(wb & 0xc0u));
     }
   } else {
+    if constexpr (VPT == 16) {
+      if ((reinterpret_cast<ulong>(wl) & 7ul) == 0ul) {
+        const uint2 w2 = *(const device uint2*)wl;
+        const ushort wv[4] = {
+          ushort(w2.x & 0xffffu),
+          ushort(w2.x >> 16),
+          ushort(w2.y & 0xffffu),
+          ushort(w2.y >> 16),
+        };
+        QS_QMM_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          accum += (x_thread[4 * i + 0] * float(wv[i] & 0x000fu) +
+                    x_thread[4 * i + 1] * float(wv[i] & 0x00f0u) +
+                    x_thread[4 * i + 2] * float(wv[i] & 0x0f00u) +
+                    x_thread[4 * i + 3] * float(wv[i] & 0xf000u));
+        }
+        return scale * accum + sum * bias;
+      }
+    }
     const device ushort* ws = (const device ushort*)wl;
     QS_QMM_PRAGMA_UNROLL
     for (int i = 0; i < (VPT / 4); ++i) {
@@ -2099,6 +2189,16 @@ template <int bits, bool SPLITK, typename OutT>
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
 
+  if (p.swizzle_log > 0) {
+    const uint s = uint(p.swizzle_log);
+    const uint tile = 1u << s;
+    const uint tid_n = tid.x >> s;
+    const uint tid_m = (tid.y << s) + (tid.x & (tile - 1u));
+    if (int(tid_m) * BM >= p.M || int(tid_n) >= p.tiles_n) return;
+    tid.x = tid_n;
+    tid.y = tid_m;
+  }
+
   threadgroup bfloat Ws[2 * BN * BK_padded] __attribute__((aligned(16)));
 
   if constexpr (SPLITK) {
@@ -2134,6 +2234,16 @@ template <int bits, int BM, bool aligned_N>
   constexpr int WN = 2;
   constexpr int BK_padded = (BK + 16 / sizeof(bfloat));
 
+  if (p.swizzle_log > 0) {
+    const uint s = uint(p.swizzle_log);
+    const uint tile = 1u << s;
+    const uint tid_n = tid.x >> s;
+    const uint tid_m = (tid.y << s) + (tid.x & (tile - 1u));
+    if (int(tid_m) * BM >= p.M || int(tid_n) >= p.tiles_n) return;
+    tid.x = tid_n;
+    tid.y = tid_m;
+  }
+
   threadgroup bfloat Ws[BN * BK_padded];
   qmm_t_nax_tgp_impl<bfloat, group_size, bits, aligned_N, bfloat, BM, BK, BN, WM, WN>(
       w, scales, biases, x, y, Ws, p.K, p.N, p.M, p.K, tid, simd_gid, simd_lid);
@@ -2160,6 +2270,16 @@ template <bool SPLITK, typename OutT>
   constexpr int GS = 1;
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+
+  if (p.swizzle_log > 0) {
+    const uint s = uint(p.swizzle_log);
+    const uint tile = 1u << s;
+    const uint tid_n = tid.x >> s;
+    const uint tid_m = (tid.y << s) + (tid.x & (tile - 1u));
+    if (int(tid_m) * BM >= p.M || int(tid_n) >= p.tiles_n) return;
+    tid.x = tid_n;
+    tid.y = tid_m;
+  }
 
   threadgroup int8_t Ws[2 * BN * (BK + 16)] __attribute__((aligned(16)));
   threadgroup bfloat Sb[2 * GS * BN] __attribute__((aligned(16)));

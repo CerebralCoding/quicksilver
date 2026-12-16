@@ -147,6 +147,7 @@ typedef struct QsQueueState {
     pthread_mutex_t mu;
     int dirty;
     int stop_refresh;
+    int owns_rset;       // 1 = primary queue (calls endResidency on release), 0 = secondary sharing primary's rset
 } QsQueueState;
 
 static long resolve_residency_refresh_ms(void) {
@@ -187,6 +188,7 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
         st->refresh_timer = NULL;
         st->dirty = 0;
         st->stop_refresh = 0;
+        st->owns_rset = 1;
         // Default ON (opt-out via QUICKSILVER_RESIDENCY_SET=0). On macOS 15+/26, IOGPU
         // expires an MTLResidencySet's standing request after ~2 s of GPU idle, causing
         // a 330-650 ms kernel re-wire stall on the next 18K prefill. Mirror MLX's 1000 ms
@@ -197,7 +199,7 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
         if (rset_enabled) {
             if (@available(macOS 15, *)) {
                 MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
-                rdesc.initialCapacity = 2048;
+                rdesc.initialCapacity = 4096;
                 NSError* rerr = nil;
                 id<MTLResidencySet> rs = [d newResidencySetWithDescriptor:rdesc error:&rerr];
                 if (rs != nil) {
@@ -234,6 +236,48 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
                         }
                     }
                 }
+            }
+        }
+        return (void*)st;
+    }
+}
+
+QS_HIDDEN void* qs_queue_create_sharing_residency(void* dev, void* primary_queue) {
+    if (dev == NULL) {
+        set_err("qs_queue_create_sharing_residency: null device");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        id<MTLCommandQueue> q = [d newCommandQueueWithMaxCommandBufferCount:2048];
+        if (q == nil) q = [d newCommandQueue];
+        if (q == nil) {
+            set_err("newCommandQueue returned nil");
+            return NULL;
+        }
+        QsQueueState* st = (QsQueueState*)calloc(1, sizeof(QsQueueState));
+        if (st == NULL) {
+            set_err("qs_queue_create_sharing_residency: OOM");
+            return NULL;
+        }
+        pthread_mutex_init(&st->mu, NULL);
+        st->queue = (void*)CFBridgingRetain(q);
+        st->rset = NULL;
+        st->refresh_queue = NULL;
+        st->refresh_timer = NULL;
+        st->dirty = 0;
+        st->stop_refresh = 0;
+        st->owns_rset = 0;
+        if (primary_queue != NULL) {
+            if (@available(macOS 15, *)) {
+                QsQueueState* pst = (QsQueueState*)primary_queue;
+                pthread_mutex_lock(&pst->mu);
+                if (pst->rset != NULL) {
+                    id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)pst->rset;
+                    [q addResidencySet:rs];
+                    st->rset = (void*)CFBridgingRetain(rs);
+                }
+                pthread_mutex_unlock(&pst->mu);
             }
         }
         return (void*)st;
@@ -319,13 +363,27 @@ QS_HIDDEN void qs_queue_release(void* queue) {
             if (@available(macOS 15, *)) {
                 id<MTLResidencySet> rs = (id<MTLResidencySet>)CFBridgingRelease(st->rset);
                 [q removeResidencySet:rs];
-                [rs endResidency];
+                if (st->owns_rset) {
+                    [rs endResidency];
+                }
             }
         }
         (void)q;
     }
     pthread_mutex_destroy(&st->mu);
     free(st);
+}
+
+static MTLResourceOptions resolve_buffer_options(void) {
+    static dispatch_once_t once;
+    static MTLResourceOptions g_opts = MTLResourceStorageModeShared;
+    dispatch_once(&once, ^{
+        const char* env = getenv("QUICKSILVER_UNTRACKED");
+        if (env != NULL && (strcmp(env, "1") == 0 || strcmp(env, "true") == 0 || strcmp(env, "on") == 0)) {
+            g_opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        }
+    });
+    return g_opts;
 }
 
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length) {
@@ -336,7 +394,7 @@ QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length) {
     if (length == 0) length = 16;
     @autoreleasepool {
         id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        id<MTLBuffer> b = [d newBufferWithLength:(NSUInteger)length options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [d newBufferWithLength:(NSUInteger)length options:resolve_buffer_options()];
         if (b == nil) {
             set_err("newBufferWithLength returned nil");
             return NULL;
@@ -354,7 +412,7 @@ QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t 
         id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
         id<MTLBuffer> b = [d newBufferWithBytesNoCopy:page_aligned_ptr
                                                length:(NSUInteger)page_aligned_len
-                                              options:MTLResourceStorageModeShared
+                                              options:resolve_buffer_options()
                                           deallocator:nil];
         if (b == nil) {
             set_err("newBufferWithBytesNoCopy returned nil");
@@ -394,9 +452,9 @@ QS_HIDDEN size_t qs_buffer_length(void* buf) {
 
 static NSString* resolve_pso_cache_dir(void) {
     // Disk MTLBinaryArchive PSO caching is opt-in (QUICKSILVER_PSO_CACHE=1):
-    // AOT precompiled .metallib archives are already embedded for static shaders, and
-    // loading serialized MTLBinaryArchive PSOs on macOS 27 / Apple10 regresses NAX
-    // GDN chunked prefill by ~315 ms (19.9K -> 14.6K tok/s on 18K prompts).
+    // AOT precompiled .metallib archives are embedded for static shaders, macOS
+    // already caches compiled PSOs, and runtime MSL front-end (`newLibraryWithSource`)
+    // dominates cold custom-kernel launch (verified neutral on Apple10/M5 Ultra).
     const char* enable = getenv("QUICKSILVER_PSO_CACHE");
     if (enable == NULL || strcmp(enable, "1") != 0) return nil;
     const char* custom = getenv("QUICKSILVER_PSO_CACHE_DIR");
@@ -729,6 +787,7 @@ QS_HIDDEN void* qs_pipeline_compile(
                 id<MTLBinaryArchive> bin = [d newBinaryArchiveWithDescriptor:bdesc error:&berr];
                 if (bin != nil) {
                     MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+                    pdesc.label = ns_fn;
                     pdesc.computeFunction = fn;
                     pdesc.binaryArchives = @[bin];
                     NSError* hitErr = nil;
@@ -743,6 +802,7 @@ QS_HIDDEN void* qs_pipeline_compile(
         if (pso == nil) {
             err = nil;
             MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+            pdesc.label = ns_fn;
             pdesc.computeFunction = fn;
             pso = [d newComputePipelineStateWithDescriptor:pdesc
                                                    options:MTLPipelineOptionNone
@@ -832,6 +892,45 @@ QS_HIDDEN void qs_shared_event_signal_cpu(void* ev, uint64_t value) {
     if (ev == NULL) return;
     id<MTLSharedEvent> e = (__bridge id<MTLSharedEvent>)ev;
     e.signaledValue = value;
+}
+
+static dispatch_queue_t g_event_notify_queue = nil;
+static MTLSharedEventListener* g_event_notify_listener = nil;
+
+static MTLSharedEventListener* get_event_notify_listener(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_event_notify_queue = dispatch_queue_create("ai.quicksilver.event_notify", DISPATCH_QUEUE_SERIAL);
+        if (g_event_notify_queue != nil) {
+            g_event_notify_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:g_event_notify_queue];
+        }
+    });
+    return g_event_notify_listener;
+}
+
+QS_HIDDEN int qs_shared_event_notify(void* ev, uint64_t value, QsEventNotifyFn fn, void* ctx) {
+    if (ev == NULL || fn == NULL) {
+        set_err("qs_shared_event_notify: null argument");
+        return -1;
+    }
+    @autoreleasepool {
+        MTLSharedEventListener* listener = get_event_notify_listener();
+        if (listener == nil) {
+            set_err("qs_shared_event_notify: listener init failed");
+            return -1;
+        }
+        id<MTLSharedEvent> e = (__bridge id<MTLSharedEvent>)ev;
+        [e notifyListener:listener
+                  atValue:value
+                    block:^(id<MTLSharedEvent> _Nonnull sharedEvent, uint64_t signaledValue) {
+                        (void)sharedEvent;
+                        (void)signaledValue;
+                        @autoreleasepool {
+                            fn(ctx);
+                        }
+                    }];
+        return 0;
+    }
 }
 
 QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained) {
@@ -989,6 +1088,19 @@ QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32
     [e setBuffer:b offset:(NSUInteger)offset atIndex:(NSUInteger)index];
 }
 
+QS_HIDDEN void qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_index, uint32_t count) {
+    _Static_assert(sizeof(NSUInteger) == sizeof(size_t), "NSUInteger and size_t must match");
+    if (count == 0u || start_index >= 31u || count > 31u - start_index) return;
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    id<MTLBuffer> __unsafe_unretained tmp[31];
+    for (uint32_t i = 0u; i < count; ++i) {
+        tmp[i] = (__bridge id<MTLBuffer>)bufs[i];
+    }
+    [e setBuffers:tmp
+          offsets:(const NSUInteger*)offsets
+        withRange:NSMakeRange((NSUInteger)start_index, (NSUInteger)count)];
+}
+
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index) {
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e setBytes:bytes length:(NSUInteger)length atIndex:(NSUInteger)index];
@@ -1002,6 +1114,38 @@ QS_HIDDEN void qs_encoder_set_tgmem(void* enc, size_t length, uint32_t index) {
 QS_HIDDEN void qs_encoder_barrier_buffers(void* enc) {
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+QS_HIDDEN void* qs_fence_create(void* dev) {
+    if (dev == NULL) return NULL;
+    @autoreleasepool {
+        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+        id<MTLFence> f = [d newFence];
+        if (f == nil) return NULL;
+        return (void*)CFBridgingRetain(f);
+    }
+}
+
+QS_HIDDEN void qs_fence_release(void* fence) {
+    if (fence == NULL) return;
+    @autoreleasepool {
+        id<MTLFence> f = (id<MTLFence>)CFBridgingRelease(fence);
+        (void)f;
+    }
+}
+
+QS_HIDDEN void qs_encoder_wait_fence(void* enc, void* fence) {
+    if (enc == NULL || fence == NULL) return;
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    id<MTLFence> f = (__bridge id<MTLFence>)fence;
+    [e waitForFence:f];
+}
+
+QS_HIDDEN void qs_encoder_update_fence(void* enc, void* fence) {
+    if (enc == NULL || fence == NULL) return;
+    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    id<MTLFence> f = (__bridge id<MTLFence>)fence;
+    [e updateFence:f];
 }
 
 QS_HIDDEN void qs_encoder_dispatch_threadgroups(

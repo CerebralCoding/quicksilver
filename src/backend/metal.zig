@@ -31,6 +31,7 @@ pub const c = struct {
     pub extern "c" fn qs_device_arch_name(dev: ?*anyopaque, out_buf: [*]u8, cap: usize) c_int;
 
     pub extern "c" fn qs_queue_create(dev: ?*anyopaque) ?*anyopaque;
+    pub extern "c" fn qs_queue_create_sharing_residency(dev: ?*anyopaque, primary_queue: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_queue_release(queue: ?*anyopaque) void;
     pub extern "c" fn qs_queue_make_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
     pub extern "c" fn qs_queue_evict_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
@@ -63,10 +64,17 @@ pub const c = struct {
     ) ?*anyopaque;
     pub extern "c" fn qs_pipeline_release(pso: ?*anyopaque) void;
 
+    pub const QsEventNotifyFn = *const fn (?*anyopaque) callconv(.c) void;
+
     pub extern "c" fn qs_shared_event_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_shared_event_release(ev: ?*anyopaque) void;
     pub extern "c" fn qs_shared_event_value(ev: ?*anyopaque) u64;
     pub extern "c" fn qs_shared_event_signal_cpu(ev: ?*anyopaque, value: u64) void;
+    pub extern "c" fn qs_shared_event_notify(ev: ?*anyopaque, value: u64, fn_ptr: QsEventNotifyFn, ctx: ?*anyopaque) c_int;
+    pub extern "c" fn qs_fence_create(dev: ?*anyopaque) ?*anyopaque;
+    pub extern "c" fn qs_fence_release(fence: ?*anyopaque) void;
+    pub extern "c" fn qs_encoder_wait_fence(enc: ?*anyopaque, fence: ?*anyopaque) void;
+    pub extern "c" fn qs_encoder_update_fence(enc: ?*anyopaque, fence: ?*anyopaque) void;
 
     pub extern "c" fn qs_cmdbuf_begin(queue: ?*anyopaque, unretained: c_int) ?*anyopaque;
     pub extern "c" fn qs_cmdbuf_wait_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
@@ -91,6 +99,7 @@ pub const c = struct {
     pub extern "c" fn qs_cmdbuf_begin_compute_concurrent(cb: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_encoder_set_pso(enc: ?*anyopaque, pso: ?*anyopaque) void;
     pub extern "c" fn qs_encoder_set_buffer(enc: ?*anyopaque, buf: ?*anyopaque, offset: usize, index: u32) void;
+    pub extern "c" fn qs_encoder_set_buffers(enc: ?*anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_index: u32, count: u32) void;
     pub extern "c" fn qs_encoder_set_bytes(enc: ?*anyopaque, bytes: *const anyopaque, length: usize, index: u32) void;
     pub extern "c" fn qs_encoder_set_tgmem(enc: ?*anyopaque, length: usize, index: u32) void;
     pub extern "c" fn qs_encoder_barrier_buffers(enc: ?*anyopaque) void;
@@ -229,6 +238,37 @@ pub fn blitFill(
         return;
     }
     return Error.UnsupportedOperation;
+}
+
+pub fn streamCreateSharingResidency(dev_raw: *anyopaque, primary_queue_raw: *anyopaque) Error!*anyopaque {
+    if (comptime is_macos) {
+        return c.qs_queue_create_sharing_residency(dev_raw, primary_queue_raw) orelse Error.QueueCreateFailed;
+    }
+    return Error.UnsupportedOperation;
+}
+
+pub fn notifySharedEvent(ev_raw: *anyopaque, value: u64, fn_ptr: c.QsEventNotifyFn, ctx: ?*anyopaque) bool {
+    if (comptime is_macos) {
+        return c.qs_shared_event_notify(ev_raw, value, fn_ptr, ctx) == 0;
+    }
+    return false;
+}
+
+pub fn fenceCreate(dev_raw: *anyopaque) ?*anyopaque {
+    if (comptime is_macos) return c.qs_fence_create(dev_raw);
+    return null;
+}
+
+pub fn fenceRelease(fence_raw: ?*anyopaque) void {
+    if (comptime is_macos) c.qs_fence_release(fence_raw);
+}
+
+pub fn encoderWaitFence(enc_raw: ?*anyopaque, fence_raw: ?*anyopaque) void {
+    if (comptime is_macos) c.qs_encoder_wait_fence(enc_raw, fence_raw);
+}
+
+pub fn encoderUpdateFence(enc_raw: ?*anyopaque, fence_raw: ?*anyopaque) void {
+    if (comptime is_macos) c.qs_encoder_update_fence(enc_raw, fence_raw);
 }
 
 pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
@@ -372,6 +412,10 @@ fn encSetBuffer(enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void
     c.qs_encoder_set_buffer(enc, buf, offset, slot);
 }
 
+fn encSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) void {
+    c.qs_encoder_set_buffers(enc, bufs, offsets, start_slot, count);
+}
+
 fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {
     c.qs_encoder_set_bytes(enc, ptr, len, slot);
 }
@@ -446,6 +490,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .cmdBeginComputeConcurrent = cmdBeginComputeConcurrent,
     .encSetKernel = encSetKernel,
     .encSetBuffer = encSetBuffer,
+    .encSetBuffers = encSetBuffers,
     .encSetBytes = encSetBytes,
     .encSetSharedMem = encSetSharedMem,
     .encBarrier = encBarrier,

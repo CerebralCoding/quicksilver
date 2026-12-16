@@ -58,8 +58,41 @@ const QsMlxQmmParams = extern struct {
     M: i32,
     k_partition_size: i32 = 0,
     split_k_partition_stride: i64 = 0,
-    _pad0: i64 = 0,
+    swizzle_log: i32 = 0,
+    tiles_n: i32 = 0,
 };
+
+var g_qmm_swizzle_override: std.atomic.Value(i8) = .init(-1);
+var g_qmm_swizzle_env: std.atomic.Value(i8) = .init(-1);
+
+pub fn setQmmSwizzleOverrideForTest(val: ?u32) void {
+    g_qmm_swizzle_override.store(if (val) |v| @intCast(@min(v, 3)) else -1, .release);
+}
+
+fn resolveQmmSwizzleLog(tiles_m: u32, tiles_n: u32) u32 {
+    if (tiles_m <= 1 or tiles_n <= 1) return 0;
+    const ovr = g_qmm_swizzle_override.load(.acquire);
+    const raw_log: u32 = if (ovr >= 0) @intCast(ovr) else blk: {
+        var env_v = g_qmm_swizzle_env.load(.acquire);
+        if (env_v < 0) {
+            env_v = 0;
+            if (std.c.getenv("QUICKSILVER_QMM_SWIZZLE")) |p| {
+                const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+                if (std.fmt.parseInt(u32, s, 10)) |v| {
+                    env_v = @intCast(@min(v, 3));
+                } else |_| {}
+            }
+            g_qmm_swizzle_env.store(env_v, .release);
+        }
+        break :blk @intCast(env_v);
+    };
+    if (raw_log == 0) return 0;
+    var s: u32 = raw_log;
+    while (s > 0 and (@as(u32, 1) << @intCast(s)) > tiles_m) {
+        s -= 1;
+    }
+    return s;
+}
 
 const QsMlxQmmSplitKAccumParams = extern struct {
     k_partitions: i32,
@@ -607,7 +640,8 @@ fn dispatchQ4QmvNax(
     N: u32,
     K: u32,
 ) Error!void {
-    const pso = try getNaxOpsPso(dev, cache, "qs_q4_g64_mlx_qmv_nax_bf16");
+    const fn_name: [:0]const u8 = if (M <= 8) "qs_q4_g64_mlx_qmv_nax_m8_bf16" else "qs_q4_g64_mlx_qmv_nax_bf16";
+    const pso = try getNaxOpsPso(dev, cache, fn_name);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(x, 0);
@@ -690,10 +724,18 @@ fn dispatchQmmNaxStaged(
     else
         "qs_q2_g64_mlx_qmm_t_nax_staged_bf16";
     const pso = try getPso(dev, cache, fn_name);
+    const tiles_n: u32 = N / 64;
+    const tiles_m: u32 = ceilDiv(M, 64);
+    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
+    const tile: u32 = @as(u32, 1) << @intCast(swz);
+    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
+    const grid_y = ceilDiv(tiles_m, tile);
     const params: QsMlxQmmParams = .{
         .K = @intCast(K),
         .N = @intCast(N),
         .M = @intCast(M),
+        .swizzle_log = @intCast(swz),
+        .tiles_n = @intCast(tiles_n),
     };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(w_q, 0);
@@ -702,7 +744,7 @@ fn dispatchQmmNaxStaged(
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ N / 64, ceilDiv(M, 64), 1 }, .{ 128, 1, 1 });
+    try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
 }
 
 fn dispatchQmmNaxSplitK(
@@ -732,12 +774,20 @@ fn dispatchQmmNaxSplitK(
     else
         "qs_q2_g64_mlx_qmm_t_nax_staged_splitk_bf16";
     const pso = try getPso(dev, cache, fn_name);
+    const tiles_n: u32 = N / 64;
+    const tiles_m: u32 = ceilDiv(M, 64);
+    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
+    const tile: u32 = @as(u32, 1) << @intCast(swz);
+    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
+    const grid_y = ceilDiv(tiles_m, tile);
     const params: QsMlxQmmParams = .{
         .K = @intCast(K),
         .N = @intCast(N),
         .M = @intCast(M),
         .k_partition_size = @intCast(K / split_k),
         .split_k_partition_stride = @as(i64, M) * @as(i64, N),
+        .swizzle_log = @intCast(swz),
+        .tiles_n = @intCast(tiles_n),
     };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(w_q, 0);
@@ -746,7 +796,7 @@ fn dispatchQmmNaxSplitK(
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(inter_view, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ N / 64, ceilDiv(M, 64), split_k }, .{ 128, 1, 1 });
+    try enc.dispatchThreadgroups(.{ grid_x, grid_y, split_k }, .{ 128, 1, 1 });
 
     // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks RAW dependency
     // on `inter_view` (written here, read-only in `dispatchSplitKAccum`) without a global fence.
@@ -779,10 +829,18 @@ fn dispatchQmmNaxTgp(
         (if (aligned_n) "qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln1_bf16" else "qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln0_bf16"));
 
     const pso = try getPso(dev, cache, fn_name);
+    const tiles_n: u32 = ceilDiv(N, 64);
+    const tiles_m: u32 = ceilDiv(M, bm);
+    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
+    const tile: u32 = @as(u32, 1) << @intCast(swz);
+    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
+    const grid_y = ceilDiv(tiles_m, tile);
     const params: QsMlxQmmParams = .{
         .K = @intCast(K),
         .N = @intCast(N),
         .M = @intCast(M),
+        .swizzle_log = @intCast(swz),
+        .tiles_n = @intCast(tiles_n),
     };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(w_q, 0);
@@ -791,7 +849,7 @@ fn dispatchQmmNaxTgp(
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ ceilDiv(N, 64), ceilDiv(M, bm), 1 }, .{ 32, 2, 2 });
+    try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 32, 2, 2 });
 }
 
 fn dispatchQ4IntNax(
@@ -840,9 +898,21 @@ fn dispatchQ4IntNax(
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
     // Stage 2: INT8 NAX QMM (`split_k == 1` writes BF16 `y` directly; `split_k > 1` writes f32 partials + accum).
+    const tiles_n: u32 = N / 64;
+    const tiles_m: u32 = ceilDiv(M, 64);
+    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
+    const tile: u32 = @as(u32, 1) << @intCast(swz);
+    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
+    const grid_y = ceilDiv(tiles_m, tile);
     if (split_k == 1) {
         const pso = try getPso(dev, cache, "qs_q4_g64_mlx_qmm_t_int_nax_bf16");
-        const params: QsMlxQmmParams = .{ .K = @intCast(K), .N = @intCast(N), .M = @intCast(M) };
+        const params: QsMlxQmmParams = .{
+            .K = @intCast(K),
+            .N = @intCast(N),
+            .M = @intCast(M),
+            .swizzle_log = @intCast(swz),
+            .tiles_n = @intCast(tiles_n),
+        };
         enc.setPipeline(pso);
         try enc.setTensorReadOnly(w_q, 0);
         try enc.setTensorReadOnly(scales, 1);
@@ -851,7 +921,7 @@ fn dispatchQ4IntNax(
         try enc.setTensorReadOnly(xs_view, 4);
         try enc.setTensor(y, 5);
         try enc.setValue(QsMlxQmmParams, &params, 6);
-        try enc.dispatchThreadgroups(.{ N / 64, ceilDiv(M, 64), 1 }, .{ 128, 1, 1 });
+        try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
         return;
     }
 
@@ -863,6 +933,8 @@ fn dispatchQ4IntNax(
         .M = @intCast(M),
         .k_partition_size = @intCast(K / split_k),
         .split_k_partition_stride = @as(i64, M) * @as(i64, N),
+        .swizzle_log = @intCast(swz),
+        .tiles_n = @intCast(tiles_n),
     };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(w_q, 0);
@@ -872,7 +944,7 @@ fn dispatchQ4IntNax(
     try enc.setTensorReadOnly(xs_view, 4);
     try enc.setTensor(inter_view, 5);
     try enc.setValue(QsMlxQmmParams, &params, 6);
-    try enc.dispatchThreadgroups(.{ N / 64, ceilDiv(M, 64), split_k }, .{ 128, 1, 1 });
+    try enc.dispatchThreadgroups(.{ grid_x, grid_y, split_k }, .{ 128, 1, 1 });
 
     if (enc.recorder == null) enc.memoryBarrierBuffers();
     try dispatchSplitKAccum(dev, cache, enc, inter_view, y, M, N, split_k);

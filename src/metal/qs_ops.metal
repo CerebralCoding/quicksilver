@@ -285,6 +285,8 @@ kernel void qs_rms_norm_bf16(
 // Exact MLX-order RMSNorm for BF16 (`QUICKSILVER_MATH_ORDER=mlx`):
 // matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, `simd_sum`
 // reduction tree, `metal::precise::rsqrt`, and BF16 cast before weight multiply).
+// Single-pass `vec<bfloat16_t, 4>` register-cached fast path (when `H <= lsize * 4` and 8B-aligned)
+// eliminates the second DRAM read of `x` and skips TG barriers when `lsize <= 32`, staying 0-ULP exact.
 kernel void qs_rms_norm_mlx_bf16(
     const device bfloat16_t* x [[buffer(0)]],
     const device bfloat16_t* w [[buffer(1)]],
@@ -302,33 +304,74 @@ kernel void qs_rms_norm_mlx_bf16(
     threadgroup float local_sums[32];
     threadgroup float local_inv_rms[1];
 
-    float acc = 0.0f;
     const uint stride = lsize * 4u;
-    for (uint base = tid * 4u; base < p.H; base += stride) {
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint h = base + i;
-            if (h < p.H) {
-                const float v = float(x_row[h]);
+    const bool single_pass = (p.H <= stride) && ((p.H & 3u) == 0u) &&
+        ((reinterpret_cast<ulong>(x_row) & 7ul) == 0ul) &&
+        ((reinterpret_cast<ulong>(o_row) & 7ul) == 0ul) &&
+        ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 7ul) == 0ul));
+
+    vec<bfloat16_t, 4> cached_x = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+    float acc = 0.0f;
+    if (single_pass) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            cached_x = *(const device vec<bfloat16_t, 4>*)(x_row + base);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float v = float(cached_x[i]);
                 acc += v * v;
+            }
+        }
+    } else {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    const float v = float(x_row[h]);
+                    acc += v * v;
+                }
             }
         }
     }
     acc = simd_sum(acc);
-    if (sgi == 0u) local_sums[lane] = 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0u) local_sums[sgi] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgi == 0u) {
-        const float total = simd_sum(local_sums[lane]);
-        if (lane == 0u) {
-            local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+    float inv_rms;
+    if (lsize <= 32u) {
+        inv_rms = simd_broadcast(metal::precise::rsqrt(acc / float(p.H) + p.eps), 0u);
+    } else {
+        if (sgi == 0u) local_sums[lane] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) local_sums[sgi] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            const float total = simd_sum(local_sums[lane]);
+            if (lane == 0u) {
+                local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_rms = local_inv_rms[0];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms = local_inv_rms[0];
 
-    if (p.has_weight != 0u) {
+    if (single_pass) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            vec<bfloat16_t, 4> ov;
+            if (p.has_weight != 0u) {
+                const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(w + base);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = wv[i] * bfloat16_t(float(cached_x[i]) * inv_rms);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = bfloat16_t(float(cached_x[i]) * inv_rms);
+                }
+            }
+            *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
+        }
+    } else if (p.has_weight != 0u) {
         for (uint base = tid * 4u; base < p.H; base += stride) {
             #pragma unroll
             for (uint i = 0u; i < 4u; ++i) {
@@ -1683,8 +1726,6 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
     float result[TM];
     #pragma clang loop unroll(full)
     for (int tm = 0; tm < TM; ++tm) result[tm] = 0.0f;
-    bfloat16_t inter[TN];
-    float v_coeff[TN];
 
     const int thrM = SN != 32 ? int(simd_lid) / SN : 0;
     const int thrN = SN != 32 ? int(simd_lid) % SN : int(simd_lid);
@@ -1708,28 +1749,81 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
     const int last_iter = blockN * n_iter;
     const int leftover = in_size - last_iter;
 
-    for (int i = 0; i < n_iter; ++i) {
-        #pragma clang loop unroll(full)
-        for (int tn = 0; tn < TN; ++tn) {
-            v_coeff[tn] = float(in_vec[bn + tn]);
+    if constexpr (TN == 4) {
+        // Hoist 8-byte alignment checks outside the K-loop so aligned BF16 GEMVs (e.g. lm_head)
+        // issue 1 x 8B ushort4 vector load instead of 4 x 2B scalar loads with 0-ULP exact order.
+        const bool x_al8 = ((reinterpret_cast<ulong>(in_vec) & 7ul) == 0ul);
+        const bool m_al8 = ((reinterpret_cast<ulong>(mat) & 7ul) == 0ul) && ((p.mat_ld & 3) == 0);
+        if (x_al8 && m_al8) {
+            for (int i = 0; i < n_iter; ++i) {
+                const vec<bfloat16_t, 4> xv = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)(in_vec + bn));
+                const float v0 = float(xv[0]);
+                const float v1 = float(xv[1]);
+                const float v2 = float(xv[2]);
+                const float v3 = float(xv[3]);
+                size_t mat_offset = 0;
+                #pragma clang loop unroll(full)
+                for (int tm = 0; tm < TM; ++tm) {
+                    const vec<bfloat16_t, 4> wv = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)(mat + mat_offset + size_t(bn)));
+                    result[tm] += float(wv[0]) * v0;
+                    result[tm] += float(wv[1]) * v1;
+                    result[tm] += float(wv[2]) * v2;
+                    result[tm] += float(wv[3]) * v3;
+                    mat_offset += size_t(p.mat_ld);
+                }
+                bn += blockN;
+            }
+        } else {
+            for (int i = 0; i < n_iter; ++i) {
+                const float v0 = float(in_vec[bn + 0]);
+                const float v1 = float(in_vec[bn + 1]);
+                const float v2 = float(in_vec[bn + 2]);
+                const float v3 = float(in_vec[bn + 3]);
+                size_t mat_offset = 0;
+                #pragma clang loop unroll(full)
+                for (int tm = 0; tm < TM; ++tm) {
+                    const device bfloat16_t* mp = mat + mat_offset + size_t(bn);
+                    const bfloat16_t w0 = mp[0];
+                    const bfloat16_t w1 = mp[1];
+                    const bfloat16_t w2 = mp[2];
+                    const bfloat16_t w3 = mp[3];
+                    result[tm] += float(w0) * v0;
+                    result[tm] += float(w1) * v1;
+                    result[tm] += float(w2) * v2;
+                    result[tm] += float(w3) * v3;
+                    mat_offset += size_t(p.mat_ld);
+                }
+                bn += blockN;
+            }
         }
-        size_t mat_offset = 0;
-        #pragma clang loop unroll(full)
-        for (int tm = 0; tm < TM; ++tm) {
+    } else {
+        bfloat16_t inter[TN];
+        float v_coeff[TN];
+        for (int i = 0; i < n_iter; ++i) {
             #pragma clang loop unroll(full)
             for (int tn = 0; tn < TN; ++tn) {
-                inter[tn] = mat[mat_offset + size_t(bn + tn)];
+                v_coeff[tn] = float(in_vec[bn + tn]);
             }
+            size_t mat_offset = 0;
             #pragma clang loop unroll(full)
-            for (int tn = 0; tn < TN; ++tn) {
-                result[tm] += float(inter[tn]) * v_coeff[tn];
+            for (int tm = 0; tm < TM; ++tm) {
+                #pragma clang loop unroll(full)
+                for (int tn = 0; tn < TN; ++tn) {
+                    inter[tn] = mat[mat_offset + size_t(bn + tn)];
+                }
+                #pragma clang loop unroll(full)
+                for (int tn = 0; tn < TN; ++tn) {
+                    result[tm] += float(inter[tn]) * v_coeff[tn];
+                }
+                mat_offset += size_t(p.mat_ld);
             }
-            mat_offset += size_t(p.mat_ld);
+            bn += blockN;
         }
-        bn += blockN;
     }
 
     if (leftover > 0) {
+        float v_coeff[TN];
+        bfloat16_t inter[TN];
         if (bn + TN <= in_size) {
             #pragma clang loop unroll(full)
             for (int tn = 0; tn < TN; ++tn) {
@@ -1831,8 +1925,6 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
     float result[TN];
     #pragma clang loop unroll(full)
     for (int tn = 0; tn < TN; ++tn) result[tn] = 0.0f;
-    bfloat16_t inter[TN];
-    float v_coeff[TM];
 
     const int thrM = SN != 32 ? int(simd_lid) / SN : 0;
     const int thrN = SN != 32 ? int(simd_lid) % SN : int(simd_lid);
@@ -1858,27 +1950,98 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
     if (out_col < p.out_vec_size) {
         out_col = (out_col + TN < p.out_vec_size) ? out_col : (p.out_vec_size - TN);
 
-        for (int i = 0; i < n_iter; ++i) {
-            #pragma clang loop unroll(full)
-            for (int tm = 0; tm < TM; ++tm) {
-                v_coeff[tm] = float(in_vec[bm + tm]);
+        if constexpr (TM == 4 && TN == 4) {
+            const bool x_al8 = ((reinterpret_cast<ulong>(in_vec) & 7ul) == 0ul);
+            const bool m_al8 = ((reinterpret_cast<ulong>(mat + out_col) & 7ul) == 0ul) && ((p.mat_ld & 3) == 0);
+            if (x_al8 && m_al8) {
+                for (int i = 0; i < n_iter; ++i) {
+                    const vec<bfloat16_t, 4> xv = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)(in_vec + bm));
+                    const float vc0 = float(xv[0]);
+                    const float vc1 = float(xv[1]);
+                    const float vc2 = float(xv[2]);
+                    const float vc3 = float(xv[3]);
+                    const device bfloat16_t* mp = mat + size_t(bm) * size_t(p.mat_ld) + size_t(out_col);
+                    const vec<bfloat16_t, 4> w0 = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)mp);
+                    result[0] += vc0 * float(w0[0]);
+                    result[1] += vc0 * float(w0[1]);
+                    result[2] += vc0 * float(w0[2]);
+                    result[3] += vc0 * float(w0[3]);
+                    mp += size_t(p.mat_ld);
+                    const vec<bfloat16_t, 4> w1 = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)mp);
+                    result[0] += vc1 * float(w1[0]);
+                    result[1] += vc1 * float(w1[1]);
+                    result[2] += vc1 * float(w1[2]);
+                    result[3] += vc1 * float(w1[3]);
+                    mp += size_t(p.mat_ld);
+                    const vec<bfloat16_t, 4> w2 = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)mp);
+                    result[0] += vc2 * float(w2[0]);
+                    result[1] += vc2 * float(w2[1]);
+                    result[2] += vc2 * float(w2[2]);
+                    result[3] += vc2 * float(w2[3]);
+                    mp += size_t(p.mat_ld);
+                    const vec<bfloat16_t, 4> w3 = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)mp);
+                    result[0] += vc3 * float(w3[0]);
+                    result[1] += vc3 * float(w3[1]);
+                    result[2] += vc3 * float(w3[2]);
+                    result[3] += vc3 * float(w3[3]);
+                    bm += blockM;
+                }
+            } else {
+                for (int i = 0; i < n_iter; ++i) {
+                    const float v0 = float(in_vec[bm + 0]);
+                    const float v1 = float(in_vec[bm + 1]);
+                    const float v2 = float(in_vec[bm + 2]);
+                    const float v3 = float(in_vec[bm + 3]);
+                    const device bfloat16_t* mp = mat + size_t(bm) * size_t(p.mat_ld) + size_t(out_col);
+                    result[0] += v0 * float(mp[0]);
+                    result[1] += v0 * float(mp[1]);
+                    result[2] += v0 * float(mp[2]);
+                    result[3] += v0 * float(mp[3]);
+                    mp += size_t(p.mat_ld);
+                    result[0] += v1 * float(mp[0]);
+                    result[1] += v1 * float(mp[1]);
+                    result[2] += v1 * float(mp[2]);
+                    result[3] += v1 * float(mp[3]);
+                    mp += size_t(p.mat_ld);
+                    result[0] += v2 * float(mp[0]);
+                    result[1] += v2 * float(mp[1]);
+                    result[2] += v2 * float(mp[2]);
+                    result[3] += v2 * float(mp[3]);
+                    mp += size_t(p.mat_ld);
+                    result[0] += v3 * float(mp[0]);
+                    result[1] += v3 * float(mp[1]);
+                    result[2] += v3 * float(mp[2]);
+                    result[3] += v3 * float(mp[3]);
+                    bm += blockM;
+                }
             }
-            #pragma clang loop unroll(full)
-            for (int tm = 0; tm < TM; ++tm) {
-                const float vc = v_coeff[tm];
+        } else {
+            bfloat16_t inter[TN];
+            float v_coeff[TM];
+            for (int i = 0; i < n_iter; ++i) {
                 #pragma clang loop unroll(full)
-                for (int tn = 0; tn < TN; ++tn) {
-                    inter[tn] = mat[size_t(bm + tm) * size_t(p.mat_ld) + size_t(out_col + tn)];
+                for (int tm = 0; tm < TM; ++tm) {
+                    v_coeff[tm] = float(in_vec[bm + tm]);
                 }
                 #pragma clang loop unroll(full)
-                for (int tn = 0; tn < TN; ++tn) {
-                    result[tn] += vc * float(inter[tn]);
+                for (int tm = 0; tm < TM; ++tm) {
+                    const float vc = v_coeff[tm];
+                    #pragma clang loop unroll(full)
+                    for (int tn = 0; tn < TN; ++tn) {
+                        inter[tn] = mat[size_t(bm + tm) * size_t(p.mat_ld) + size_t(out_col + tn)];
+                    }
+                    #pragma clang loop unroll(full)
+                    for (int tn = 0; tn < TN; ++tn) {
+                        result[tn] += vc * float(inter[tn]);
+                    }
                 }
+                bm += blockM;
             }
-            bm += blockM;
         }
 
         if (leftover > 0) {
+            bfloat16_t inter[TN];
+            float v_coeff[TM];
             for (int tm = 0; tm < TM && bm + tm < in_size; ++tm) {
                 v_coeff[tm] = float(in_vec[bm + tm]);
                 #pragma clang loop unroll(full)
@@ -2888,6 +3051,63 @@ kernel void qs_elemwise_bf16(
     out[tid] = bfloat16_t(r);
 }
 
+// 128-bit coalesced (8 bfloat16/thread) contiguous elementwise add/mul/silu_mul.
+// Runs the exact same per-lane float math as qs_elemwise_bf16 -> 0-ULP bit-exact.
+kernel void qs_elemwise_bf16_v8(
+    const device bfloat16_t* a [[buffer(0)]],
+    const device bfloat16_t* b [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsElemParams& p   [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    const uint base = tid * 8u;
+    if (base >= p.count) return;
+    if (p.count - base >= 8u) {
+        const vec<bfloat16_t, 4> a0 = *(const device vec<bfloat16_t, 4>*)(a + base);
+        const vec<bfloat16_t, 4> a1 = *(const device vec<bfloat16_t, 4>*)(a + base + 4u);
+        const vec<bfloat16_t, 4> b0 = *(const device vec<bfloat16_t, 4>*)(b + base);
+        const vec<bfloat16_t, 4> b1 = *(const device vec<bfloat16_t, 4>*)(b + base + 4u);
+        vec<bfloat16_t, 4> r0, r1;
+        if (p.op == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                r0[i] = bfloat16_t(float(a0[i]) + float(b0[i]));
+                r1[i] = bfloat16_t(float(a1[i]) + float(b1[i]));
+            }
+        } else if (p.op == 1u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                r0[i] = bfloat16_t(float(a0[i]) * float(b0[i]));
+                r1[i] = bfloat16_t(float(a1[i]) * float(b1[i]));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float fa0 = float(a0[i]);
+                const float s0 = (fa0 < -80.0f) ? 0.0f : (fa0 * qs_ops_safe_sigmoid(fa0));
+                r0[i] = bfloat16_t(s0 * float(b0[i]));
+                const float fa1 = float(a1[i]);
+                const float s1 = (fa1 < -80.0f) ? 0.0f : (fa1 * qs_ops_safe_sigmoid(fa1));
+                r1[i] = bfloat16_t(s1 * float(b1[i]));
+            }
+        }
+        *(device vec<bfloat16_t, 4>*)(out + base) = r0;
+        *(device vec<bfloat16_t, 4>*)(out + base + 4u) = r1;
+    } else {
+        for (uint idx = base; idx < p.count; ++idx) {
+            const float fa = float(a[idx]);
+            const float fb = float(b[idx]);
+            float r = 0.0f;
+            if (p.op == 0u) r = fa + fb;
+            else if (p.op == 1u) r = fa * fb;
+            else {
+                const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
+                r = s * fb;
+            }
+            out[idx] = bfloat16_t(r);
+        }
+    }
+}
+
 kernel void qs_fill_bf16(
     device bfloat16_t* out   [[buffer(0)]],
     constant QsElemParams& p [[buffer(1)]],
@@ -2943,6 +3163,37 @@ kernel void qs_fill_u32_vec4(
         *(device uint4*)(out + base) = uint4(p.val_u);
     } else {
         const size_t lim = min(4ul, cnt - base);
+        for (size_t i = 0ul; i < lim; ++i) {
+            out[base + i] = p.val_u;
+        }
+    }
+}
+
+kernel void qs_fill_u32_vec16(
+    device uint* out         [[buffer(0)]],
+    constant QsElemParams& p [[buffer(1)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    const size_t base = size_t(tid) * 16ul;
+    const size_t cnt = size_t(p.count);
+    if (base >= cnt) return;
+    const uint4 v = uint4(p.val_u);
+    if (base + 16ul <= cnt && ((reinterpret_cast<ulong>(out) & 15ul) == 0ul)) {
+        device uint4* dst = (device uint4*)(out + base);
+        dst[0] = v;
+        dst[1] = v;
+        dst[2] = v;
+        dst[3] = v;
+    } else if ((reinterpret_cast<ulong>(out) & 15ul) == 0ul) {
+        size_t pos = base;
+        while (pos + 4ul <= cnt) {
+            *(device uint4*)(out + pos) = v;
+            pos += 4ul;
+        }
+        while (pos < cnt) {
+            out[pos++] = p.val_u;
+        }
+    } else {
+        const size_t lim = min(16ul, cnt - base);
         for (size_t i = 0ul; i < lim; ++i) {
             out[base + i] = p.val_u;
         }
@@ -5407,22 +5658,19 @@ struct QsKvAppendParams {
 };
 
 // Shape-optimized in-place KV append: [B, HKV, S_new, D] -> [B, HKV, Cap, D] at step offset.
-// At D = 256 bf16, 1 row = 32 x uint4 (1 full simdgroup doing 128-bit coalesced copy).
+// Grid: (ceil(D/8), S_new, B * HKV) — eliminates 4x per-thread integer div/mod on S_new and HKV.
 kernel void qs_kv_append_bf16(
     const device bfloat16_t* src   [[buffer(0)]],
     device bfloat16_t* dst         [[buffer(1)]],
     constant QsKvAppendParams& p   [[buffer(2)]],
-    uint2 gid                      [[thread_position_in_grid]]) {
-    const uint d8 = gid.x;
-    const uint row = gid.y;
-    const uint total_rows = p.B * p.HKV * p.S_new;
-    const uint d_base = d8 * 8u;
-    if (row >= total_rows || d_base >= p.D) return;
+    uint3 gid                      [[thread_position_in_grid]]) {
+    const uint d_base = gid.x * 8u;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    if (s >= p.S_new || d_base >= p.D || bh >= p.B * p.HKV) return;
 
-    const uint s = row % p.S_new;
-    const uint bh = row / p.S_new;
-    const uint h = bh % p.HKV;
-    const uint b = bh / p.HKV;
+    const uint h = (p.B == 1u) ? bh : (bh % p.HKV);
+    const uint b = (p.B == 1u) ? 0u : (bh / p.HKV);
 
     const device bfloat16_t* sp = src + (size_t(b) * size_t(p.src_sb) + size_t(h) * size_t(p.src_sh) + size_t(s) * size_t(p.src_ss)) + d_base;
     device bfloat16_t* dp = dst + (size_t(b) * size_t(p.dst_sb) + size_t(h) * size_t(p.dst_sh) + size_t(p.step + s) * size_t(p.dst_ss)) + d_base;
@@ -5645,6 +5893,161 @@ kernel void qs_copy_strided_nd_bf16x4(
         dp[2] = sp[2];
         dp[3] = sp[3];
     }
+}
+
+// Dtype-agnostic 128-bit (uint4) 2D strided slice copy: p.cols_v4 holds row_bytes / 16,
+// p.src_row_stride holds byte stride between rows. Covers i8/u8 (16x vs scalar!), bf16/f16
+// (2x vs bf16x4!), and f32/i32 (4x vs scalar) with zero division/modulo.
+kernel void qs_copy_strided_2d_vec16(
+    const device uchar* src            [[buffer(0)]],
+    device uchar* dst                  [[buffer(1)]],
+    constant QsCopyStrided2dParams& p  [[buffer(2)]],
+    uint2 gid                          [[thread_position_in_grid]]) {
+    const uint cx16 = gid.x;
+    const uint row = gid.y;
+    if (cx16 >= p.cols_v4 || row >= p.rows) return;
+    const device uchar* sp = src + int64_t(row) * p.src_row_stride + int64_t(size_t(cx16) * 16ul);
+    device uchar* dp = dst + (size_t(row) * size_t(p.cols_v4) + size_t(cx16)) * 16ul;
+    if (((reinterpret_cast<ulong>(sp) & 15ul) == 0ul) &&
+        ((reinterpret_cast<ulong>(dp) & 15ul) == 0ul)) {
+        *(device uint4*)dp = *(const device uint4*)sp;
+    } else if (((reinterpret_cast<ulong>(sp) & 3ul) == 0ul) &&
+               ((reinterpret_cast<ulong>(dp) & 3ul) == 0ul)) {
+        const device uint* s4 = (const device uint*)sp;
+        device uint* d4 = (device uint*)dp;
+        d4[0] = s4[0];
+        d4[1] = s4[1];
+        d4[2] = s4[2];
+        d4[3] = s4[3];
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < 16u; ++b) dp[b] = sp[b];
+    }
+}
+
+// Dtype-agnostic 128-bit (uint4) N-D strided copy when innermost dim is contiguous and
+// row_bytes is a multiple of 16. p.total = outer_rows, p.shape[ndim-1] = row_bytes / 16,
+// p.strides[0..ndim-2] = outer byte strides. Eliminates 1-byte scalar copies on prequantized
+// int8 Q slices (`[1, 16, S, 256]`) and float32 scales (`[16, S]`) across 18K prefill.
+kernel void qs_copy_strided_nd_vec16(
+    const device uchar* src          [[buffer(0)]],
+    device uchar* dst                [[buffer(1)]],
+    constant QsStridedCopyParams& p  [[buffer(2)]],
+    uint2 gid                        [[thread_position_in_grid]]) {
+    const uint cols_v16 = uint(p.shape[p.ndim - 1u]);
+    const uint cx16 = gid.x;
+    const uint row = gid.y;
+    if (cx16 >= cols_v16 || row >= p.total) return;
+
+    uint rem = row;
+    int64_t off_bytes = int64_t(size_t(cx16) * 16ul);
+    for (int d = int(p.ndim) - 2; d >= 0; --d) {
+        const uint dim = uint(p.shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        off_bytes += int64_t(idx) * p.strides[d];
+    }
+    const device uchar* sp = src + off_bytes;
+    device uchar* dp = dst + (size_t(row) * size_t(cols_v16) + size_t(cx16)) * 16ul;
+    if (((reinterpret_cast<ulong>(sp) & 15ul) == 0ul) &&
+        ((reinterpret_cast<ulong>(dp) & 15ul) == 0ul)) {
+        *(device uint4*)dp = *(const device uint4*)sp;
+    } else if (((reinterpret_cast<ulong>(sp) & 3ul) == 0ul) &&
+               ((reinterpret_cast<ulong>(dp) & 3ul) == 0ul)) {
+        const device uint* s4 = (const device uint*)sp;
+        device uint* d4 = (device uint*)dp;
+        d4[0] = s4[0];
+        d4[1] = s4[1];
+        d4[2] = s4[2];
+        d4[3] = s4[3];
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < 16u; ++b) dp[b] = sp[b];
+    }
+}
+
+struct QsTransposeTiledU16Params {
+    uint B;
+    uint R;
+    uint C;
+    uint _pad0;
+    int64_t stride_b;
+    int64_t stride_c;
+};
+
+// Bank-conflict-free 32x32 shared-memory tiled 2D/batched transpose for u16/bf16/f16.
+// dst[b, r, c] = src[b * stride_b + r + c * stride_c]. Coalesced reads & coalesced writes.
+kernel void qs_transpose_tiled_u16(
+    const device ushort* src               [[buffer(0)]],
+    device ushort* dst                     [[buffer(1)]],
+    constant QsTransposeTiledU16Params& p  [[buffer(2)]],
+    uint3 tgid                             [[threadgroup_position_in_grid]],
+    uint3 lid                              [[thread_position_in_threadgroup]]) {
+    threadgroup ushort tile[32][33];
+    const uint r_base = tgid.x * 32u;
+    const uint c_base = tgid.y * 32u;
+    const uint b = tgid.z;
+    if (b >= p.B) return;
+
+    const int64_t b_off = int64_t(b) * p.stride_b;
+    const uint r_in = r_base + lid.x;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 32u; j += 8u) {
+        const uint c_in = c_base + lid.y + j;
+        if (r_in < p.R && c_in < p.C) {
+            tile[lid.y + j][lid.x] = src[b_off + int64_t(r_in) + int64_t(c_in) * p.stride_c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint c_out = c_base + lid.x;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 32u; j += 8u) {
+        const uint r_out = r_base + lid.y + j;
+        if (r_out < p.R && c_out < p.C) {
+            dst[(uint64_t(b) * uint64_t(p.R) + uint64_t(r_out)) * uint64_t(p.C) + uint64_t(c_out)] =
+                tile[lid.x][lid.y + j];
+        }
+    }
+}
+
+struct QsCopyStrided2dGenParams {
+    uint rows;
+    uint cols;
+    int64_t stride0;
+    int64_t stride1;
+};
+
+// Division-free 2D strided copy for arbitrary strides (u16/bf16/f16).
+kernel void qs_copy_strided_2d_u16(
+    const device ushort* src              [[buffer(0)]],
+    device ushort* dst                    [[buffer(1)]],
+    constant QsCopyStrided2dGenParams& p  [[buffer(2)]],
+    uint2 gid                             [[thread_position_in_grid]]) {
+    if (gid.x >= p.cols || gid.y >= p.rows) return;
+    dst[uint64_t(gid.y) * uint64_t(p.cols) + uint64_t(gid.x)] =
+        src[int64_t(gid.y) * p.stride0 + int64_t(gid.x) * p.stride1];
+}
+
+struct QsCopyStrided3dGenParams {
+    uint d0;
+    uint d1;
+    uint d2;
+    uint _pad0;
+    int64_t stride0;
+    int64_t stride1;
+    int64_t stride2;
+};
+
+// Division-free 3D strided copy for arbitrary strides (u16/bf16/f16).
+kernel void qs_copy_strided_3d_u16(
+    const device ushort* src              [[buffer(0)]],
+    device ushort* dst                    [[buffer(1)]],
+    constant QsCopyStrided3dGenParams& p  [[buffer(2)]],
+    uint3 gid                             [[thread_position_in_grid]]) {
+    if (gid.x >= p.d2 || gid.y >= p.d1 || gid.z >= p.d0) return;
+    dst[(uint64_t(gid.z) * uint64_t(p.d1) + uint64_t(gid.y)) * uint64_t(p.d2) + uint64_t(gid.x)] =
+        src[int64_t(gid.z) * p.stride0 + int64_t(gid.y) * p.stride1 + int64_t(gid.x) * p.stride2];
 }
 
 // ---------------------------------------------------------------------------

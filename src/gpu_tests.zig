@@ -2542,3 +2542,177 @@ test "native llm: grouped projections preserve token-major route order" {
     try std.testing.expectEqualSlices(u16, dense.hostSlice(u16).?, q4.hostSlice(u16).?);
     for (out.hostSlice(u16).?, 0..) |value, i| try std.testing.expectEqual(qs.f32ToBf16(if (i < 8) 96 else 320), value);
 }
+
+test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supportsNax()) return;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Drive FP32 accumulator right to +-2^24 (16,777,216) using exact BF16 integers across K=4096:
+    // Each term is a[m,k] * b[n,k] = (+-64.0) * 64.0 = +-4096.0 -> 4096 * 4096 = +-16,777,216 = +-2^24.
+    // Also test alternating cancellation (+2^23 - (2^23 - 4096) + 64 = 4160) to catch truncated internal accumulators.
+    const M: i32 = 64;
+    const N: i32 = 64;
+    const K: i32 = 4096;
+    const a = try arena.allocTensor(&.{ M, K }, .bfloat16);
+    const b = try arena.allocTensor(&.{ N, K }, .bfloat16);
+    const y = try arena.allocTensor(&.{ M, N }, .bfloat16);
+
+    const a_sl = a.hostSlice(u16).?;
+    const b_sl = b.hostSlice(u16).?;
+    const bf_64 = qs.f32ToBf16(64.0);
+    const bf_neg64 = qs.f32ToBf16(-64.0);
+    const bf_1 = qs.f32ToBf16(1.0);
+    const bf_0 = qs.f32ToBf16(0.0);
+
+    for (0..@intCast(M)) |m| {
+        for (0..@intCast(K)) |k| {
+            a_sl[m * @as(usize, @intCast(K)) + k] = switch (m % 4) {
+                0 => bf_64, // sum = +2^24
+                1 => bf_neg64, // sum = -2^24
+                2 => if (k < 2048) bf_64 else if (k < 4095) bf_neg64 else bf_1, // +2^23 - (2^23 - 4096) + 64 = 4160
+                else => if (k < 4095) bf_0 else bf_64, // exact 4096
+            };
+        }
+    }
+    for (b_sl) |*v| v.* = bf_64;
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, a, b, y, null, true);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const y_sl = y.hostSlice(u16).?;
+    const exp_rows = [4]u16{
+        qs.f32ToBf16(16_777_216.0),
+        qs.f32ToBf16(-16_777_216.0),
+        qs.f32ToBf16(4160.0),
+        qs.f32ToBf16(4096.0),
+    };
+    for (0..@intCast(M)) |m| {
+        const exp = exp_rows[m % 4];
+        for (0..@intCast(N)) |n| {
+            try std.testing.expectEqual(exp, y_sl[m * @as(usize, @intCast(N)) + n]);
+        }
+    }
+}
+
+test "gpu: NAX int8->int32 Q4-G64 accumulator boundary & L2 swizzle 0-ULP invariance" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supportsNax()) return;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Large enough to trigger `qmm_int_nax` (M >= 32, 2*tiles >= 3*cores on M5 Ultra: M=520 -> tiles_m=9,
+    // N=1024 -> tiles_n=16, 144 tiles; non-divisible tiles_m=9 also exercises the swz=2 padded-tile guard).
+    const M: u32 = 520;
+    const N: u32 = 1024;
+    const K: u32 = 512;
+    const ng64: u32 = K / 64;
+    const k_words: u32 = K / 8;
+
+    const x = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
+    const w_q = try arena.allocTensor(&.{ @intCast(N), @intCast(k_words) }, .uint32);
+    const scales = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
+    const biases = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
+    const y_swz0 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+    const y_swz2 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+    const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset);
+    const scratch = try arena.allocTensor(&.{@intCast(@max(scratch_bytes, 4096))}, .uint8);
+
+    var rng: u64 = 0x55AA_1234_9876_CAFE;
+    const x_sl = x.hostSlice(u16).?;
+    for (0..M) |m| {
+        for (0..K) |k| {
+            // Row 0 stresses max positive saturation (`+127.0` * `q=15`), others random in `[-2, 2]`.
+            x_sl[m * K + k] = if (m == 0) qs.f32ToBf16(127.0) else qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+        }
+    }
+    const wq_sl = w_q.hostSlice(u32).?;
+    for (0..N) |n| {
+        for (0..k_words) |kw| {
+            wq_sl[n * k_words + kw] = if (n == 0) 0xFFFF_FFFF else lcgNext(&rng);
+        }
+    }
+    const sc_sl = scales.hostSlice(u16).?;
+    const bi_sl = biases.hostSlice(u16).?;
+    for (0..N) |n| {
+        for (0..ng64) |g| {
+            sc_sl[n * ng64 + g] = if (n == 0) qs.f32ToBf16(1.0) else qs.f32ToBf16(randUniform(&rng, 0.01, 0.25));
+            bi_sl[n * ng64 + g] = if (n == 0) qs.f32ToBf16(0.0) else qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        }
+    }
+
+    defer qs.mlx_nax_qmm.setQmmSwizzleOverrideForTest(null);
+    inline for (.{ .{ @as(u32, 0), y_swz0 }, .{ @as(u32, 2), y_swz2 } }) |pair| {
+        qs.mlx_nax_qmm.setQmmSwizzleOverrideForTest(pair[0]);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, pair[1], M, N, K, scratch);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 1) L2 tile swizzle must be 100% 0-ULP bit-for-bit identical to unswizzled.
+    try std.testing.expectEqualSlices(u16, y_swz0.hostSlice(u16).?, y_swz2.hostSlice(u16).?);
+    // 2) Boundary check: row 0 x col 0 = 512 * (127 * 15) = 975,360 (exact, zero INT32 saturation/truncation).
+    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y_swz0.hostSlice(u16).?[0]);
+}
+
+test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 0-ULP exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // Base tensor [1, 8, 24] bf16 (simulates joined_qkvi); slice [1, 8, 16] has stride [192, 24, 1].
+    var host_base: [1 * 8 * 24]u16 = undefined;
+    for (0..host_base.len) |i| host_base[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i % 97)) * 0.25 - 12.0);
+    const base_arr = m.mlx_array_new_data(&host_base, &[_]c_int{ 1, 8, 24 }, 3, .bfloat16);
+    defer _ = m.mlx_array_free(base_arr);
+
+    const st3 = [_]c_int{ 1, 1, 1 };
+    var sl = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sl);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl, base_arr, &[_]c_int{ 0, 0, 4 }, 3, &[_]c_int{ 1, 8, 20 }, 3, &st3, 3, s));
+
+    // 1) Zero-copy strided reshape [1, 8, 16] -> [1, 8, 4, 4]: must remain a non-contiguous view!
+    var view4 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view4);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&view4, sl, &[_]c_int{ 1, 8, 4, 4 }, 4, s));
+    var is_rc = true;
+    try std.testing.expectEqual(@as(c_int, 0), m._mlx_array_is_row_contiguous(&is_rc, view4));
+    try std.testing.expect(!is_rc);
+
+    // Materialize view4 via mlx_copy and compare bit-for-bit against host reference.
+    var view4_c = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view4_c);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&view4_c, view4, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(view4_c));
+    const got4 = m.mlx_array_data_bfloat16(view4_c).?;
+    for (0..8) |t| {
+        for (0..16) |c| {
+            try std.testing.expectEqual(host_base[t * 24 + 4 + c], got4[t * 16 + c]);
+        }
+    }
+
+    // 2) Cross-boundary reshape [1, 8, 16] -> [32, 4]: must fall back to contiguous copy & match bit-for-bit!
+    var cross2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cross2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&cross2, sl, &[_]c_int{ 32, 4 }, 2, s));
+    var cross_rc = false;
+    try std.testing.expectEqual(@as(c_int, 0), m._mlx_array_is_row_contiguous(&cross_rc, cross2));
+    try std.testing.expect(cross_rc);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cross2));
+    const got2 = m.mlx_array_data_bfloat16(cross2).?;
+    for (0..8) |t| {
+        for (0..16) |c| {
+            try std.testing.expectEqual(host_base[t * 24 + 4 + c], got2[t * 16 + c]);
+        }
+    }
+}

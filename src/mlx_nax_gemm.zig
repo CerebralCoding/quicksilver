@@ -482,7 +482,13 @@ pub fn bf16GemmMlxNax(
         .thin => {
             const sn: u32 = if (M < 2048) 1 else 2;
             const ks: u32 = 4 / sn;
-            const fn_name: [:0]const u8 = if (sn == 1)
+            const aligned_nk = (M >= 32) and ((N % (32 * sn)) == 0) and ((K % (64 * ks)) == 0);
+            const fn_name: [:0]const u8 = if (aligned_nk)
+                (if (sn == 1)
+                    (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16" else "qs_mlx_gemm_thin_nax_nn_sn1_ank_bf16")
+                else
+                    (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16"))
+            else if (sn == 1)
                 (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn1_bf16" else "qs_mlx_gemm_thin_nax_nn_sn1_bf16")
             else
                 (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_bf16");
@@ -648,9 +654,26 @@ fn dispatchFusedCore(
 
     const tn = ceilDiv(N, bn);
     const tm = ceilDiv(M, bm);
+    const ultra_mn_swz: u32 = blk_swz: {
+        const S = struct {
+            var cached: std.atomic.Value(i8) = .init(-1);
+        };
+        var v = S.cached.load(.acquire);
+        if (v < 0) {
+            v = 0;
+            if (std.c.getenv("QUICKSILVER_GEMM_SWIZZLE_ULTRA_MN")) |p| {
+                const sp = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+                if (std.fmt.parseInt(u32, sp, 10)) |parsed| {
+                    v = @intCast(@min(parsed, 3));
+                } else |_| {}
+            }
+            S.cached.store(v, .release);
+        }
+        break :blk_swz @intCast(v);
+    };
     const swizzle_log: u32 = if (tm <= 1) 0 else switch (dev_class) {
         .max_or_pro => 2,
-        .ultra => if (M > N) 0 else 2,
+        .ultra => if (M > N) ultra_mn_swz else 2,
         .base => if (tm <= 3) 0 else 1,
     };
 

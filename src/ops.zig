@@ -44,8 +44,30 @@ const QsGemmParams = extern struct {
     M: u32,
     N: u32,
     K: u32,
-    _pad: u32 = 0,
+    swizzle_log: u32 = 0,
 };
+
+var g_nax_gemm_swizzle_env: std.atomic.Value(i8) = .init(-1);
+
+fn resolveNaxGemmSwizzleLog(tiles_m: u32, tiles_n: u32) u32 {
+    if (tiles_m <= 1 or tiles_n <= 1) return 0;
+    var env_v = g_nax_gemm_swizzle_env.load(.acquire);
+    if (env_v < 0) {
+        env_v = 0;
+        if (std.c.getenv("QUICKSILVER_NAX_GEMM_SWIZZLE")) |p| {
+            const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+            if (std.fmt.parseInt(u32, s, 10)) |v| {
+                env_v = @intCast(@min(v, 3));
+            } else |_| {}
+        }
+        g_nax_gemm_swizzle_env.store(env_v, .release);
+    }
+    var swz: u32 = @intCast(env_v);
+    while (swz > 0 and (@as(u32, 1) << @intCast(swz)) > tiles_m) {
+        swz -= 1;
+    }
+    return swz;
+}
 
 const QsMlxDotParams = extern struct {
     K: i32,
@@ -214,6 +236,32 @@ const QsCopyStrided2dParams = extern struct {
     src_row_stride: i64,
 };
 
+const QsTransposeTiledU16Params = extern struct {
+    B: u32,
+    R: u32,
+    C: u32,
+    _pad0: u32 = 0,
+    stride_b: i64,
+    stride_c: i64,
+};
+
+const QsCopyStrided2dGenParams = extern struct {
+    rows: u32,
+    cols: u32,
+    stride0: i64,
+    stride1: i64,
+};
+
+const QsCopyStrided3dGenParams = extern struct {
+    d0: u32,
+    d1: u32,
+    d2: u32,
+    _pad0: u32 = 0,
+    stride0: i64,
+    stride1: i64,
+    stride2: i64,
+};
+
 fn getOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
@@ -266,9 +314,9 @@ pub fn embedTakeTile(
 ) Error!void {
     if (table.ndim != 2 or tile_copies == 0) return Error.InvalidShape;
     if (ids.dtype != .int32 or out.dtype != table.dtype) return Error.InvalidDType;
-    const V: u32 = @intCast(table.shape[0]);
-    const H: u32 = @intCast(table.shape[1]);
-    const M: u32 = @intCast(ids.elemCount());
+    const V: u32 = std.math.cast(u32, table.shape[0]) orelse return Error.InvalidShape;
+    const H: u32 = std.math.cast(u32, table.shape[1]) orelse return Error.InvalidShape;
+    const M: u32 = std.math.cast(u32, ids.elemCount()) orelse return Error.InvalidShape;
     if (V == 0) return Error.InvalidShape;
     if (M == 0 or H == 0) return;
     const expected_out = std.math.mul(usize, @as(usize, M), std.math.mul(usize, @as(usize, tile_copies), @as(usize, H)) catch return Error.InvalidShape) catch return Error.InvalidShape;
@@ -717,12 +765,19 @@ pub fn bf16GemmNt(
     // Auto-dispatch Metal 4.0 NAX tiled matmul2d (64x64) for compute-bound M >= 16 on Apple9+/M5.
     if (!types.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32) {
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |nax_pso| {
+            const tm = ceilDiv(M, 64);
+            const tn = ceilDiv(N, 64);
+            const swz = resolveNaxGemmSwizzleLog(tm, tn);
+            var nax_params = params;
+            nax_params.swizzle_log = swz;
+            const grid_x = if (swz > 0) (std.math.mul(u32, tn, @as(u32, 1) << @intCast(swz)) catch return Error.InvalidShape) else tm;
+            const grid_y = if (swz > 0) ceilDiv(tm, @as(u32, 1) << @intCast(swz)) else tn;
             enc.setPipeline(nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_nk, 1);
             try enc.setTensor(y, 2);
-            try enc.setValue(QsGemmParams, &params, 3);
-            try enc.dispatchThreadgroups(.{ ceilDiv(M, 64), ceilDiv(N, 64), 1 }, .{ 128, 1, 1 });
+            try enc.setValue(QsGemmParams, &nax_params, 3);
+            try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }
@@ -824,12 +879,19 @@ pub fn bf16GemmNn(
     // (e.g. Qwen4 GDN `in_proj_ab` [S, 2048] @ [2048, 64] directly on NAX without transposing!).
     if (!types.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and K >= 32) {
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax")) |nax_pso| {
+            const tm = ceilDiv(M, 64);
+            const tn = ceilDiv(N, 64);
+            const swz = resolveNaxGemmSwizzleLog(tm, tn);
+            var nax_params = params;
+            nax_params.swizzle_log = swz;
+            const grid_x = if (swz > 0) (std.math.mul(u32, tn, @as(u32, 1) << @intCast(swz)) catch return Error.InvalidShape) else tm;
+            const grid_y = if (swz > 0) ceilDiv(tm, @as(u32, 1) << @intCast(swz)) else tn;
             enc.setPipeline(nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_kn, 1);
             try enc.setTensor(y, 2);
-            try enc.setValue(QsGemmParams, &params, 3);
-            try enc.dispatchThreadgroups(.{ ceilDiv(M, 64), ceilDiv(N, 64), 1 }, .{ 128, 1, 1 });
+            try enc.setValue(QsGemmParams, &nax_params, 3);
+            try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }
@@ -958,14 +1020,21 @@ pub fn q4G64GemmWithScratch(
     // for 16x..64x weight reuse and hardware NAX matmul2d throughput (preserves M=1..15 0-ULP row invariance).
     if (!types.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64) {
         if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16")) |nax_pso| {
+            const tm = ceilDiv(M, 64);
+            const tn = ceilDiv(N, 64);
+            const swz = resolveNaxGemmSwizzleLog(tm, tn);
+            var nax_params = params;
+            nax_params.swizzle_log = swz;
+            const grid_x = if (swz > 0) (std.math.mul(u32, tn, @as(u32, 1) << @intCast(swz)) catch return Error.InvalidShape) else tm;
+            const grid_y = if (swz > 0) ceilDiv(tm, @as(u32, 1) << @intCast(swz)) else tn;
             enc.setPipeline(nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_q, 1);
             try enc.setTensorReadOnly(scales, 2);
             try enc.setTensorReadOnly(biases, 3);
             try enc.setTensor(y, 4);
-            try enc.setValue(QsGemmParams, &params, 5);
-            try enc.dispatchThreadgroups(.{ ceilDiv(M, 64), ceilDiv(N, 64), 1 }, .{ 128, 1, 1 });
+            try enc.setValue(QsGemmParams, &nax_params, 5);
+            try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }
@@ -1355,6 +1424,17 @@ pub fn elemwiseBf16(
     if (b.elemCount() != count or out.elemCount() != count) return Error.InvalidShape;
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = @intFromEnum(op), .val_f = 0, .val_u = 0 };
+    if (count >= 8 and count <= 0xFFFF_FFF8 and (a.byte_offset & 7) == 0 and (b.byte_offset & 7) == 0 and (out.byte_offset & 7) == 0) {
+        const pso_v8 = try getOpPso(dev, cache, "qs_elemwise_bf16_v8");
+        const n_v8: u32 = (count + 7) >> 3;
+        enc.setPipeline(pso_v8);
+        try enc.setTensorReadOnly(a, 0);
+        try enc.setTensorReadOnly(b, 1);
+        try enc.setTensor(out, 2);
+        try enc.setValue(QsElemParams, &params, 3);
+        try enc.dispatchThreads(.{ n_v8, 1, 1 }, .{ @min(n_v8, 256), 1, 1 });
+        return;
+    }
     const pso = try getOpPso(dev, cache, "qs_elemwise_bf16");
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(a, 0);
@@ -1485,6 +1565,15 @@ pub fn fillU32(
     const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = value };
+    if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 64) {
+        const n_vec16 = ceilDiv(count, 16);
+        const pso = try getOpPso(dev, cache, "qs_fill_u32_vec16");
+        enc.setPipeline(pso);
+        try enc.setTensor(out, 0);
+        try enc.setValue(QsElemParams, &params, 1);
+        try enc.dispatchThreads(.{ n_vec16, 1, 1 }, .{ @min(n_vec16, 256), 1, 1 });
+        return;
+    }
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 4) {
         const n_vec = ceilDiv(count, 4);
         const pso = try getOpPso(dev, cache, "qs_fill_u32_vec4");
@@ -1512,7 +1601,16 @@ pub fn fillF32(
     if (!out.isRowContiguous()) return Error.InvalidShape;
     const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
     if (count == 0) return;
-    const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = 0 };
+    const params: QsElemParams = .{ .count = count, .op = 0, .val_f = value, .val_u = @bitCast(value) };
+    if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 64) {
+        const n_vec16 = ceilDiv(count, 16);
+        const pso = try getOpPso(dev, cache, "qs_fill_u32_vec16");
+        enc.setPipeline(pso);
+        try enc.setTensor(out, 0);
+        try enc.setValue(QsElemParams, &params, 1);
+        try enc.dispatchThreads(.{ n_vec16, 1, 1 }, .{ @min(n_vec16, 256), 1, 1 });
+        return;
+    }
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 4) {
         const n_vec = ceilDiv(count, 4);
         const pso = try getOpPso(dev, cache, "qs_fill_f32_vec4");
@@ -1651,14 +1749,140 @@ pub fn copyStrided(
     if (dst.elemCount() != total) return Error.InvalidShape;
     if (total == 0) return;
 
+    // Normalize & coalesce dimensions: strip size-1 axes and merge adjacent contiguous axes
+    // (`strides[d-1] == strides[d] * shape[d]`) so trailing size-1 dims and split-contig dims
+    // hit vectorized 128-bit / bf16x4 / tiled-transpose / 2D/3D paths instead of scalar N-D copy.
+    var c_shape: [8]i32 = @splat(1);
+    var c_strides: [8]i64 = @splat(0);
+    var c_ndim: usize = 0;
+    for (0..src.ndim) |di| {
+        const dim = src.shape[di];
+        if (dim <= 1) continue;
+        const st = src.strides[di];
+        if (c_ndim > 0) {
+            const prev_dim = c_shape[c_ndim - 1];
+            const prev_st = c_strides[c_ndim - 1];
+            if (std.math.mul(i64, st, @as(i64, dim))) |exp_prev| {
+                if (prev_st == exp_prev) {
+                    if (std.math.mul(i32, prev_dim, dim)) |merged_dim| {
+                        c_shape[c_ndim - 1] = merged_dim;
+                        c_strides[c_ndim - 1] = st;
+                        continue;
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
+        c_shape[c_ndim] = dim;
+        c_strides[c_ndim] = st;
+        c_ndim += 1;
+    }
+    if (c_ndim == 0) {
+        c_ndim = 1;
+        c_shape[0] = 1;
+        c_strides[0] = 0;
+    }
+
+    const last = c_ndim - 1;
+    const cols_i = c_shape[last];
+    const elem_bytes = src.dtype.byteSize();
+
+    // Dtype-agnostic 128-bit (uint4) vectorized fast path whenever innermost dimension is
+    // contiguous and row_bytes is a non-zero multiple of 16 (covers i8/u8 prequantized Q
+    // slices `[1, 16, S, 256]`, bf16/f16 K/V/QKV, and f32/i32 scales at full DRAM BW!).
+    if (c_strides[last] == 1 and cols_i > 0 and elem_bytes > 0) {
+        const cols_u: usize = @intCast(cols_i);
+        const row_bytes_opt = std.math.mul(usize, cols_u, elem_bytes) catch null;
+        if (row_bytes_opt) |row_bytes| {
+            if (row_bytes >= 16 and (row_bytes & 15) == 0) {
+                const cols_v16_opt = std.math.cast(u32, row_bytes >> 4);
+                const cols_v16_i32_opt = std.math.cast(i32, row_bytes >> 4);
+                if (cols_v16_opt != null and cols_v16_i32_opt != null) {
+                    const cols_v16 = cols_v16_opt.?;
+                    const rows: u32 = total / @as(u32, @intCast(cols_i));
+
+                    // Check if outer dimensions collapse to a single 2D row stride.
+                    var collapsible_2d = true;
+                    var row_stride_elems: i64 = @intCast(cols_i);
+                    var expected_stride: ?i64 = null;
+                    var d: usize = last;
+                    while (d > 0) {
+                        d -= 1;
+                        const dim = c_shape[d];
+                        if (dim <= 1) continue;
+                        if (expected_stride) |exp_s| {
+                            if (c_strides[d] != exp_s) {
+                                collapsible_2d = false;
+                                break;
+                            }
+                            expected_stride = std.math.mul(i64, exp_s, @as(i64, dim)) catch {
+                                collapsible_2d = false;
+                                break;
+                            };
+                        } else {
+                            row_stride_elems = c_strides[d];
+                            expected_stride = std.math.mul(i64, row_stride_elems, @as(i64, dim)) catch {
+                                collapsible_2d = false;
+                                break;
+                            };
+                        }
+                    }
+
+                    const eb_i64: i64 = @intCast(elem_bytes);
+                    const tg_x = @min(cols_v16, 256);
+                    const tg_y = @min(rows, 256 / tg_x);
+                    if (collapsible_2d) {
+                        if (std.math.mul(i64, row_stride_elems, eb_i64)) |row_stride_bytes| {
+                            const p2d: QsCopyStrided2dParams = .{
+                                .rows = rows,
+                                .cols_v4 = cols_v16,
+                                .src_row_stride = row_stride_bytes,
+                            };
+                            const pso2d = try getOpPso(dev, cache, "qs_copy_strided_2d_vec16");
+                            enc.setPipeline(pso2d);
+                            try enc.setTensorReadOnly(src, 0);
+                            try enc.setTensor(dst, 1);
+                            try enc.setValue(QsCopyStrided2dParams, &p2d, 2);
+                            try enc.dispatchThreads(.{ cols_v16, rows, 1 }, .{ tg_x, tg_y, 1 });
+                            return;
+                        } else |_| {}
+                    } else {
+                        var byte_strides: [8]i64 = @splat(0);
+                        var strides_ok = true;
+                        for (0..last) |si| {
+                            byte_strides[si] = std.math.mul(i64, c_strides[si], eb_i64) catch {
+                                strides_ok = false;
+                                break;
+                            };
+                        }
+                        if (strides_ok) {
+                            var shape_v16 = c_shape;
+                            shape_v16[last] = cols_v16_i32_opt.?;
+                            const pnd: QsStridedCopyParams = .{
+                                .total = rows,
+                                .ndim = @intCast(c_ndim),
+                                .shape = shape_v16,
+                                .strides = byte_strides,
+                            };
+                            const psond = try getOpPso(dev, cache, "qs_copy_strided_nd_vec16");
+                            enc.setPipeline(psond);
+                            try enc.setTensorReadOnly(src, 0);
+                            try enc.setTensor(dst, 1);
+                            try enc.setValue(QsStridedCopyParams, &pnd, 2);
+                            try enc.dispatchThreads(.{ cols_v16, rows, 1 }, .{ tg_x, tg_y, 1 });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Vectorized bf16x4 / u16x4 fast path whenever innermost dimension is contiguous & a multiple of 4.
     const is_u16 = switch (src.dtype) {
         .bfloat16, .float16, .uint16, .int16 => true,
         else => false,
     };
-    const last = src.ndim - 1;
-    const cols_i = src.shape[last];
-    if (is_u16 and src.strides[last] == 1 and cols_i >= 4 and (cols_i & 3) == 0) {
+    if (is_u16 and c_strides[last] == 1 and cols_i >= 4 and (cols_i & 3) == 0) {
         const cols: u32 = @intCast(cols_i);
         const cols_v4: u32 = cols >> 2;
         const rows: u32 = total / cols;
@@ -1671,10 +1895,10 @@ pub fn copyStrided(
         var d: usize = last;
         while (d > 0) {
             d -= 1;
-            const dim = src.shape[d];
+            const dim = c_shape[d];
             if (dim <= 1) continue;
             if (expected_stride) |exp_s| {
-                if (src.strides[d] != exp_s) {
+                if (c_strides[d] != exp_s) {
                     collapsible_2d = false;
                     break;
                 }
@@ -1683,7 +1907,7 @@ pub fn copyStrided(
                     break;
                 };
             } else {
-                row_stride = src.strides[d];
+                row_stride = c_strides[d];
                 expected_stride = std.math.mul(i64, row_stride, @as(i64, dim)) catch {
                     collapsible_2d = false;
                     break;
@@ -1711,9 +1935,9 @@ pub fn copyStrided(
         // General N-D inner-contiguous bf16x4 fast path (e.g. [B, H, S, 256] transposes).
         const pnd: QsStridedCopyParams = .{
             .total = rows,
-            .ndim = src.ndim,
-            .shape = src.shape,
-            .strides = src.strides,
+            .ndim = @intCast(c_ndim),
+            .shape = c_shape,
+            .strides = c_strides,
         };
         const psond = try getOpPso(dev, cache, "qs_copy_strided_nd_bf16x4");
         enc.setPipeline(psond);
@@ -1724,6 +1948,90 @@ pub fn copyStrided(
         return;
     }
 
+    // Fast non-unit-inner-stride paths for u16/bf16/f16:
+    // 1) Coalesced 32x32 shared-memory tiled transpose for 2D / batched-2D transposes (R, C >= 8)
+    // 2) Division-free 2D and 3D strided copies
+    if (is_u16) {
+        if (c_ndim == 2 and c_strides[0] == 1 and c_shape[0] >= 8 and c_shape[1] >= 8) {
+            const r: u32 = @intCast(c_shape[0]);
+            const c_len: u32 = @intCast(c_shape[1]);
+            const pt: QsTransposeTiledU16Params = .{
+                .B = 1,
+                .R = r,
+                .C = c_len,
+                .stride_b = 0,
+                .stride_c = c_strides[1],
+            };
+            const pso_t = try getOpPso(dev, cache, "qs_transpose_tiled_u16");
+            enc.setPipeline(pso_t);
+            try enc.setTensorReadOnly(src, 0);
+            try enc.setTensor(dst, 1);
+            try enc.setValue(QsTransposeTiledU16Params, &pt, 2);
+            try enc.dispatchThreadgroups(.{ (r + 31) >> 5, (c_len + 31) >> 5, 1 }, .{ 32, 8, 1 });
+            return;
+        }
+        if (c_ndim == 3 and c_strides[1] == 1 and c_shape[1] >= 8 and c_shape[2] >= 8) {
+            const b: u32 = @intCast(c_shape[0]);
+            const r: u32 = @intCast(c_shape[1]);
+            const c_len: u32 = @intCast(c_shape[2]);
+            const pt: QsTransposeTiledU16Params = .{
+                .B = b,
+                .R = r,
+                .C = c_len,
+                .stride_b = c_strides[0],
+                .stride_c = c_strides[2],
+            };
+            const pso_t = try getOpPso(dev, cache, "qs_transpose_tiled_u16");
+            enc.setPipeline(pso_t);
+            try enc.setTensorReadOnly(src, 0);
+            try enc.setTensor(dst, 1);
+            try enc.setValue(QsTransposeTiledU16Params, &pt, 2);
+            try enc.dispatchThreadgroups(.{ (r + 31) >> 5, (c_len + 31) >> 5, b }, .{ 32, 8, 1 });
+            return;
+        }
+        if (c_ndim == 2) {
+            const rows: u32 = @intCast(c_shape[0]);
+            const cols: u32 = @intCast(c_shape[1]);
+            const p2: QsCopyStrided2dGenParams = .{
+                .rows = rows,
+                .cols = cols,
+                .stride0 = c_strides[0],
+                .stride1 = c_strides[1],
+            };
+            const pso2 = try getOpPso(dev, cache, "qs_copy_strided_2d_u16");
+            const tg_x: u32 = @min(cols, 256);
+            const tg_y: u32 = @min(rows, @max(@as(u32, 1), 256 / tg_x));
+            enc.setPipeline(pso2);
+            try enc.setTensorReadOnly(src, 0);
+            try enc.setTensor(dst, 1);
+            try enc.setValue(QsCopyStrided2dGenParams, &p2, 2);
+            try enc.dispatchThreads(.{ cols, rows, 1 }, .{ tg_x, tg_y, 1 });
+            return;
+        }
+        if (c_ndim == 3) {
+            const d0: u32 = @intCast(c_shape[0]);
+            const d1: u32 = @intCast(c_shape[1]);
+            const d2: u32 = @intCast(c_shape[2]);
+            const p3: QsCopyStrided3dGenParams = .{
+                .d0 = d0,
+                .d1 = d1,
+                .d2 = d2,
+                .stride0 = c_strides[0],
+                .stride1 = c_strides[1],
+                .stride2 = c_strides[2],
+            };
+            const pso3 = try getOpPso(dev, cache, "qs_copy_strided_3d_u16");
+            const tg_x: u32 = @min(d2, 256);
+            const tg_y: u32 = @min(d1, @max(@as(u32, 1), 256 / tg_x));
+            enc.setPipeline(pso3);
+            try enc.setTensorReadOnly(src, 0);
+            try enc.setTensor(dst, 1);
+            try enc.setValue(QsCopyStrided3dGenParams, &p3, 2);
+            try enc.dispatchThreads(.{ d2, d1, d0 }, .{ tg_x, tg_y, 1 });
+            return;
+        }
+    }
+
     const fn_name: [:0]const u8 = switch (src.dtype) {
         .bfloat16, .float16, .uint16, .int16 => "qs_copy_strided_u16",
         .float32, .int32, .uint32 => "qs_copy_strided_u32",
@@ -1732,9 +2040,9 @@ pub fn copyStrided(
     };
     const params: QsStridedCopyParams = .{
         .total = total,
-        .ndim = src.ndim,
-        .shape = src.shape,
-        .strides = src.strides,
+        .ndim = @intCast(c_ndim),
+        .shape = c_shape,
+        .strides = c_strides,
     };
     const pso = try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);
@@ -2636,7 +2944,8 @@ pub fn kvAppendBf16(
     if (dst.strides[0] < 0 or dst.strides[1] < 0 or dst.strides[2] < 0) return Error.InvalidShape;
     if (B == 0 or HKV == 0 or S_new == 0 or D == 0) return;
 
-    const total_rows = std.math.mul(u32, std.math.mul(u32, B, HKV) catch return Error.InvalidShape, S_new) catch return Error.InvalidShape;
+    const bh_total = std.math.mul(u32, B, HKV) catch return Error.InvalidShape;
+    _ = std.math.mul(u32, bh_total, S_new) catch return Error.InvalidShape;
     const params: QsKvAppendParams = .{
         .B = B,
         .HKV = HKV,
@@ -2658,8 +2967,8 @@ pub fn kvAppendBf16(
 
     const d_vecs = ceilDiv(D, 8);
     const tg_x = @min(d_vecs, 256);
-    const tg_y = @min(total_rows, 256 / tg_x);
-    try enc.dispatchThreads(.{ d_vecs, total_rows, 1 }, .{ tg_x, tg_y, 1 });
+    const tg_y = @min(S_new, 256 / tg_x);
+    try enc.dispatchThreads(.{ d_vecs, S_new, bh_total }, .{ tg_x, tg_y, 1 });
 }
 
 /// Fused 1-launch in-place K+V append when K and V share identical shapes and strides.

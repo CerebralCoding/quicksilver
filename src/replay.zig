@@ -242,26 +242,97 @@ pub const ReplayGraph = struct {
             }
             const start = cmd.binding_start;
             const end = start + cmd.binding_count;
-            for (self.bindings.items[start..end]) |b| {
-                switch (b.kind) {
-                    .buffer => try enc.setBuffer(b.mtl_buf.?, b.offset_or_len, b.slot),
-                    .inline_bytes => {
-                        const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
-                        try enc.setBytes(slice.ptr, slice.len, b.slot);
-                    },
-                    .patch_tensor => {
-                        if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
-                        var pt = patch_tensors[b.patch_id];
-                        if (b.offset_or_len > 0) {
-                            if (pt.mtl_buf != null) {
-                                pt.byte_offset += b.offset_or_len;
-                            } else if (pt.inline_ptr) |ip| {
-                                const p: [*]const u8 = @ptrCast(ip);
-                                pt.inline_ptr = @ptrCast(p + b.offset_or_len);
+            if (enc.raw != null and enc.recorder == null and enc.vt.encSetBuffers != null) {
+                const raw_enc = enc.raw.?;
+                const set_bufs_fn = enc.vt.encSetBuffers.?;
+                var run_bufs: [types.MAX_METAL_BUFFERS]*anyopaque = undefined;
+                var run_offs: [types.MAX_METAL_BUFFERS]usize = undefined;
+                var run_start: u32 = 0;
+                var run_len: u32 = 0;
+
+                for (self.bindings.items[start..end]) |b| {
+                    var resolved_buf: ?*anyopaque = null;
+                    var resolved_off: usize = 0;
+                    switch (b.kind) {
+                        .buffer => {
+                            resolved_buf = b.mtl_buf.?;
+                            resolved_off = b.offset_or_len;
+                        },
+                        .inline_bytes => {
+                            if (run_len > 0) {
+                                set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                                run_len = 0;
                             }
+                            if (b.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+                            const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                            if (slice.len == 0 or slice.len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
+                            enc.vt.encSetBytes(raw_enc, slice.ptr, slice.len, b.slot);
+                            continue;
+                        },
+                        .patch_tensor => {
+                            if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
+                            var pt = patch_tensors[b.patch_id];
+                            if (b.offset_or_len > 0) {
+                                if (pt.mtl_buf != null) {
+                                    pt.byte_offset += b.offset_or_len;
+                                } else if (pt.inline_ptr) |ip| {
+                                    const p: [*]const u8 = @ptrCast(ip);
+                                    pt.inline_ptr = @ptrCast(p + b.offset_or_len);
+                                }
+                            }
+                            if (pt.mtl_buf) |mb| {
+                                resolved_buf = mb;
+                                resolved_off = pt.byte_offset;
+                            } else {
+                                if (run_len > 0) {
+                                    set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                                    run_len = 0;
+                                }
+                                try enc.setTensor(pt, b.slot);
+                                continue;
+                            }
+                        },
+                    }
+                    if (b.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+                    if (run_len > 0 and b.slot == run_start + run_len and run_len < types.MAX_METAL_BUFFERS) {
+                        run_bufs[run_len] = resolved_buf.?;
+                        run_offs[run_len] = resolved_off;
+                        run_len += 1;
+                    } else {
+                        if (run_len > 0) {
+                            set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
                         }
-                        try enc.setTensor(pt, b.slot);
-                    },
+                        run_start = b.slot;
+                        run_bufs[0] = resolved_buf.?;
+                        run_offs[0] = resolved_off;
+                        run_len = 1;
+                    }
+                }
+                if (run_len > 0) {
+                    set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                }
+            } else {
+                for (self.bindings.items[start..end]) |b| {
+                    switch (b.kind) {
+                        .buffer => try enc.setBuffer(b.mtl_buf.?, b.offset_or_len, b.slot),
+                        .inline_bytes => {
+                            const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                            try enc.setBytes(slice.ptr, slice.len, b.slot);
+                        },
+                        .patch_tensor => {
+                            if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
+                            var pt = patch_tensors[b.patch_id];
+                            if (b.offset_or_len > 0) {
+                                if (pt.mtl_buf != null) {
+                                    pt.byte_offset += b.offset_or_len;
+                                } else if (pt.inline_ptr) |ip| {
+                                    const p: [*]const u8 = @ptrCast(ip);
+                                    pt.inline_ptr = @ptrCast(p + b.offset_or_len);
+                                }
+                            }
+                            try enc.setTensor(pt, b.slot);
+                        },
+                    }
                 }
             }
             if (cmd.use_threadgroups) {

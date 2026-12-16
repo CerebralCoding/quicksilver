@@ -29,6 +29,7 @@ pub const replay = @import("replay.zig");
 pub const weights = @import("weights.zig");
 pub const SafetensorsFile = weights.SafetensorsFile;
 pub const ShardedSafetensors = weights.ShardedSafetensors;
+pub const AlignedWeightArena = weights.AlignedWeightArena;
 
 pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
