@@ -40,7 +40,7 @@ scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
 scripts/test-adapters.sh --pin > external-example.yaml
 ```
 
-Use the generated manifest as quickpack.yaml in a fresh consumer alongside recipes/adapters. To override both revisions, supply two full lowercase SHAs to --pin in plasm then mlx-serve order. Overrides receive syntax checks only. Avoid layering the floating main override in rdna4-gfx1201.yaml over pinned inputs.
+Use the generated manifest as quickpack.yaml in a fresh consumer alongside recipes/adapters. To override both revisions, supply two full lowercase SHAs to --pin in plasm then mlx-serve order. Overrides receive syntax checks only. The shipped rdna4-gfx1201.yaml override selects the same pinned source tree. When using a custom revision, update the recipe too or omit it so the recipe cannot override that choice.
 
 For CI, run `bash scripts/test-adapters.sh` after building qpk. The default path compares --pin output against the checked-in example and uses synthetic sources without GitHub credentials. All harness installs request --no-build. Preserve the printed evidence directories. Record actual hardware, toolchain, compiled library hashes, exported symbols and execution results separately before claiming runtime support.
 

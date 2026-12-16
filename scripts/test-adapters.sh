@@ -192,3 +192,24 @@ for endpoint in ${1:-metal rdna4}; do
   exercise "$endpoint" two
   diff -r "$tmp/$endpoint one/first" "$tmp/$endpoint two/first"
 done
+
+# Exercise the shipped device override against the pinned local Git object store.
+if "$external" && [[ $1 == rdna4 && $commit == "$plasm_sha" ]]; then
+  mkdir "$tmp/override"
+  cd "$tmp/override"
+  "$qpk" init consumer
+  cp quickpack.yaml original
+  cp "$root/recipes/rdna4-gfx1201.yaml" profile.yaml
+  device="$root/packages/quickdevice/src/fixtures/gfx1201.yaml"
+  export GIT_CONFIG_COUNT=1 GIT_ALLOW_PROTOCOL=file
+  export GIT_CONFIG_KEY_0="url.file://$checkout.insteadOf"
+  export GIT_CONFIG_VALUE_0=https://github.com/ROCm/plasm.git
+  "$qpk" recipe apply profile.yaml --device "$device" --endpoint rdna4
+  cmp quickpack.yaml original
+  grep -Fq "$plasm_sha" quickpack.lock
+  test -d .quickpack/kernels/plasm/arch/gfx1201
+  test ! -e .quickpack/kernels/plasm/Makefile
+  test ! -e .quickpack/kernels/plasm/arch/gfx950
+  "$qpk" verify
+  GIT_ALLOW_PROTOCOL= "$qpk" install --offline --recipe profile.yaml --device "$device" --endpoint rdna4
+fi
