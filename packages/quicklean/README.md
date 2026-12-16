@@ -71,24 +71,24 @@ The strength of each claim depends on how the definitions reach Lean.
 | One extracted source | RoPE, softmax, replay alias guards | The generated expression agrees with an independent Lean contract. |
 | Lean model | Expert row and KV append bounds | The stated assumptions imply the bound. Applicability to the implementation requires separate checks. |
 
-### Current evidence and the MLX comparison goal
+### Comparing with upstream MLX
 
-The paired RMSNorm extraction compares **Quicksilver Zig with Quicksilver
-Metal**. Both inputs come from this checkout. The name `mlx` in the Metal
-kernel identifies the intended behavior. No upstream MLX expression is
-an input to `rms_order`.
+With an absolute `MLX_SRC` pointing at the pinned checkout, the default
+pipeline also extracts MLX’s `rms_single_row` and `rms_looped` Metal
+templates. [The adapter](quicksilver/ast/stock-rms.sh) generates fresh
+definitions in scratch space. [The paired theorem](quicksilver/ast/stock-rms.lean.in)
+compares the inverse calculation and weighted output with Quicksilver Metal
+and the output with the Zig reference. MetaLean requires both full and tail
+writes in each template to produce the same ordered term. Two upstream
+mutations must compile, lower and fail the Lean comparison.
 
-The longer-term goal is to extract corresponding dispatch predicates and
-arithmetic from **both Quicksilver and upstream MLX**. For a shared input
-domain, that would require proving which branches each implementation takes
-and comparing the selected computations, including operation order and
-conversion points. An expression match alone leaves branch selection open.
-
-Today, the [MLX pins](quicksilver/QuicksilverProofs/MlxVersion.lean) identify
-the reviewed upstream files. Separate Lean theorems compare models of
-dispatch and kernel behavior under stated assumptions. A matching digest
-checks file identity. It cannot show that a model faithfully represents
-every branch of that file.
+The proof identifies corresponding lane values, width, total and epsilon.
+It treats the template conversion as the BF16 conversion for that
+instantiation. It leaves dispatch predicates, reduction order, memory
+mapping and machine instructions outside the claim. See [#138](https://github.com/quicksilver-ai/quicksilver/issues/138).
+Without `MLX_SRC`, or with `--lean-only`, only the local RMSNorm proof runs.
+The upstream theorem is present in the generated pipeline artifact and audit
+only for paired runs. MLX digests separately verify the reviewed source pin.
 
 ### Follow the weighted BF16 RMSNorm proof
 

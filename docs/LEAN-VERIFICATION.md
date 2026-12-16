@@ -39,6 +39,15 @@ Use [Lean tactics](https://lean-lang.org/doc/reference/latest/Tactic-Proofs/Tact
 
 ## Math order
 
+With the pinned MLX checkout, the default QuickLean pipeline regenerates
+[an additional paired proof](../packages/quicklean/quicksilver/ast/stock-rms.lean.in)
+for weighted BF16 RMSNorm. MetaLean extracts the two output assignments and
+inverse calculation in each MLX forward template. Lean compares them with the
+Quicksilver expressions under matching lane inputs, totals, widths and epsilon.
+The audit requires `stock_rms_order` in paired runs. Reversing the operands
+or changing the divisor in scratch MLX code must fail that proof. Neither
+dispatch equivalence nor reduction order follows from this comparison.
+
 [The translator](../packages/quicklean/quicksilver/ast/main.zig) reads selected expressions in the [compatibility kernels](../src/metal/qs_elem_ops.metal) and [core kernels](../src/metal/qs_ops.metal) and the LayerNorm launch calculation in [Zig](../src/mlx_compat/mlx.zig). [Lean](../packages/quicklean/quicksilver/QuicksilverProofs/MathOrder.lean) checks the generated expressions against independent formulas. The generated functions take a fixed record of operators so a sign change cannot silently rename an inferred argument. Addition, multiplication, subtraction, division, casts and reciprocal square root can be arbitrary functions. Reassociation and moving a cast across a multiply therefore require new evidence. The gate mutates RMSNorm, RoPE, softmax, attention, GEMV, affine QMM, LayerNorm and gated delta individually. Each mutation must fail at its corresponding theorem.
 
 | Native paths | Lean evidence | Device checks on eigen-mac512-1 |

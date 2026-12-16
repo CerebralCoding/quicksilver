@@ -31,10 +31,18 @@ done
 echo "Zig and Metal AST extraction passed"
 [[ "$mode" == --test ]] || exit 0
 
-if [[ -n ${QL_OUTPUT:-} ]]; then
-    cp "$work/GeneratedAlias.lean" "$work/GeneratedMathOrder.lean" "$work/links.tsv" "$QL_OUTPUT/"
-fi
 lake=${LAKE_BIN:-$(command -v lake || echo "$HOME/.elan/bin/lake")}
+math="$work/GeneratedMathOrder.lean"
+if [[ -n ${MLX_SRC:-} ]]; then
+    bash ast/stock-rms.sh "$work" "$lake"
+    math="$work/VerifiedPair.lean"
+else
+    echo "Skipping upstream RMSNorm comparison (set MLX_SRC)" >&2
+fi
+if [[ -n ${QL_OUTPUT:-} ]]; then
+    cp "$work/GeneratedAlias.lean" "$work/links.tsv" "$QL_OUTPUT/"
+    cp "$math" "$QL_OUTPUT/GeneratedMathOrder.lean"
+fi
 # Combine definitions with their independent contracts in a fresh Lean unit.
 combine() {
     cat "$work/Generated$1.lean" > "$work/Fixture.lean"

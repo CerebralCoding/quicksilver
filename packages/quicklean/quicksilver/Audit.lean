@@ -6,7 +6,7 @@ run_cmd do
   let env ← getEnv
   let allowed := [`propext, `Classical.choice, `Quot.sound]
   let mut count : Nat := 0
-  for name in [`QuicksilverProofs.Layout.expertRowBound,
+  let mut required := [`QuicksilverProofs.Layout.expertRowBound,
                `QuicksilverProofs.Layout.kvAppendBound,
                `QuicksilverProofs.MathOrder.threefry_schedule,
                `QuicksilverProofs.MathOrder.counter_pair,
@@ -63,7 +63,10 @@ run_cmd do
                `QuicksilverProofs.Protocols.abort_preserves,
                `QuicksilverProofs.Protocols.activation_safe,
                `QuicksilverProofs.Protocols.no_double_commit,
-               `QuicksilverProofs.Protocols.nibble_roundtrip] do
+               `QuicksilverProofs.Protocols.nibble_roundtrip]
+  if (← IO.getEnv "QL_INPUT").isSome && (← IO.getEnv "MLX_SRC").getD "" != "" then
+    required := `QuicksilverProofs.MathOrder.stock_rms_order :: required
+  for name in required do
     unless (env.find? name).any (fun c => c.isTheorem) do
       throwError "missing theorem {name}"
     if let some info := env.find? name then

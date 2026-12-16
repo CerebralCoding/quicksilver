@@ -103,13 +103,17 @@ test "typed calls, assignment filters, duplicate and conflicting sites" {
     defer arena.deinit();
     const alloc = arena.allocator();
     const ctx: m.Context = .{
-        .allocator = alloc, .source = "v [i]", .record = record,
+        .allocator = alloc,
+        .source = "v [i]",
+        .record = record,
         .casts = &.{ .{ "float", "" }, .{ "Half", "T" } },
         .calls = &.{.{ .name = "sqrt", .arity = 1, .field = "sqrt" }},
         .spellings = &.{.{ "v[i]", "val" }},
     };
     const lhs: N = .{ .kind = "ArraySubscriptExpr", .stop = 5, .children = &.{ ref("v"), ref("i") } };
     const cast: N = .{ .kind = "CXXFunctionalCastExpr", .ty = "Half", .children = &.{a} };
+    try expect("(op.T a)", try ctx.expr(.{ .kind = "CXXStaticCastExpr", .ty = "Half", .children = &.{a} }));
+    try rejects(error.UnsupportedCast, ctx.expr(.{ .kind = "CXXStaticCastExpr", .ty = "int", .children = &.{a} }));
     const call: N = .{ .kind = "CallExpr", .children = &.{ ref("sqrt"), cast } };
     try expect("(op.sqrt (op.T a))", try ctx.expr(.{ .kind = "CXXUnresolvedConstructExpr", .ty = "float", .children = &.{call} }));
     try expect("val", try ctx.expr(.{ .kind = "MetalAsTypeCastExpr", .stop = 5 }));

@@ -8,4 +8,4 @@ tests, updating these pins and running both plugin suites and the QuickLean
 mutation gate.
 
 - [ziglean](https://github.com/davidtai/ziglean/tree/d6f691f117317a10ecca75692d21c936561dec1c)
-- [metalean](https://github.com/davidtai/metalean/tree/01b6265685a36c69fafcce01f0c82cec47cb2cc8)
+- [metalean](https://github.com/davidtai/metalean/tree/ea504df3d8d7dc57be54133e091ea87bf82589a3)

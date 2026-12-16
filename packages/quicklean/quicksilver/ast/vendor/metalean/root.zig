@@ -188,7 +188,7 @@ pub const Context = struct {
             const raw = try ctx.compact(n);
             for (ctx.spellings) |p| if (eq(raw, p[0])) return p[1];
         }
-        if (n.is("CXXFunctionalCastExpr") or n.is("CXXUnresolvedConstructExpr")) {
+        if (n.is("CXXStaticCastExpr") or n.is("CXXFunctionalCastExpr") or n.is("CXXUnresolvedConstructExpr")) {
             for (ctx.casts) |p| if (eq(n.ty, p[0])) return ctx.apply(p[1], try ctx.expr(try n.only()));
             return error.UnsupportedCast;
         }

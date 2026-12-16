@@ -121,10 +121,46 @@ fn rmsReference(path: S, out: *std.Io.Writer) !void {
     try out.print("def zigRmsScale (op : Arithmetic α) (w x inv : α) := {s}\n", .{term});
 }
 
+// Lower both MLX forward templates. MetaLean checks that full and tail
+// writes exist exactly twice and have identical ordered terms.
+fn stockRms(path: S, json: S, dir: S) !void {
+    source = try read(path);
+    var terms_out = std.Io.Writer.Allocating.init(mem);
+    const out = &terms_out.writer;
+    try out.writeAll("namespace QuicksilverProofs.MathOrder\nvariable {α : Type}\n");
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var rows = std.mem.tokenizeScalar(u8, try read(json), 10);
+    while (rows.next()) |row| {
+        const n = try metalean.parse(mem, row, source);
+        const single = eq(n.name, "rms_single_row");
+        if (!single and !eq(n.name, "rms_looped")) return error.UnknownTemplate;
+        if ((try seen.getOrPut(mem, n.name)).found_existing) return error.DuplicateTemplate;
+        const ctx: metalean.Context = .{
+            .allocator = mem,
+            .source = source,
+            .leaves = &.{
+                .{ "acc", "total" }, .{ "axis_size", "width" }, .{ "eps", "eps" },
+                .{ "local_inv_mean[0]", "inv" },
+                .{ if (single) "w[w_stride*i]" else "w[w_stride*(i+r)]", "w" },
+                .{ if (single) "thread_x[i]" else "x[r+i]", "x" },
+            },
+            .casts = &.{.{ "T", "T" }},
+            .calls = &.{.{ .name = "rsqrt", .arity = 1, .field = "rsqrt" }},
+        };
+        var scale = rule(if (single) "out[i]" else "out[r+i]", "=", if (single) "stockSingle" else "stockLoop", "w x inv");
+        scale.count = 2;
+        try ctx.terms(out, n, &.{ rule("local_inv_mean[0]", "=", if (single) "stockSingleInv" else "stockLoopInv", "total width eps"), scale });
+    }
+    if (seen.count() != 2) return error.MissingTemplate;
+    try out.writeAll("end QuicksilverProofs.MathOrder\n");
+    try save(dir, "StockRms.lean", terms_out.written());
+}
+
 pub fn main(init: std.process.Init) !void {
     mem = init.arena.allocator();
     io = init.io;
     const args = try init.minimal.args.toSlice(mem);
+    if (args.len == 5 and eq(args[1], "--stock-rms")) return stockRms(args[2], args[3], args[4]);
     tree = try ziglean.parse(mem, try mem.dupeSentinel(u8, try read(args[1]), 0));
     if (args.len == 4 and eq(args[3], "--zean")) {
         const decl = function("supportsFullNax");
