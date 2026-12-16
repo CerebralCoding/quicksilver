@@ -66,3 +66,46 @@ sed 's/rev: release/rev: older/' manifest > quickpack.yaml
 echo '    files: [src/core]' >> quickpack.yaml
 "$qpk" install
 git -C upstream show HEAD^:src/core/file.zig | cmp - "$pkg/src/core/file.zig"
+
+# The first parent permits the newest release, but a common older one
+# satisfies both. An incompatible major must still get its own flat slot.
+git -C upstream tag v1.0.0 HEAD^
+git -C upstream tag v1.8.0 HEAD
+git -C upstream tag v2.0.0 HEAD
+mkdir diamond
+cd diamond
+parent() {
+  mkdir -p "$1"
+  cat > "$1/quickpack.yaml" <<YAML
+package:
+  name: $1
+  license: MIT
+libs:
+  selected:
+    source: github
+    repo: fixture/selected
+    version: "$2"
+    files: [src/core]
+YAML
+}
+parent a '^1.0.0'
+parent b '<1.5.0'
+"$qpk" init diamond
+"$qpk" install ./a ./b
+left=$("$qpk" path selected --from a)
+test "$left" = "$("$qpk" path selected --from b)"
+git -C ../upstream show HEAD^:src/core/file.zig | cmp - "$left/src/core/file.zig"
+cp quickpack.lock original
+"$qpk" install
+cmp original quickpack.lock
+parent c '^2.0.0'
+"$qpk" install ./c
+test "$left" != "$("$qpk" path selected --from c)"
+"$qpk" install --offline
+# Re-resolve all three together without pins. The incompatible branch
+# must not prevent the first two from sharing the older release.
+"$qpk" update
+test "$("$qpk" path selected --from a)" = "$("$qpk" path selected --from b)"
+test "$("$qpk" path selected --from a)" != "$("$qpk" path selected --from c)"
+test "$(find .quickpack/libs -name 'selected*' -type d | wc -l)" -eq 2
+"$qpk" verify

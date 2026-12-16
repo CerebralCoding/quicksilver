@@ -25,8 +25,8 @@ for name in sorted(native):
 
 def require_coverage(covered, total):
     # Keep both the validated baseline and the ratio as the ABI grows.
-    if covered < 240 or covered * 10 <= total * 9:
-        sys.exit(f'Need at least 240 shared exports and >90% coverage, got {covered}/{total}')
+    if covered < 244 or covered * 100 < total * 95:
+        sys.exit(f'Need at least 244 shared exports and >=95% coverage, got {covered}/{total}')
 
 
 def inventory():
@@ -59,8 +59,9 @@ if path.read_text() != inventory():
     sys.exit('Stale test map. Review new cases and run scripts/abi/parity.py --write')
 if sys.argv[1:] == ['--check']:
     # Exercise boundary conditions even in jobs without a GPU.
-    require_coverage(240, 256)
-    for count, total in [(239, 256), (243, 270), (240, 270)]:
+    require_coverage(244, 256)
+    require_coverage(247, 260)
+    for count, total in [(243, 256), (243, 250), (246, 260)]:
         try:
             require_coverage(count, total)
         except SystemExit:
@@ -108,7 +109,7 @@ with tempfile.TemporaryDirectory() as path:
               if 'stock comparison' in line} & native
     if mapped != both:
         sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    if ref.keys()!=actual.keys() or len(ref)!=len(calls)+81:
+    if ref.keys()!=actual.keys() or len(ref)!=len(calls)+82:
         sys.exit(f'Incomplete comparison {len(ref)} for {len(calls)} generated cases')
     failed=[]
     for name,(meta,data) in ref.items():

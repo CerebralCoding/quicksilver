@@ -3136,7 +3136,8 @@ pub fn mlx_get_peak_memory(res: *usize) callconv(.c) c_int {
 }
 
 pub fn mlx_reset_peak_memory() callconv(.c) c_int {
-    g_peak_bytes.store(g_active_bytes.load(.monotonic), .monotonic);
+    // Like MLX, start a new high-water interval at zero even with live arrays.
+    g_peak_bytes.store(0, .monotonic);
     return 0;
 }
 

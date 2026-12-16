@@ -1308,8 +1308,30 @@ pub fn parseShorthandSpec(
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
-        try applyShorthandRef(a, &dep, ref_opt, "main");
-        dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+        const metal = std.mem.eql(u8, bname, "metal");
+        try applyShorthandRef(a, &dep, ref_opt, if (metal) "19ced5edd7dd655f4aa33b7bbeadd1a8863790a9" else "main");
+        if (metal) {
+            // Keep the root build layout without importing unrelated packages
+            // or the root manifest (which declares libquicksilver).
+            for ([_][]const u8{ "build.zig", "build.zig.zon", "include", "src", "packages/backends/quickmetal", "scripts/precompile_metallibs.sh", "THIRD-PARTY-MLX.txt" }) |path| {
+                const copy = try a.dupe(u8, path);
+                errdefer a.free(copy);
+                try dep.files.append(a, copy);
+            }
+            const ep = try a.dupe(u8, "metal");
+            errdefer a.free(ep);
+            const lib = try a.dupe(u8, "zig-out/lib/libquickmetal.dylib");
+            errdefer a.free(lib);
+            const symbol = try a.dupe(u8, "qs_backend_plugin_init");
+            errdefer a.free(symbol);
+            // Keep compiler caches out of the installed package and its scan.
+            dep.build_cmd = try a.dupe(u8,
+                \\zig build quickmetal -Doptimize=ReleaseFast --cache-dir "$TMPDIR/zig"
+            );
+            try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
+        } else {
+            dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+        }
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }

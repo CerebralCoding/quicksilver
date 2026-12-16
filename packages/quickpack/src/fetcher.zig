@@ -58,12 +58,15 @@ pub const InstallOptions = struct {
     allow_update: bool = false,
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
     store_root: []const u8 = manifest.STORE_DIR,
-    /// Additional SemVer range constraints (used for diamond intersection re-resolution on git sources).
+    /// Preferences for fresh resolutions only. Compatible pins still win.
+    peer_ranges: []const semver.Range = &.{},
+    /// Mandatory constraints on Git tag resolution.
     extra_version_ranges: []const []const u8 = &.{},
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
     run_builds: bool = false,
     request: ?*approval.Request = null,
     enforce_approval: bool = false,
+    defer_wiring: bool = false,
     remove_root: ?[]const u8 = null,
     device: ?[]const u8 = null,
     expected_fingerprint: ?[64]u8 = null,
@@ -327,12 +330,27 @@ pub fn validateSubdirContained(
 
 /// Runs the paranoid static supply-chain security scanner over `target_path` and fails closed on any HIGH finding.
 pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
+    return scanPackage(allocator, target_path, dep_name, null);
+}
+
+// A native entrypoint is expected only after its approved build. All
+// pre-build scans and every other binary still use the strict policy.
+fn scanPackage(allocator: Allocator, target_path: []const u8, dep_name: []const u8, built_library: ?[]const u8) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.SecurityScanFailed,
     };
     defer rep.deinit();
 
+    if (built_library) |expected| {
+        for (rep.findings.items) |f| {
+            if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary") and
+                std.mem.eql(u8, f.path, expected)) {
+                rep.high_count -= 1;
+                break;
+            }
+        }
+    }
     if (rep.high_count > 0) {
         for (rep.findings.items) |f| {
             if (f.severity == .high) {
@@ -995,11 +1013,12 @@ pub fn installDepWithOptions(
                     const ls_out = try runCmdCapture(allocator, io, &.{ "git", "ls-remote", "--tags", "--", git_url });
                     defer allocator.free(ls_out);
 
-                    var match_opt = semver.selectBestTagSatisfyingAll(
+                    var match_opt = semver.selectSharedTag(
                         allocator,
                         ls_out,
                         all_ranges.items,
                         scope_buf[0..scope_len],
+                        options.peer_ranges,
                     ) catch |err| switch (err) {
                         error.OutOfMemory => return FetchError.OutOfMemory,
                         else => return FetchError.InvalidVersion,
@@ -1339,15 +1358,24 @@ pub fn installDepWithOptions(
 
     if (ran_build or wrote_adapter_files) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-        try runParanoidScan(allocator, install_rel, dep.name);
+        var built_library: ?[]u8 = null;
+        defer if (built_library) |path| allocator.free(path);
+        if (ran_build and options.enforce_approval and dep.kind == .backend) {
+            const entry = dep.resolveEntrypoint(active_endpoint) orelse
+                if (effective_pkg_manifest) |pm| pm.resolveEntrypoint(active_endpoint) else null;
+            if (entry) |ep| {
+                const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+                if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
+                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, ep.library });
+                }
+            }
+        }
+        try scanPackage(allocator, install_rel, dep.name, built_library);
     }
-    // Auto-wire compiled `.dylib` / `.so` shared libraries:
-    // - `kind: kernel`  -> `<store_root>/plugins/` (`QUICKSILVER_PLUGIN_PATH`)
-    // - `kind: backend` -> `<store_root>/backends/` (`QUICKSILVER_BACKEND_PATH`)
-    if (dep.kind == .kernel) {
-        try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins");
-    } else if (dep.kind == .backend) {
-        try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends");
+    // Standalone API callers have no transaction to publish the runtime copies.
+    if (!options.defer_wiring) {
+        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins");
+        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends");
     }
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`, including post-patch files!).
@@ -1683,14 +1711,35 @@ const GraphResolver = struct {
             });
         }
 
+        // Parent manifests already staged in this walk expose pending
+        // diamond edges. Only identical install inputs can share a pin.
+        var peers: std.ArrayListUnmanaged(semver.Range) = .empty;
+        defer {
+            for (peers.items) |*range| range.deinit(self.allocator);
+            peers.deinit(self.allocator);
+        }
+        if (dep.version != null and (dep.source == .git or dep.source == .github)) {
+            for (self.frames.items) |frame| {
+                for (frame.project.deps.items[frame.next..]) |*other| {
+                    if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
+                    const range = other.version orelse continue;
+                    if (!std.mem.eql(u8, &identity, &try installIdentity(self.allocator, other))) continue;
+                    try peers.ensureUnusedCapacity(self.allocator, 1);
+                    peers.appendAssumeCapacity(semver.Range.parse(self.allocator, range) catch return FetchError.InvalidVersion);
+                }
+            }
+        }
+
         const pinned = if (self.options.allow_update) null else self.lockfile.findEntry(key);
         var lock_ent = try installDepWithOptions(self.allocator, self.io, dep, self.active_endpoint, .{
             .store_name = key,
             .pinned_lock = pinned,
+            .peer_ranges = peers.items,
             .allow_update = self.options.allow_update,
             .store_root = self.options.store_root,
             .run_builds = self.options.run_builds,
             .enforce_approval = self.options.enforce_approval,
+            .defer_wiring = self.options.defer_wiring,
             .request = self.options.request,
             .device = self.options.device,
             .recipe_digest = self.options.recipe_digest,
@@ -1963,6 +2012,66 @@ fn publish(io: std.Io, stage: [:0]const u8, lock: []const u8) !void {
     try checkpoint("crash:published");
 }
 
+// The loader searches a flat directory. Every name must have exactly one
+// owner, and every copy must match its locked source, including on rollback.
+pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    for ([_]manifest.DepKind{ .backend, .kernel }) |kind| {
+        const folder = try childPath(a, root, if (kind == .backend) "backends" else "plugins");
+        var expected: std.StringArrayHashMapUnmanaged([:0]const u8) = .empty;
+        for (lf.entries.items) |e| {
+            if (e.kind != kind) continue;
+            if (!manifest.isSafeName(e.name)) return error.InvalidPath;
+            const package = try childPath(a, try childPath(a, root, kind.storeSubdir()), e.name);
+            if (lstatFileTypeZ(package.ptr) != std.c.S.IFDIR) return error.HashMismatch;
+            var files: std.ArrayListUnmanaged([]u8) = .empty;
+            try collectFilesRec(a, package, "", &files, 0);
+            for (files.items) |rel| {
+                if (!std.mem.endsWith(u8, rel, suffix)) continue;
+                const name = std.fs.path.basename(rel);
+                if (!manifest.isSafeName(name)) return error.InvalidPath;
+                const slot = try expected.getOrPut(a, name);
+                if (slot.found_existing) return error.RuntimeLibraryConflict;
+                slot.value_ptr.* = try childPath(a, package, rel);
+            }
+        }
+        if (lstatFileTypeZ(folder.ptr)) |mode| {
+            if (mode != std.c.S.IFDIR) return error.PathEscape;
+        } else if (expected.count() == 0) continue;
+        if (write_io) |io| try std.Io.Dir.cwd().createDirPath(io, folder);
+        var stale: std.ArrayListUnmanaged([]const u8) = .empty;
+        const dir = std.c.opendir(folder.ptr) orelse return error.HashMismatch;
+        defer _ = std.c.closedir(dir);
+        while (std.c.readdir(dir)) |ent| {
+            const name = std.mem.sliceTo(&ent.name, 0);
+            if (!std.mem.endsWith(u8, name, suffix)) continue;
+            const path = try childPath(a, folder, name);
+            if (kind == .backend and lstatFileTypeZ(path.ptr) == std.c.S.IFDIR) continue;
+            if (write_io != null) {
+                try stale.append(a, path);
+            } else if (!expected.contains(name)) return error.HashMismatch;
+        }
+        if (write_io) |io| {
+            for (stale.items) |path| try std.Io.Dir.cwd().deleteFile(io, path);
+        }
+        for (expected.keys(), expected.values()) |name, src| {
+            const dst = try childPath(a, folder, name);
+            if (lstatFileTypeZ(src.ptr) != std.c.S.IFREG) return error.HashMismatch;
+            if (write_io) |io| {
+                if (lstatFileTypeZ(dst.ptr) != null) return error.RuntimeLibraryConflict;
+                try runCmd(io, &.{ "cp", "--", src, dst }, .inherit);
+            } else if (lstatFileTypeZ(dst.ptr) != std.c.S.IFREG or
+                !std.mem.eql(u8, &try sha256File(a, src), &try sha256File(a, dst))) {
+                std.debug.print("qpk: runtime library mismatch: {s}\n", .{dst});
+                return error.HashMismatch;
+            }
+        }
+    }
+}
+
 fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
     for (lf.entries.items) |e| {
         const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root, e.kind.storeSubdir(), e.name });
@@ -1992,14 +2101,6 @@ fn pruneStore(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const
     }
     const before = lf.entries.items.len;
     lf.pruneUnvisited();
-    // Plugin copies must not outlive their source packages.
-    try cwd.deleteTree(io, try childPath(a, stage, "plugins"));
-    try cwd.createDirPath(io, try childPath(a, stage, "plugins"));
-    for (lf.entries.items) |*e| {
-        if (e.kind != .kernel) continue;
-        const path = try childPath(a, try childPath(a, stage, e.kind.storeSubdir()), e.name);
-        try wireSharedLibsIn(a, io, stage, path, "plugins");
-    }
     return before - lf.entries.items.len;
 }
 
@@ -2054,6 +2155,7 @@ pub fn installTransactional(
     var opts = options;
     opts.store_root = stage;
     opts.enforce_approval = true;
+    opts.defer_wiring = true;
     const count = if (options.remove_root) |name|
         try pruneStore(a, io, lf, m.name, &.{name}, stage)
     else
@@ -2063,6 +2165,7 @@ pub fn installTransactional(
     } else if (options.remove_root == null) {
         _ = try pruneStore(a, io, lf, m.name, &.{}, stage);
     }
+    try runtimeLibraries(allocator, stage, lf, io);
     try verifyGeneration(allocator, stage, lf);
 
     if (options.request) |request| {
@@ -2148,5 +2251,6 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     if (!std.mem.eql(u8, digest, &actual)) return error.HashMismatch;
     const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     try verifyGeneration(allocator, stage, &lf);
+    try runtimeLibraries(allocator, stage, &lf, null);
     try publish(io, stage, bytes);
 }
