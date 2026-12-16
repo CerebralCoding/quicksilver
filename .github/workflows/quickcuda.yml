@@ -1,8 +1,7 @@
 name: QuickCUDA
 on:
   pull_request:
-    branches: [main, test/metal-coverage-95]
-    paths: ['packages/backends/quickcuda/**', '.github/workflows/quickcuda.yml']
+    paths: ['src/cuda/**', 'src/backend/cuda*.zig', 'src/cuda*test.zig', 'packages/backends/quickcuda/**', '.github/workflows/quickcuda.yml']
   workflow_dispatch:
 permissions:
   contents: read

@@ -162,8 +162,11 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     try std.testing.expectEqual(@as(?qs.BackendKind, null), qs.BackendKind.fromEndpointName(""));
     try std.testing.expectEqual(@as(u8, 4), @intFromEnum(qs.MatrixAccel.amd_rdna4_wmma));
 
-    // Non-native stub backends cleanly return UnsupportedOperation without crashing.
-    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.cuda));
+    // Keep the headless suite driver-free. Real device creation is covered by cuda_driver_test.
+    try std.testing.expectEqual(qs.BackendKind.cuda, qs.backend.cuda.vtable.kind);
+    if (comptime @import("builtin").os.tag != .linux) {
+        try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.cuda));
+    }
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.hip));
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Device.initBackend(.rdna4_hsa));
 }
