@@ -121,4 +121,8 @@ jobs:
       - name: Run Lean 4 formal verification & MLX SHA-256 pin checks
         env:
           MLX_SRC: /tmp/mlx-pin
-        run: bash packages/quicklean/check.sh
+        run: |
+          zig build qpk
+          ./zig-out/bin/qpk install quicklean
+          ./zig-out/bin/qpk run quicklean
+          ./zig-out/bin/qpk verify

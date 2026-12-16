@@ -6,6 +6,16 @@ set -euo pipefail
 DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
+# Keep the installed package byte-identical for qpk verify. Lake writes
+# artifacts beside its inputs, so give it a private package directory.
+if [[ -n ${QUICKSILVER_ROOT:-} ]]; then
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  tar --exclude=.lake --exclude=__pycache__ -cf - . | tar -xf - -C "$work"
+  cd "$work"
+  DIR="$PWD"
+fi
+
 LAKE_BIN="$(command -v lake 2>/dev/null || true)"
 if [ -z "$LAKE_BIN" ] && [ -x "$HOME/.elan/bin/lake" ]; then
   LAKE_BIN="$HOME/.elan/bin/lake"
