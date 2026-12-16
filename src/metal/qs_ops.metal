@@ -285,6 +285,8 @@ kernel void qs_rms_norm_bf16(
 // Exact MLX-order RMSNorm for BF16 (`QUICKSILVER_MATH_ORDER=mlx`):
 // matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, `simd_sum`
 // reduction tree, `metal::precise::rsqrt`, and BF16 cast before weight multiply).
+// Single-pass `vec<bfloat16_t, 4>` register-cached fast path (when `H <= lsize * 4` and 8B-aligned)
+// eliminates the second DRAM read of `x` and skips TG barriers when `lsize <= 32`, staying 0-ULP exact.
 kernel void qs_rms_norm_mlx_bf16(
     const device bfloat16_t* x [[buffer(0)]],
     const device bfloat16_t* w [[buffer(1)]],
@@ -302,33 +304,74 @@ kernel void qs_rms_norm_mlx_bf16(
     threadgroup float local_sums[32];
     threadgroup float local_inv_rms[1];
 
-    float acc = 0.0f;
     const uint stride = lsize * 4u;
-    for (uint base = tid * 4u; base < p.H; base += stride) {
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint h = base + i;
-            if (h < p.H) {
-                const float v = float(x_row[h]);
+    const bool single_pass = (p.H <= stride) && ((p.H & 3u) == 0u) &&
+        ((reinterpret_cast<ulong>(x_row) & 7ul) == 0ul) &&
+        ((reinterpret_cast<ulong>(o_row) & 7ul) == 0ul) &&
+        ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 7ul) == 0ul));
+
+    vec<bfloat16_t, 4> cached_x = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+    float acc = 0.0f;
+    if (single_pass) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            cached_x = *(const device vec<bfloat16_t, 4>*)(x_row + base);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float v = float(cached_x[i]);
                 acc += v * v;
+            }
+        }
+    } else {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    const float v = float(x_row[h]);
+                    acc += v * v;
+                }
             }
         }
     }
     acc = simd_sum(acc);
-    if (sgi == 0u) local_sums[lane] = 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0u) local_sums[sgi] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgi == 0u) {
-        const float total = simd_sum(local_sums[lane]);
-        if (lane == 0u) {
-            local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+    float inv_rms;
+    if (lsize <= 32u) {
+        inv_rms = simd_broadcast(metal::precise::rsqrt(acc / float(p.H) + p.eps), 0u);
+    } else {
+        if (sgi == 0u) local_sums[lane] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) local_sums[sgi] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            const float total = simd_sum(local_sums[lane]);
+            if (lane == 0u) {
+                local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_rms = local_inv_rms[0];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms = local_inv_rms[0];
 
-    if (p.has_weight != 0u) {
+    if (single_pass) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            vec<bfloat16_t, 4> ov;
+            if (p.has_weight != 0u) {
+                const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(w + base);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = wv[i] * bfloat16_t(float(cached_x[i]) * inv_rms);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = bfloat16_t(float(cached_x[i]) * inv_rms);
+                }
+            }
+            *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
+        }
+    } else if (p.has_weight != 0u) {
         for (uint base = tid * 4u; base < p.H; base += stride) {
             #pragma unroll
             for (uint i = 0u; i < 4u; ++i) {
@@ -3126,6 +3169,37 @@ kernel void qs_fill_u32_vec4(
     }
 }
 
+kernel void qs_fill_u32_vec16(
+    device uint* out         [[buffer(0)]],
+    constant QsElemParams& p [[buffer(1)]],
+    uint tid                 [[thread_position_in_grid]]) {
+    const size_t base = size_t(tid) * 16ul;
+    const size_t cnt = size_t(p.count);
+    if (base >= cnt) return;
+    const uint4 v = uint4(p.val_u);
+    if (base + 16ul <= cnt && ((reinterpret_cast<ulong>(out) & 15ul) == 0ul)) {
+        device uint4* dst = (device uint4*)(out + base);
+        dst[0] = v;
+        dst[1] = v;
+        dst[2] = v;
+        dst[3] = v;
+    } else if ((reinterpret_cast<ulong>(out) & 15ul) == 0ul) {
+        size_t pos = base;
+        while (pos + 4ul <= cnt) {
+            *(device uint4*)(out + pos) = v;
+            pos += 4ul;
+        }
+        while (pos < cnt) {
+            out[pos++] = p.val_u;
+        }
+    } else {
+        const size_t lim = min(16ul, cnt - base);
+        for (size_t i = 0ul; i < lim; ++i) {
+            out[base + i] = p.val_u;
+        }
+    }
+}
+
 kernel void qs_fill_f32_vec4(
     device float* out        [[buffer(0)]],
     constant QsElemParams& p [[buffer(1)]],
@@ -5584,22 +5658,19 @@ struct QsKvAppendParams {
 };
 
 // Shape-optimized in-place KV append: [B, HKV, S_new, D] -> [B, HKV, Cap, D] at step offset.
-// At D = 256 bf16, 1 row = 32 x uint4 (1 full simdgroup doing 128-bit coalesced copy).
+// Grid: (ceil(D/8), S_new, B * HKV) — eliminates 4x per-thread integer div/mod on S_new and HKV.
 kernel void qs_kv_append_bf16(
     const device bfloat16_t* src   [[buffer(0)]],
     device bfloat16_t* dst         [[buffer(1)]],
     constant QsKvAppendParams& p   [[buffer(2)]],
-    uint2 gid                      [[thread_position_in_grid]]) {
-    const uint d8 = gid.x;
-    const uint row = gid.y;
-    const uint total_rows = p.B * p.HKV * p.S_new;
-    const uint d_base = d8 * 8u;
-    if (row >= total_rows || d_base >= p.D) return;
+    uint3 gid                      [[thread_position_in_grid]]) {
+    const uint d_base = gid.x * 8u;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    if (s >= p.S_new || d_base >= p.D || bh >= p.B * p.HKV) return;
 
-    const uint s = row % p.S_new;
-    const uint bh = row / p.S_new;
-    const uint h = bh % p.HKV;
-    const uint b = bh / p.HKV;
+    const uint h = (p.B == 1u) ? bh : (bh % p.HKV);
+    const uint b = (p.B == 1u) ? 0u : (bh / p.HKV);
 
     const device bfloat16_t* sp = src + (size_t(b) * size_t(p.src_sb) + size_t(h) * size_t(p.src_sh) + size_t(s) * size_t(p.src_ss)) + d_base;
     device bfloat16_t* dp = dst + (size_t(b) * size_t(p.dst_sb) + size_t(h) * size_t(p.dst_sh) + size_t(p.step + s) * size_t(p.dst_ss)) + d_base;

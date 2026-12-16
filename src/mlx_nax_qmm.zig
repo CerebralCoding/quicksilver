@@ -640,7 +640,8 @@ fn dispatchQ4QmvNax(
     N: u32,
     K: u32,
 ) Error!void {
-    const pso = try getNaxOpsPso(dev, cache, "qs_q4_g64_mlx_qmv_nax_bf16");
+    const fn_name: [:0]const u8 = if (M <= 8) "qs_q4_g64_mlx_qmv_nax_m8_bf16" else "qs_q4_g64_mlx_qmv_nax_bf16";
+    const pso = try getNaxOpsPso(dev, cache, fn_name);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(x, 0);
