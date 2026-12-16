@@ -42,4 +42,17 @@ scripts/test-adapters.sh --pin > external-example.yaml
 
 Use the generated manifest as quickpack.yaml in a fresh consumer alongside recipes/adapters. To override both revisions, supply two full lowercase SHAs to --pin in plasm then mlx-serve order. Overrides receive syntax checks only. Avoid layering the floating main override in rdna4-gfx1201.yaml over pinned inputs.
 
-For CI, run `bash scripts/test-adapters.sh` after building qpk. The default path compares --pin output against the checked-in example and uses synthetic sources without GitHub credentials. All harness installs request --no-build. Preserve the printed evidence directories. Commit existence and directory layout were checked via GitHub metadata only. Record actual hardware, toolchain, compiled library hashes, exported symbols and execution results separately before claiming runtime support.
+For CI, run `bash scripts/test-adapters.sh` after building qpk. The default path compares --pin output against the checked-in example and uses synthetic sources without GitHub credentials. All harness installs request --no-build. Preserve the printed evidence directories. Record actual hardware, toolchain, compiled library hashes, exported symbols and execution results separately before claiming runtime support.
+
+## Source selection and measured replay
+
+For Git, GitHub and local path sources, `files` is a list of literal root-relative paths. Directories retain their internal layout. Do not combine this list with `subdir`. Missing paths, overlaps, traversal and symlinked roots are rejected. Quickpack preserves root license and notice files and scans the entire installed selection. The adapter's include path only describes the consumer include root.
+
+On eigen-mac512-1 both revisions above passed two clean workspaces with two installs each. Each replay compared the synthesized manifest, lock, notices and complete inventory. A direct GitHub installation for each target also passed verification and offline replay.
+
+| Target | Selection | Inventory entries | Installed SHA-256 |
+| --- | --- | ---: | --- |
+| RDNA4 | arch/gfx1201 | 292 | `46f9a706cf3dca30045be6beccbf01646496b1f266a076b67ca187e4855528c1` |
+| Metal | src/mlx, src/kernels | 246 | `2b8522b3119537482cc4644afc6e22448f931c8208e0163f0db78d33affa8dd8` |
+
+These are source packages. No upstream scripts, compiled plugins or GPU kernels were executed.

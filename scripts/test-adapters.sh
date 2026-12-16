@@ -39,6 +39,7 @@ kernels:
   plasm:
     source: github
     repo: ROCm/plasm
+    files: [arch/gfx1201]
     rev: "$2"
     endpoints: [rdna4]
     adapter: recipes/adapters/plasm-rdna4.yaml
@@ -46,6 +47,7 @@ libs:
   mlx_serve_primitives:
     source: github
     repo: ddalcu/mlx-serve
+    files: [src/mlx, src/kernels]
     rev: "$3"
     endpoints: [metal]
     adapter: recipes/adapters/mlx-serve-primitives.yaml
@@ -76,10 +78,24 @@ snapshot() {
     cmp replacement.txt "$installed/tune.txt"
   fi
   cmp preview.yaml "$installed/.quickpack-adapted.yaml"
-  diff -r original upstream
-  find "$installed" -type f -print | sort | while IFS= read -r file; do
-    shasum -a 256 "$file"
-  done > inventory.txt
+  # Compare symlinks as entries. Some upstream trees contain directory cycles.
+  git diff --no-index --exit-code --no-ext-diff --no-textconv --quiet original upstream
+  python3 - "$installed" > inventory.txt <<'PYTHON'
+import hashlib, json, os, sys
+for root, dirs, files in os.walk(sys.argv[1], followlinks=False):
+    dirs.sort()
+    for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(root, d))]):
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            digest = 'link:' + os.readlink(path)
+        else:
+            h = hashlib.sha256()
+            with open(path, 'rb') as stream:
+                for block in iter(lambda: stream.read(1048576), b''):
+                    h.update(block)
+            digest = h.hexdigest()
+        print(json.dumps([path, digest]))
+PYTHON
   mkdir "$1"
   cp quickpack.yaml preview.yaml quickpack.lock THIRD_PARTY_NOTICES.md inventory.txt "$1/"
 }
@@ -92,10 +108,12 @@ exercise() (
   cp -R "$root/recipes/adapters" recipes/
   if [[ $endpoint = rdna4 ]]; then
     name=plasm
+    selection=arch/gfx1201
     section=kernels
     overlay=recipes/adapters/plasm-rdna4.yaml
   else
     name=mlx_serve_primitives
+    selection="src/mlx, src/kernels"
     section=libs
     overlay=recipes/adapters/mlx-serve-primitives.yaml
   fi
@@ -108,7 +126,7 @@ exercise() (
       echo "Metal primitives adapter requires src/" >&2; exit 1
     fi
   else
-    mkdir -p upstream/src upstream/include
+    mkdir -p upstream/src/mlx upstream/src/kernels upstream/include
     printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
     echo original > upstream/tune.txt
     echo patched > replacement.txt
@@ -117,7 +135,7 @@ exercise() (
       echo '# synthetic kernel' > upstream/arch/gfx1201/fixture.s
       echo '# unrelated developer target' > upstream/Makefile
     else
-      echo 'pub const fixture = true;' > upstream/src/primitive.zig
+      echo 'pub const fixture = true;' > upstream/src/mlx/primitive.zig
       "$qpk" adapt upstream --name "$name" > raw.yaml
       grep -q 'adapter=raw_asset' raw.yaml
       echo '# unrelated developer target' > upstream/Makefile
@@ -133,6 +151,7 @@ $section:
   $name:
     source: path
     path: upstream
+    files: [$selection]
     endpoints: [$endpoint]
     adapter: $overlay
 YAML
@@ -155,6 +174,8 @@ YAML
   fi
   installed=".quickpack/$section/$name"
   "$qpk" install --endpoint "$endpoint" --no-build
+  test ! -e "$installed/Makefile"
+  cmp upstream/LICENSE "$installed/LICENSE"
   snapshot first
   "$qpk" install --endpoint "$endpoint" --no-build
   snapshot repeat

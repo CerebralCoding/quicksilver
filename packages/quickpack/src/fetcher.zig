@@ -738,6 +738,50 @@ fn cloneAndCheckoutGitInStaging(
     return .{ .commit_sha = commit_dup, .pre_digest = null };
 }
 
+// Local and Git manifests select literal source paths. Keep the selected paths
+// relative to the root so includes still work. No command from upstream runs.
+fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dst) catch return FetchError.IoFailed;
+    cwd.createDirPath(io, dst) catch return FetchError.IoFailed;
+    for (paths) |rel| {
+        patcher.validateTargetContained(a, src, rel) catch return FetchError.PathEscape;
+        const from = try childPath(a, src, rel);
+        defer a.free(from);
+        const kind = lstatFileTypeZ(from.ptr) orelse return FetchError.SubdirNotFound;
+        if (kind != std.c.S.IFDIR and kind != std.c.S.IFREG) return FetchError.PathEscape;
+        const to = try childPath(a, dst, rel);
+        defer a.free(to);
+        const parent = to[0..std.mem.lastIndexOfScalar(u8, to, '/').?];
+        cwd.createDirPath(io, parent) catch return FetchError.IoFailed;
+        try runCmd(io, &.{ "cp", "-R", "-P", "--", from, to }, .inherit);
+    }
+    license.preserveMonorepoAttribution(a, io, src, dst) catch return FetchError.IoFailed;
+}
+
+fn checkoutSelection(a: Allocator, io: std.Io, url: []const u8, ref: []const u8, dep: *const manifest.DepSpec, staging: []const u8, dst: []const u8) FetchError![]u8 {
+    const dir = try makeUniqueStagingDirIn(a, io, staging, "selected", dep.name);
+    defer a.free(dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try runCmd(io, &.{ "git", "init", "-q", dir }, .inherit);
+    try runCmd(io, &.{ "git", "-C", dir, "fetch", "--depth=1", "--", url, ref }, .inherit);
+    const rev = try runCmdCapture(a, io, &.{ "git", "-C", dir, "rev-parse", "FETCH_HEAD^{commit}" });
+    defer a.free(rev);
+    const names = try runCmdCapture(a, io, &.{ "git", "-C", dir, "ls-tree", "-z", "--name-only", "FETCH_HEAD" });
+    defer a.free(names);
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(a);
+    try args.appendSlice(a, &.{ "git", "-C", dir, "--literal-pathspecs", "checkout", "FETCH_HEAD", "--" });
+    for (dep.files.items) |rel| try args.append(a, rel);
+    var it = std.mem.tokenizeScalar(u8, names, 0);
+    while (it.next()) |name| {
+        if (license.isLicenseFileName(name) or license.isNoticeFileName(name)) try args.append(a, name);
+    }
+    try runCmd(io, args.items, .inherit);
+    try copySelection(a, io, dir, dst, dep.files.items);
+    return a.dupe(u8, std.mem.trim(u8, rev, " \t\r\n"));
+}
+
 /// Installs one dependency into `.quickpack/<kind>/<name>` and returns its `LockEntry`.
 pub fn installDep(
     allocator: Allocator,
@@ -763,6 +807,16 @@ pub fn installDepWithOptions(
         if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
     }
 
+    if (dep.files.items.len != 0 and (dep.source == .path or dep.source == .git or dep.source == .github)) {
+        if (dep.subdir != null) return FetchError.InvalidSubdir;
+        for (dep.files.items, 0..) |rel, i| {
+            if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
+            for (dep.files.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev, rel) or isStrictlyInside(prev, rel) or isStrictlyInside(rel, prev))
+                    return FetchError.InvalidSubdir;
+            }
+        }
+    }
     const cwd = std.Io.Dir.cwd();
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
     if (store_root.len == 0) return FetchError.IoFailed;
@@ -809,7 +863,10 @@ pub fn installDepWithOptions(
         .path => {
             const src_p = dep.path orelse return FetchError.MissingSourceField;
             if (src_p.len == 0 or src_p[0] == '-') return FetchError.MissingSourceField;
-            if (dep.subdir) |subdir| {
+            if (dep.files.items.len > 0) {
+                try copySelection(allocator, io, src_p, install_rel, dep.files.items);
+                resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
+            } else if (dep.subdir) |subdir| {
                 computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}//{s}", .{ src_p, subdir });
             } else {
@@ -932,18 +989,22 @@ pub fn installDepWithOptions(
 
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
 
-            const git_res = try cloneAndCheckoutGitInStaging(
-                allocator,
-                io,
-                git_url,
-                target_ref,
-                dep.subdir,
-                install_rel,
-                dep.name,
-                staging_parent,
-            );
-            resolved_commit = git_res.commit_sha;
-            computed_pre_digest = git_res.pre_digest;
+            if (dep.files.items.len > 0) {
+                resolved_commit = try checkoutSelection(allocator, io, git_url, target_ref, dep, staging_parent, install_rel);
+            } else {
+                const git_res = try cloneAndCheckoutGitInStaging(
+                    allocator,
+                    io,
+                    git_url,
+                    target_ref,
+                    dep.subdir,
+                    install_rel,
+                    dep.name,
+                    staging_parent,
+                );
+                resolved_commit = git_res.commit_sha;
+                computed_pre_digest = git_res.pre_digest;
+            }
 
             if (dep.subdir) |sd| {
                 resolved = try std.fmt.allocPrint(allocator, "git+{s}//{s}@{s}", .{ git_url, sd, resolved_commit.? });
