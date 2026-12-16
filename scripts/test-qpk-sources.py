@@ -80,6 +80,27 @@ class Inputs(unittest.TestCase):
         self.call("verify")
         self.call("install", "--offline")
 
+    def test_batch(self):
+        manifest = self.project/"quickpack.yaml"
+        before = manifest.read_bytes()
+        self.call("install", "../math", "../missing", reject=True)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertFalse((self.project/"quickpack.lock").exists())
+        self.assertFalse((self.project/".quickpack/libs/math").exists())
+        self.call("install", "../math", "unknown", reject=True)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.call("install", "../math", self.lib.as_uri(), reject=True)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.call("install", "../math", "../math/data.txt")
+        self.call("install", "--offline")
+        for name in ("math", "data_txt"):
+            self.assertEqual((self.project/self.call("path", name)/"data.txt").read_bytes(), data)
+
+    def test_bad_add_flags(self):
+        for args in (("--sha265", digest), ("--sha256",), ("--name",), ("--extra",)):
+            self.call("add", "../math", *args, reject=True)
+        self.assertFalse((self.project/"quickpack.lock").exists())
+
     def test_typo(self):
         self.call("install", "typo", reject=True)
         self.assertFalse((self.project/"quickpack.lock").exists())

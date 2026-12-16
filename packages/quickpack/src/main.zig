@@ -284,7 +284,7 @@ fn cmdAdd(
             explicit_ep = args[i]["--endpoint=".len..];
         } else if (std.mem.eql(u8, args[i], "--no-install")) {
             no_install = true;
-        }
+        } else return error.InvalidArgs;
     }
 
     var m = try readManifest(allocator, io);
@@ -342,6 +342,19 @@ fn cmdAdd(
     _ = m.removeDep(dep.name);
     try m.deps.append(allocator, dep);
     dep_owned = false;
+    const install_args: []const []const u8 = if (explicit_ep) |ep| &.{ "--endpoint", ep, dep_name } else &.{dep_name};
+    try saveAndInstall(allocator, io, env_map, &m, if (no_install) null else install_args);
+    std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
+
+}
+
+fn saveAndInstall(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    m: *const manifest.Manifest,
+    args: ?[]const []const u8,
+) !void {
     const before = try std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(before);
     const proposed = try m.serialize(allocator);
@@ -357,15 +370,7 @@ fn cmdAdd(
             }
         } else |_| {}
     }
-    if (!no_install) {
-        if (explicit_ep) |ep| {
-            try cmdInstallWithMode(allocator, io, env_map, &.{ "--endpoint", ep, dep_name }, false);
-        } else {
-            try cmdInstallWithMode(allocator, io, env_map, &.{dep_name}, false);
-        }
-    }
-    std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
-
+    if (args) |install_args| try cmdInstallWithMode(allocator, io, env_map, install_args, false);
 }
 
 fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
@@ -477,23 +482,28 @@ fn cmdInstallWithMode(
     var lf = try resolution.load(allocator, io, locked_mode or allow_update);
     defer lf.deinit();
 
-    // Support `qpk install github:owner/repo//sub/dir@^0.2.0` (npm-style shorthand install).
-    if (inline_specs.items.len > 0) {
-        for (inline_specs.items) |spec_arg| {
-            if (explicit_ep) |ep| {
-                try cmdAdd(allocator, io, env_map, &.{ spec_arg, "--endpoint", ep });
-            } else {
-                try cmdAdd(allocator, io, env_map, &.{spec_arg});
-            }
-        }
-        if (filter_names.items.len == 0) return;
-        const refreshed = try resolution.load(allocator, io, true);
-        lf.deinit();
-        lf = refreshed;
-    }
-
     var m = try readManifest(allocator, io);
     defer m.deinit();
+
+    // Resolve the whole batch against one manifest and publish one generation.
+    if (inline_specs.items.len > 0) {
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        defer names.deinit(allocator);
+        for (inline_specs.items) |spec| {
+            var dep = try manifest.parseShorthandSpec(allocator, spec, null, null);
+            errdefer dep.deinit(allocator);
+            if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
+            try filter_names.append(allocator, dep.name);
+            _ = m.removeDep(dep.name);
+            try m.deps.append(allocator, dep);
+        }
+        if (explicit_ep) |ep| try filter_names.appendSlice(allocator, &.{ "--endpoint", ep });
+        if (explicit_dev) |dev| try filter_names.appendSlice(allocator, &.{ "--device", dev });
+        for (cli_recipes.items) |recipe_path| try filter_names.appendSlice(allocator, &.{ "--recipe", recipe_path });
+        if (allow_builds) try filter_names.append(allocator, "--allow-builds");
+        if (no_build) try filter_names.append(allocator, "--no-build");
+        return saveAndInstall(allocator, io, env_map, &m, filter_names.items);
+    }
 
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
