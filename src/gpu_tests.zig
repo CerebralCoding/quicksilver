@@ -2382,3 +2382,57 @@ test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity
         }
     }
 }
+
+test "native llm: feed-forward prefill and decode match direct dispatch" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(64 * 1024);
+    defer scratch.deinit();
+    _ = try scratch.allocBytes(17);
+    const n = try data.allocTensor(&.{64}, .bfloat16);
+    const up = try data.allocTensor(&.{ 128, 64 }, .bfloat16);
+    const down = try data.allocTensor(&.{ 64, 64 }, .bfloat16);
+    var rng: u64 = 42;
+    for ([_]qs.Tensor{ n, up, down }) |t| for (t.hostSlice(u16).?) |*v| {
+        v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
+    };
+    for ([_]i32{ 4, 1 }) |rows| {
+        const x = try data.allocTensor(&.{ rows, 64 }, .bfloat16);
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2, 2));
+        const h = try data.allocTensor(x.shapeSlice(), .bfloat16);
+        const pair = try data.allocTensor(&.{ rows, 128 }, .bfloat16);
+        const act = try data.allocTensor(x.shapeSlice(), .bfloat16);
+        const projection = try data.allocTensor(x.shapeSlice(), .bfloat16);
+        const expected = try data.allocTensor(x.shapeSlice(), .bfloat16);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, n, h, 1e-5);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, h, up, pair);
+        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, pair, act);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, act, down, projection);
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, projection, expected, .add);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        const normalized = try step.rmsNorm(x, n, 1e-5);
+        const gate_up = try step.linear(normalized, .{ .format = .bf16_nt, .weight = up });
+        const hidden = try step.gated(gate_up, .silu);
+        const result = try step.add(x, try step.linear(hidden, .{ .format = .bf16_nt, .weight = down }));
+        try std.testing.expectEqual(enc.dispatch_count, step.enc.dispatch_count);
+        try step.submit();
+        try std.testing.expectError(error.CommandBufferCommitFailed, step.submit());
+        try std.testing.expectError(error.EncoderBeginFailed, step.add(x, x));
+        _ = try step.wait();
+        try std.testing.expectEqualSlices(u16, expected.hostSlice(u16).?, result.hostSlice(u16).?);
+        try std.testing.expectError(error.CommandBufferExecutionFailed, step.wait());
+    }
+    try std.testing.expectEqual(17, scratch.used());
+    var cancelled = try qs.llm.Step.begin(&ctx, &scratch);
+    _ = try cancelled.add(n, n);
+    cancelled.deinit();
+    try std.testing.expectEqual(17, scratch.used());
+}

@@ -62,3 +62,21 @@ zig build quickdevice -Doptimize=ReleaseFast     # Build Quickdevice CLI
 zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice + zig-out/include/quickdevice.h
 zig build gpu-test -Doptimize=ReleaseFast        # Live Apple Silicon Metal + NAX GPU suite
 ```
+
+### Native LLM operations
+
+A model can compose operations inside a single command buffer. This BF16 feed-forward block accepts dense or packed affine Q4 group-64 projections. The weight descriptor specifies the physical layout.
+
+```zig
+fn feedForward(step: *qs.llm.Step, x: qs.Tensor, norm: qs.Tensor,
+    up: qs.llm.Weight, down: qs.llm.Weight) !qs.Tensor {
+    const h = try step.rmsNorm(x, norm, 1e-5);
+    const pair = try step.linear(h, up);
+    const hidden = try step.gated(pair, .silu);
+    return step.add(x, try step.linear(hidden, down));
+}
+```
+
+Use `qs.llm.firstUnsupported` for operation and dtype preflight and `qs.llm.outputWidth` for projection metadata. Start a step with `var step = try qs.llm.Step.begin(&ctx, &scratch);` and immediately register `defer step.deinit();`. Borrow an exclusive arena from the same context. Keep inputs and weights alive until completion. Call `try step.submit();` once, then `_ = try step.wait();` before host access. Results are scratch views valid until step teardown. Copy retained outputs to persistent storage before that point. Deinitializing an unsubmitted step discards it. Discard the step on any error.
+
+Run `zig build qs-test -Dqs-filter="native llm"` for contract tests and `zig build gpu-test -Dqs-filter="native llm"` on a supported Metal host for live comparisons. See [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) for the full design and outstanding operations.

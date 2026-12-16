@@ -181,11 +181,15 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
+    const filters: []const []const u8 = if (b.option([]const u8, "qs-filter", "Filter Quicksilver CPU or GPU tests")) |pattern| &.{pattern} else &.{};
     const cpu_tests = b.addTest(.{
+        .filters = filters,
         .name = "quicksilver-test",
         .root_module = cpu_test_mod,
     });
-    test_step.dependOn(&b.addRunArtifact(cpu_tests).step);
+    const run_cpu = b.addRunArtifact(cpu_tests);
+    test_step.dependOn(&run_cpu.step);
+    b.step("qs-test", "Run Quicksilver headless tests").dependOn(&run_cpu.step);
 
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),
@@ -303,6 +307,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
     const gpu_tests = b.addTest(.{
+        .filters = filters,
         .name = "quicksilver-gpu-test",
         .root_module = gpu_test_mod,
     });
