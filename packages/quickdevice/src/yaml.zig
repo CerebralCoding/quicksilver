@@ -45,6 +45,7 @@ pub const ProfileOverlay = struct {
     memory_bandwidth_gbs: ?u32 = null,
     shared_mem_kb: ?u32 = null,
     max_threads_per_group: ?u32 = null,
+    runtime_abi: ?[]const u8 = null,
     driver_version: ?[]const u8 = null,
     os_version: ?[]const u8 = null,
 
@@ -68,6 +69,7 @@ pub const ProfileOverlay = struct {
         if (self.device_id) |s| prof.freeStr(allocator, s);
         if (self.chip) |s| prof.freeStr(allocator, s);
         if (self.gpu_family) |s| prof.freeStr(allocator, s);
+        if (self.runtime_abi) |s| prof.freeStr(allocator, s);
         if (self.driver_version) |s| prof.freeStr(allocator, s);
         if (self.os_version) |s| prof.freeStr(allocator, s);
         prof.freeStrList(allocator, self.endpoints);
@@ -344,19 +346,8 @@ fn appendKvField(
     key: []const u8,
     val: []const u8,
 ) !void {
-    // Replace existing key if duplicated in overrides map, else append.
-    for (field.*, 0..) |kv, idx| {
-        if (std.mem.eql(u8, kv.key, key)) {
-            const v_dup = try prof.dupStr(allocator, val);
-            errdefer prof.freeStr(allocator, v_dup);
-            const next = try allocator.alloc(KeyValue, field.len);
-            @memcpy(next, field.*);
-            prof.freeStr(allocator, kv.value);
-            next[idx].value = v_dup;
-            allocator.free(field.*);
-            field.* = next;
-            return;
-        }
+    for (field.*) |kv| {
+        if (std.mem.eql(u8, kv.key, key)) return YamlError.InvalidValue;
     }
     const k_dup = try prof.dupStr(allocator, key);
     errdefer prof.freeStr(allocator, k_dup);
@@ -467,8 +458,14 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
         const key = try unquoteScalarAlloc(allocator, key_raw);
         defer allocator.free(key);
 
+        inline for (@typeInfo(prof.Provenance).@"struct".field_names) |field| {
+            if (std.mem.eql(u8, key, field) and @field(ov, field) != null)
+                return YamlError.InvalidValue;
+        }
         if (std.mem.eql(u8, key, "schema_version")) {
+            if (ov.schema_version != null) return YamlError.InvalidValue;
             ov.schema_version = try parseU32Scalar(val_raw);
+            if (ov.schema_version.? != prof.CURRENT_SCHEMA_VERSION) return YamlError.InvalidValue;
         } else if (std.mem.eql(u8, key, "name")) {
             const u = try unquoteScalarAlloc(allocator, val_raw);
             defer allocator.free(u);
@@ -511,6 +508,10 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
             ov.shared_mem_kb = try parseU32Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "max_threads_per_group")) {
             ov.max_threads_per_group = try parseU32Scalar(val_raw);
+        } else if (std.mem.eql(u8, key, "runtime_abi")) {
+            const u = try unquoteScalarAlloc(allocator, val_raw);
+            defer allocator.free(u);
+            try setOptionalStr(allocator, &ov.runtime_abi, u);
         } else if (std.mem.eql(u8, key, "driver_version")) {
             const u = try unquoteScalarAlloc(allocator, val_raw);
             defer allocator.free(u);
@@ -624,7 +625,7 @@ pub fn parseProfileYaml(allocator: Allocator, text: []const u8) YamlError!Device
     var ov = try parseOverlayYaml(allocator, text);
     defer ov.deinit(allocator);
     const empty_base: DeviceProfile = .{};
-    return mergeDeclared(allocator, &empty_base, &ov) catch return YamlError.OutOfMemory;
+    return mergeDeclared(allocator, &empty_base, &ov);
 }
 
 /// Merges a user-declared `ProfileOverlay` on top of a `probed` baseline.
@@ -635,10 +636,25 @@ pub fn mergeDeclared(
     probed: *const DeviceProfile,
     declared: *const ProfileOverlay,
 ) !DeviceProfile {
+    return mergeFrom(allocator, probed, declared, .declared);
+}
+
+pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *const ProfileOverlay, source: prof.Origin) !DeviceProfile {
+    if (probed.schema_version != prof.CURRENT_SCHEMA_VERSION or (declared.schema_version orelse probed.schema_version) != prof.CURRENT_SCHEMA_VERSION) return YamlError.InvalidValue;
     var merged = try probed.clone(allocator);
+    merged.source = source;
+    defer merged.source = .declared;
     errdefer merged.deinit(allocator);
 
     if (declared.schema_version) |v| merged.schema_version = v;
+    inline for (@typeInfo(prof.Provenance).@"struct".field_names) |field| {
+        if (@field(declared, field) != null) @field(merged.provenance, field) = source;
+    }
+    if (declared.runtime_abi) |v| {
+        const dup = try prof.dupStr(allocator, v);
+        prof.freeStr(allocator, merged.runtime_abi);
+        merged.runtime_abi = dup;
+    }
     if (declared.name) |v| try merged.setName(allocator, v);
     if (declared.device_id) |v| try merged.setDeviceId(allocator, v);
     if (declared.chip) |v| try merged.setChip(allocator, v);
@@ -692,7 +708,7 @@ pub fn mergeDeclaredYaml(
 ) YamlError!DeviceProfile {
     var ov = try parseOverlayYaml(allocator, overlay_yaml);
     defer ov.deinit(allocator);
-    return mergeDeclared(allocator, probed, &ov) catch return YamlError.OutOfMemory;
+    return mergeDeclared(allocator, probed, &ov);
 }
 
 // ── YAML Emitter ─────────────────────────────────────────────────────────────
@@ -797,11 +813,14 @@ pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try appendFmt(&out, allocator, "gpu_cores: {d}\n", .{p.gpu_cores});
     try appendFmt(&out, allocator, "cpu_cores: {d}\n", .{p.cpu_cores});
     try appendFmt(&out, allocator, "vram_gb: {d}\n", .{p.vram_gb});
-    try appendFmt(&out, allocator, "unified_memory: {s}\n", .{if (p.unified_memory) "true" else "false"});
+    if (p.unified_memory or p.provenance.unified_memory != .missing) try appendFmt(&out, allocator, "unified_memory: {s}\n", .{if (p.unified_memory) "true" else "false"});
     try appendFmt(&out, allocator, "memory_bandwidth_gbs: {d}\n", .{p.memory_bandwidth_gbs});
     try appendFmt(&out, allocator, "shared_mem_kb: {d}\n", .{p.shared_mem_kb});
     try appendFmt(&out, allocator, "max_threads_per_group: {d}\n", .{p.max_threads_per_group});
 
+    try out.appendSlice(allocator, "runtime_abi: ");
+    try writeYamlString(&out, allocator, p.runtime_abi);
+    try out.append(allocator, '\n');
     try out.appendSlice(allocator, "driver_version: ");
     try writeYamlString(&out, allocator, p.driver_version);
     try out.append(allocator, '\n');
@@ -873,6 +892,29 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     errdefer out.deinit(allocator);
 
     try out.appendSlice(allocator, "{\n");
+    try out.appendSlice(allocator, "  \"provenance\": {");
+    inline for (@typeInfo(prof.Provenance).@"struct".field_names) |field| {
+        try appendFmt(&out, allocator, "\"{s}\":\"{s}\",", .{ field, @tagName(@field(p.provenance, field)) });
+    }
+    inline for (.{ "features", "endpoints", "tags" }) |field| {
+        try appendFmt(&out, allocator, "\"{s}\":[", .{field});
+        const origins = @field(p, field ++ "_origins").items;
+        for (@field(p, field), 0..) |_, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try writeJsonString(&out, allocator, if (i < origins.len) @tagName(origins[i]) else "missing");
+        }
+        try out.appendSlice(allocator, "],");
+    }
+    try out.appendSlice(allocator, "\"overrides\":{");
+    for (p.overrides, 0..) |kv, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try writeJsonString(&out, allocator, kv.key);
+        try out.append(allocator, ':');
+        try writeJsonString(&out, allocator, @tagName(kv.origin));
+    }
+    try out.appendSlice(allocator, "}},\n  \"runtime_abi\": ");
+    try writeJsonString(&out, allocator, p.runtime_abi);
+    try out.appendSlice(allocator, ",\n");
     try appendFmt(&out, allocator, "  \"schema_version\": {d},\n", .{p.schema_version});
 
     try out.appendSlice(allocator, "  \"name\": ");
@@ -910,7 +952,7 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try appendFmt(&out, allocator, "  \"gpu_cores\": {d},\n", .{p.gpu_cores});
     try appendFmt(&out, allocator, "  \"cpu_cores\": {d},\n", .{p.cpu_cores});
     try appendFmt(&out, allocator, "  \"vram_gb\": {d},\n", .{p.vram_gb});
-    try appendFmt(&out, allocator, "  \"unified_memory\": {s},\n", .{if (p.unified_memory) "true" else "false"});
+    try appendFmt(&out, allocator, "  \"unified_memory\": {s},\n", .{if (p.unified_memory) "true" else if (p.provenance.unified_memory == .missing) "null" else "false"});
     try appendFmt(&out, allocator, "  \"memory_bandwidth_gbs\": {d},\n", .{p.memory_bandwidth_gbs});
     try appendFmt(&out, allocator, "  \"shared_mem_kb\": {d},\n", .{p.shared_mem_kb});
     try appendFmt(&out, allocator, "  \"max_threads_per_group\": {d},\n", .{p.max_threads_per_group});

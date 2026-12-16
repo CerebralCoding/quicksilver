@@ -1,0 +1,45 @@
+name: Quickdevice
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quickdevice:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos, pin: QPK_ZIG_MAC_ARM64_SHA256}
+          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, pin: QPK_ZIG_LINUX_X64_SHA256}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, pin: QPK_ZIG_LINUX_ARM64_SHA256}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify native host and pinned Zig 0.17.1 distribution
+        env:
+          SHA256: ${{ vars[matrix.pin] }}
+        run: |
+          test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          cd "$RUNNER_TEMP"
+          dist=zig-${{ matrix.zig }}-0.17.1
+          curl -fsSL --proto '=https' "https://ziglang.org/download/0.17.1/$dist.tar.xz" -o zig.tar.xz
+          echo "$SHA256  zig.tar.xz" | shasum -a 256 -c -
+          tar -xf zig.tar.xz
+          echo "$PWD/$dist" >> "$GITHUB_PATH"
+      - name: Run Quickdevice tests and compile CLI
+        working-directory: packages/quickdevice
+        run: |
+          zig build test
+          zig build cli
+      - name: Replay cross-target plans without host overlays
+        working-directory: packages/quickdevice
+        run: |
+          python3 test-selection.py
+      - name: Probe native host independently
+        working-directory: packages/quickdevice
+        run: |
+          ./zig-out/bin/quickdevice probe --no-metal --no-overlay --json > profile.json
+          python3 -c 'import json; p=json.load(open("profile.json")); assert p["schema_version"] == 1 and p["provenance"]["arch"] == "host"'

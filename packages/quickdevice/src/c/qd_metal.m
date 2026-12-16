@@ -68,7 +68,7 @@ QD_HIDDEN int qd_metal_probe(QdMetalInfo* out_info) {
         out_info->apple_family = qd_detect_apple_family(dev, nm);
         out_info->has_unified_memory = dev.hasUnifiedMemory ? 1u : 0u;
         out_info->supports_metal4 = (out_info->language_version >= (4u << 16)) ? 1u : 0u;
-        out_info->supports_nax = (out_info->supports_metal4 != 0u && out_info->apple_family >= 9u) ? 1u : 0u;
+        out_info->supports_nax = (out_info->supports_metal4 != 0u && [dev supportsFamily:(MTLGPUFamily)1010]) ? 1u : 0u;
         out_info->supports_bfloat = (out_info->apple_family >= 9u) ? 1u : 0u;
         return 0;
     }

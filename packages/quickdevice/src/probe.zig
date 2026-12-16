@@ -603,20 +603,35 @@ pub fn lookupCatalogByGfxFamily(gfx_family: []const u8) ?*const CatalogEntry {
 /// Fills missing fields on `profile` from a matched `CatalogEntry` without clobbering
 /// values already measured directly from hardware.
 pub fn applyCatalogEntry(allocator: Allocator, profile: *DeviceProfile, entry: *const CatalogEntry) !void {
+    const prior = profile.source;
+    profile.source = .catalog;
+    defer profile.source = prior;
     if (profile.device_id.len == 0) try profile.setDeviceId(allocator, entry.device_id);
     if (profile.name.len == 0) try profile.setName(allocator, entry.device_id);
     if (profile.chip.len == 0) try profile.setChip(allocator, entry.chip);
-    if (profile.vendor == .unknown) profile.vendor = entry.vendor;
+    if (profile.vendor == .unknown) {
+        profile.vendor = entry.vendor;
+        profile.provenance.vendor = .catalog;
+    }
     if (profile.gpu_family.len == 0) try profile.setGpuFamily(allocator, entry.gpu_family);
-    if (profile.gpu_cores == 0) profile.gpu_cores = entry.default_gpu_cores;
-    if (profile.vram_gb == 0) profile.vram_gb = entry.default_vram_gb;
-    if (!profile.unified_memory and entry.unified_memory) profile.unified_memory = true;
-    if (profile.memory_bandwidth_gbs == 0) profile.memory_bandwidth_gbs = entry.memory_bandwidth_gbs;
-    if (profile.shared_mem_kb == 0) profile.shared_mem_kb = entry.shared_mem_kb;
-    if (profile.max_threads_per_group == 0) profile.max_threads_per_group = entry.max_threads_per_group;
-
-    for (entry.endpoints) |ep| try profile.addEndpoint(allocator, ep);
-    for (entry.features) |feat| try profile.addFeature(allocator, feat);
+    if (profile.provenance.unified_memory == .missing and !profile.unified_memory) {
+        profile.unified_memory = entry.unified_memory;
+        profile.provenance.unified_memory = .catalog;
+    }
+    inline for (.{ "memory_bandwidth_gbs", "shared_mem_kb", "max_threads_per_group" }) |field| {
+        if (@field(profile, field) == 0 and @field(entry, field) != 0) {
+            @field(profile, field) = @field(entry, field);
+            @field(profile.provenance, field) = .catalog;
+        }
+    }
+    // Configurable capacities and NAX eligibility require observations or declarations.
+    for (entry.endpoints) |ep| {
+        if (!std.mem.eql(u8, ep, "metal4")) try profile.addEndpoint(allocator, ep);
+    }
+    for (entry.features) |feat| {
+        if (std.mem.startsWith(u8, feat, "nax_") or std.mem.eql(u8, feat, "metal4")) continue;
+        try profile.addFeature(allocator, feat);
+    }
 }
 
 // ── POSIX File Helper (works cleanly from C ABI without requiring `std.Io`) ──
@@ -625,12 +640,12 @@ pub fn readFileAllocPosix(allocator: Allocator, path: []const u8, max_bytes: usi
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
 
-    const fd = std.posix.openatZ(
+    const fd = try std.posix.openatZ(
         std.posix.AT.FDCWD,
         path_z,
         .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
         0,
-    ) catch return error.FileNotFound;
+    );
     defer _ = std.c.close(fd);
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -729,9 +744,11 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
     if (sysctlU32("hw.ncpu")) |ncpu| {
         profile.cpu_cores = ncpu;
     }
-    if (sysctlU64("hw.memsize")) |mem_bytes| {
-        const gib: u64 = (mem_bytes + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
-        profile.vram_gb = @intCast(@min(gib, std.math.maxInt(u32)));
+    if (profile.arch == .arm64) {
+        if (sysctlU64("hw.memsize")) |mem_bytes| {
+            const gib: u64 = (mem_bytes + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
+            profile.vram_gb = @intCast(@min(gib, std.math.maxInt(u32)));
+        }
     }
     if (sysctlStringAlloc(allocator, "kern.osproductversion")) |os_ver| {
         defer allocator.free(os_ver);
@@ -741,21 +758,27 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
     if (profile.arch == .arm64 or containsIgnoreCase(profile.chip, "Apple")) {
         profile.vendor = .apple;
         profile.unified_memory = true;
+        profile.provenance.unified_memory = .derived;
     }
 
     // Optional live Metal GPU probe (skipped in headless unit tests or when QUICKDEVICE_NO_METAL=1).
     if (options.query_metal and !envFlagEnabled("QUICKDEVICE_NO_METAL")) {
         var minfo: QdMetalInfo = std.mem.zeroes(QdMetalInfo);
         if (macos_ffi.qd_metal_probe(&minfo) == 0) {
+            profile.source = .metal;
+            defer profile.source = .host;
+            profile.provenance.unified_memory = .metal;
             const metal_name = std.mem.trim(u8, std.mem.sliceTo(&minfo.name, 0), " \t\r\n");
             if (metal_name.len > 0) {
                 try profile.setChip(allocator, metal_name);
             }
             profile.unified_memory = minfo.has_unified_memory != 0;
             if (minfo.max_threadgroup_memory_length > 0) {
+                profile.provenance.shared_mem_kb = .metal;
                 profile.shared_mem_kb = minfo.max_threadgroup_memory_length / 1024;
             }
             if (minfo.max_threads_per_threadgroup > 0) {
+                profile.provenance.max_threads_per_group = .metal;
                 profile.max_threads_per_group = minfo.max_threads_per_threadgroup;
             }
             if (minfo.apple_family >= 7) {
@@ -770,6 +793,7 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
                 const drv = try std.fmt.allocPrint(allocator, "Metal {d}.{d}", .{ major, minor });
                 defer allocator.free(drv);
                 try profile.setDriverVersion(allocator, drv);
+                profile.provenance.driver_version = .derived;
             }
             try profile.addEndpoint(allocator, "metal");
             if (minfo.supports_metal4 != 0) {
@@ -785,6 +809,7 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
             }
             if (!profile.unified_memory and minfo.recommended_working_set_size > 0) {
                 const vram_gib = (minfo.recommended_working_set_size + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
+                profile.provenance.vram_gb = .metal;
                 profile.vram_gb = @intCast(@min(vram_gib, std.math.maxInt(u32)));
             }
         }
@@ -794,8 +819,6 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
         try applyCatalogEntry(allocator, profile, entry);
     } else if (profile.vendor == .apple) {
         try profile.addEndpoint(allocator, "metal");
-        if (profile.shared_mem_kb == 0) profile.shared_mem_kb = 32;
-        if (profile.max_threads_per_group == 0) profile.max_threads_per_group = 1024;
     }
 
     try profile.addEndpoint(allocator, "cpu");
@@ -846,6 +869,7 @@ pub fn parseProcMeminfoGb(text: []const u8) u32 {
 }
 
 pub const KfdNodeProps = struct {
+    drm_render_minor: u32 = 0,
     gfx_target_version: u32 = 0,
     simd_count: u32 = 0,
     simd_per_cu: u32 = 0,
@@ -872,7 +896,9 @@ pub fn parseKfdProperties(text: []const u8) KfdNodeProps {
         const val_s = toks.next() orelse continue;
         const val = std.fmt.parseInt(u32, val_s, 10) catch continue;
 
-        if (std.mem.eql(u8, key, "gfx_target_version")) {
+        if (std.mem.eql(u8, key, "drm_render_minor")) {
+            out.drm_render_minor = val;
+        } else if (std.mem.eql(u8, key, "gfx_target_version")) {
             out.gfx_target_version = val;
         } else if (std.mem.eql(u8, key, "simd_count")) {
             out.simd_count = val;
@@ -905,10 +931,16 @@ fn parseHexU16(raw: []const u8) ?u16 {
     return std.fmt.parseInt(u16, s, 16) catch null;
 }
 
+/// Prefer discrete vendors, then the lowest numeric DRM card index.
+pub fn preferCard(vendor: u16, index: u32, current: u16, current_index: u32) bool {
+    const discrete = vendor == 0x1002 or vendor == 0x10de;
+    const previous = current == 0x1002 or current == 0x10de;
+    return current == 0 or (if (discrete != previous) discrete else index < current_index);
+}
+
 fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
     if (builtin.os.tag != .linux) return;
 
-    var host_ram_gb: u32 = 0;
     if (readFileAllocPosix(allocator, "/proc/cpuinfo", 2 * 1024 * 1024)) |cpu_txt| {
         defer allocator.free(cpu_txt);
         const parsed = parseProcCpuinfo(cpu_txt);
@@ -918,17 +950,13 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
         }
     } else |_| {}
 
-    if (readFileAllocPosix(allocator, "/proc/meminfo", 256 * 1024)) |mem_txt| {
-        defer allocator.free(mem_txt);
-        host_ram_gb = parseProcMeminfoGb(mem_txt);
-    } else |_| {}
-
     if (readFileAllocPosix(allocator, "/proc/sys/kernel/osrelease", 4096)) |osrel| {
         defer allocator.free(osrel);
         const clean = std.mem.trim(u8, osrel, " \t\r\n");
         if (clean.len > 0) try profile.setOsVersion(allocator, clean);
     } else |_| {}
 
+    var card_index: u32 = std.math.maxInt(u32);
     var pci_vendor: u16 = 0;
     var pci_device: u16 = 0;
     var drm_vram_gb: u32 = 0;
@@ -957,8 +985,10 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
             } else |_| {}
 
             // Prefer AMD (0x1002) or NVIDIA (0x10de) discrete GPUs over Intel iGPU if multiple cards exist.
-            const is_preferred = (vid == 0x1002 or vid == 0x10de);
-            if (pci_vendor == 0 or (is_preferred and pci_vendor != 0x1002 and pci_vendor != 0x10de)) {
+            const index = std.fmt.parseInt(u32, ename[4..], 10) catch continue;
+            if (vid != 0 and preferCard(vid, index, pci_vendor, card_index)) {
+                card_index = index;
+                drm_vram_gb = 0;
                 pci_vendor = vid;
                 pci_device = did;
 
@@ -977,6 +1007,8 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
     }
 
     // 2. Scan AMD KFD topology (`/sys/class/kfd/kfd/topology/nodes/*/properties`) for RDNA4 / HIP GPUs.
+    var best_node: ?KfdNodeProps = null;
+    var best_index: u32 = std.math.maxInt(u32);
     if (std.c.opendir("/sys/class/kfd/kfd/topology/nodes")) |kfd_dir| {
         defer _ = std.c.closedir(kfd_dir);
         while (std.c.readdir(kfd_dir)) |ent| {
@@ -988,25 +1020,37 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
             defer allocator.free(ptxt);
             const kfd = parseKfdProperties(ptxt);
             if (kfd.gfx_target_version == 0) continue;
-
-            profile.vendor = .amd;
-            const fam = try gfxTargetVersionToFamilyAlloc(allocator, kfd.gfx_target_version);
-            defer allocator.free(fam);
-            try profile.setGpuFamily(allocator, fam);
-            const cus = kfd.computeUnits();
-            if (cus > 0) profile.gpu_cores = cus;
-            if (kfd.lds_size_in_kb > 0) profile.shared_mem_kb = kfd.lds_size_in_kb;
-            profile.max_threads_per_group = 1024;
-            if (std.mem.startsWith(u8, fam, "gfx12")) {
-                try profile.addEndpoint(allocator, "rdna4");
-                try profile.addFeature(allocator, "rdna4");
-                try profile.addFeature(allocator, "wmma_bf16");
-                try profile.addFeature(allocator, "wmma_fp8");
-                try profile.addFeature(allocator, "wave32");
-            }
-            try profile.addEndpoint(allocator, "hip");
-            break;
+            if (pci_vendor != 0 and pci_vendor != 0x1002) continue;
+            if (pci_vendor == 0x1002 and kfd.drm_render_minor != 0) {
+                const render = try std.fmt.allocPrintSentinel(allocator, "/sys/class/drm/card{d}/device/drm/renderD{d}", .{ card_index, kfd.drm_render_minor }, 0);
+                defer allocator.free(render);
+                const dir = std.c.opendir(render) orelse continue;
+                _ = std.c.closedir(dir);
+            } else if (pci_vendor != 0) continue;
+            const index = std.fmt.parseInt(u32, ename, 10) catch continue;
+            if (index >= best_index) continue;
+            best_index = index;
+            best_node = kfd;
         }
+    }
+    if (best_node) |kfd| {
+        profile.vendor = .amd;
+        const fam = try gfxTargetVersionToFamilyAlloc(allocator, kfd.gfx_target_version);
+        defer allocator.free(fam);
+        try profile.setGpuFamily(allocator, fam);
+        const cus = kfd.computeUnits();
+        if (cus > 0) profile.gpu_cores = cus;
+        if (kfd.lds_size_in_kb > 0) profile.shared_mem_kb = kfd.lds_size_in_kb;
+        profile.max_threads_per_group = 1024;
+        profile.provenance.max_threads_per_group = .derived;
+        if (std.mem.startsWith(u8, fam, "gfx12")) {
+            try profile.addEndpoint(allocator, "rdna4");
+            try profile.addFeature(allocator, "rdna4");
+            try profile.addFeature(allocator, "wmma_bf16");
+            try profile.addFeature(allocator, "wmma_fp8");
+            try profile.addFeature(allocator, "wave32");
+        }
+        try profile.addEndpoint(allocator, "hip");
     }
 
     // 3. Apply PCI vendor / NVIDIA driver enrichment.
@@ -1016,9 +1060,11 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
         if (lookupCatalogByPci(pci_vendor, pci_device)) |entry| {
             // Clear CPU model name before applying GPU chip name from catalog.
             try profile.setChip(allocator, entry.chip);
+            profile.provenance.chip = .catalog;
             try applyCatalogEntry(allocator, profile, entry);
         } else if (lookupCatalogByGfxFamily(profile.gpu_family)) |entry| {
             try profile.setChip(allocator, entry.chip);
+            profile.provenance.chip = .catalog;
             try applyCatalogEntry(allocator, profile, entry);
         } else {
             try profile.addEndpoint(allocator, "hip");
@@ -1033,6 +1079,7 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
         } else |_| {}
         if (lookupCatalogByPci(pci_vendor, pci_device)) |entry| {
             try profile.setChip(allocator, entry.chip);
+            profile.provenance.chip = .catalog;
             try applyCatalogEntry(allocator, profile, entry);
         } else {
             try profile.addEndpoint(allocator, "cuda");
@@ -1042,11 +1089,6 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
         }
     } else if (pci_vendor == 0x8086) {
         profile.vendor = .intel;
-    }
-
-    // Fallback: if no GPU VRAM was discovered, report host RAM so CPU-only profiles remain informative.
-    if (profile.vram_gb == 0 and host_ram_gb > 0) {
-        profile.vram_gb = host_ram_gb;
     }
 
     try profile.addEndpoint(allocator, "cpu");
@@ -1065,12 +1107,13 @@ pub fn loadOverlayFileIfExists(allocator: Allocator, path: []const u8) !?yaml.Pr
     return ov;
 }
 
-fn applyOverlayPathIfExists(allocator: Allocator, profile: *DeviceProfile, path: []const u8) !void {
+fn applyOverlayPathIfExists(allocator: Allocator, profile: *DeviceProfile, path: []const u8, source: prof.Origin) !void {
     const ov_opt = try loadOverlayFileIfExists(allocator, path);
+    if (ov_opt == null and (source == .environment or source == .explicit)) return error.FileNotFound;
     if (ov_opt) |ov_val| {
         var ov = ov_val;
         defer ov.deinit(allocator);
-        const merged = try yaml.mergeDeclared(allocator, profile, &ov);
+        const merged = try yaml.mergeFrom(allocator, profile, &ov, source);
         profile.deinit(allocator);
         profile.* = merged;
     }
@@ -1085,6 +1128,7 @@ fn applyOverlayPathIfExists(allocator: Allocator, profile: *DeviceProfile, path:
 pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
     var profile: DeviceProfile = .{
         .schema_version = prof.CURRENT_SCHEMA_VERSION,
+        .source = .host,
         .arch = Arch.fromBuiltin(),
         .os = Os.fromBuiltin(),
     };
@@ -1099,27 +1143,40 @@ pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
         },
     }
 
+    if (profile.device_id.len == 0) {
+        profile.source = .derived;
+        try profile.setDeviceId(allocator, "unknown");
+    }
+    profile.source = .declared;
+    inline for (.{ "vendor", "arch", "os" }) |field| {
+        if (@field(profile, field) != .unknown and @field(profile.provenance, field) == .missing)
+            @field(profile.provenance, field) = .host;
+    }
+    inline for (.{ "cpu_cores", "gpu_cores", "vram_gb", "shared_mem_kb", "max_threads_per_group" }) |field| {
+        if (@field(profile, field) != 0 and @field(profile.provenance, field) == .missing)
+            @field(profile.provenance, field) = .host;
+    }
     if (options.load_overlays) {
         if (std.c.getenv("HOME")) |home_c| {
             const home = std.mem.span(home_c);
             if (home.len > 0) {
                 const user_path = try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
                 defer allocator.free(user_path);
-                applyOverlayPathIfExists(allocator, &profile, user_path) catch {};
+                try applyOverlayPathIfExists(allocator, &profile, user_path, .user);
             }
         }
-        applyOverlayPathIfExists(allocator, &profile, "quickdevice.yaml") catch {};
+        try applyOverlayPathIfExists(allocator, &profile, "quickdevice.yaml", .project);
 
         if (std.c.getenv("QUICKDEVICE_FILE")) |env_path_c| {
             const env_path = std.mem.trim(u8, std.mem.span(env_path_c), " \t\r\n");
             if (env_path.len > 0) {
-                try applyOverlayPathIfExists(allocator, &profile, env_path);
+                try applyOverlayPathIfExists(allocator, &profile, env_path, .environment);
             }
         }
     }
 
     if (options.explicit_overlay_path) |exp_path| {
-        try applyOverlayPathIfExists(allocator, &profile, exp_path);
+        try applyOverlayPathIfExists(allocator, &profile, exp_path, .explicit);
     }
 
     return profile;

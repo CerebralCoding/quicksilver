@@ -1,0 +1,11 @@
+schema_version: 1
+device_id: apple-m4
+vendor: apple
+os: macos
+arch: arm64
+gpu_family: apple9
+endpoints: [metal, metal4, cpu]
+features: [metal4, simdgroup_matrix]
+driver_version: "Metal 4.1"
+runtime_abi: qs-1
+unified_memory: true

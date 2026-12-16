@@ -60,6 +60,9 @@ pub const TargetSpec = struct {
     endpoint: ?[]const u8 = null,
     endpoints_any: []const []const u8 = &.{},
     gpu_family: ?[]const u8 = null,
+    runtime_abi: ?[]const u8 = null,
+    driver_version: ?[]const u8 = null,
+    min_driver_version: ?[]const u8 = null,
     min_vram_gb: ?u32 = null,
     max_vram_gb: ?u32 = null,
     min_gpu_cores: ?u32 = null,
@@ -68,6 +71,9 @@ pub const TargetSpec = struct {
     required_tags: []const []const u8 = &.{},
 
     pub fn deinit(self: *TargetSpec, allocator: Allocator) void {
+        if (self.driver_version) |s| prof.freeStr(allocator, s);
+        if (self.min_driver_version) |s| prof.freeStr(allocator, s);
+        if (self.runtime_abi) |s| prof.freeStr(allocator, s);
         if (self.device_id) |s| prof.freeStr(allocator, s);
         if (self.chip) |s| prof.freeStr(allocator, s);
         prof.freeStrList(allocator, self.devices_any);
@@ -89,7 +95,8 @@ pub const MatchResult = struct {
 };
 
 fn matchesEndpointToken(profile: *const DeviceProfile, want: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(want, "default") or std.mem.eql(u8, want, "*")) return true;
+    if (profile.endpoints.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(want, "default")) return true;
     if (profile.hasEndpoint(want)) return true;
     // Allow prefix match like `metal` matching `metal4` or `macos` matching `macos-arm64`.
     for (profile.endpoints) |ep| {
@@ -98,9 +105,51 @@ fn matchesEndpointToken(profile: *const DeviceProfile, want: []const u8) bool {
     return false;
 }
 
+fn reject(reason: [:0]const u8, detail: ?[]const u8) MatchResult {
+    return .{ .matched = false, .specificity_score = 0, .mismatch_reason = reason, .mismatch_detail = detail };
+}
+
+fn driverParts(raw: []const u8) ?[4]u32 {
+    var parts: [4]u32 = @splat(0);
+    var it = std.mem.splitScalar(u8, raw, '.');
+    var i: usize = 0;
+    while (it.next()) |part| : (i += 1) {
+        if (i >= parts.len or part.len == 0) return null;
+        for (part) |c| if (!std.ascii.isDigit(c)) return null;
+        parts[i] = std.fmt.parseInt(u32, part, 10) catch return null;
+    }
+    return parts;
+}
+
+fn driverAtLeast(actual: []const u8, minimum: []const u8) bool {
+    const a = if (std.mem.lastIndexOfScalar(u8, actual, ' ')) |i| i + 1 else 0;
+    const m = if (std.mem.lastIndexOfScalar(u8, minimum, ' ')) |i| i + 1 else 0;
+    if (m != 0 and !std.ascii.eqlIgnoreCase(actual[0..a], minimum[0..m])) return false;
+    const have = driverParts(actual[a..]) orelse return false;
+    const need = driverParts(minimum[m..]) orelse return false;
+    for (have, need) |x, y| {
+        if (x != y) return x > y;
+    }
+    return true;
+}
+
 /// Evaluates `profile` against `spec` with zero heap allocation and deterministic specificity scoring.
 pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult {
     var score: u32 = 0;
+
+    if (profile.schema_version != prof.CURRENT_SCHEMA_VERSION) return reject("unsupported schema_version", null);
+    if (spec.runtime_abi) |abi| {
+        if (abi.len == 0 or !std.mem.eql(u8, abi, profile.runtime_abi)) return reject("runtime_abi mismatch", abi);
+        score += 100;
+    }
+    if (spec.driver_version) |driver| {
+        if (driver.len == 0 or !std.mem.eql(u8, driver, profile.driver_version)) return reject("driver_version mismatch", driver);
+        score += 100;
+    }
+    if (spec.min_driver_version) |minimum| {
+        if (!driverAtLeast(profile.driver_version, minimum)) return reject("min_driver_version unsatisfied", minimum);
+        score += 80;
+    }
 
     // 1. `device_id` (exact or glob)
     if (spec.device_id) |pat| {
@@ -154,7 +203,7 @@ pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult
 
     // 4. `vendor`
     if (spec.vendor) |want_vendor| {
-        if (profile.vendor != want_vendor) {
+        if (profile.vendor == .unknown or profile.vendor != want_vendor) {
             return .{
                 .matched = false,
                 .specificity_score = 0,
@@ -167,7 +216,7 @@ pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult
 
     // 5. `arch`
     if (spec.arch) |want_arch| {
-        if (profile.arch != want_arch) {
+        if (profile.arch == .unknown or profile.arch != want_arch) {
             return .{
                 .matched = false,
                 .specificity_score = 0,
@@ -180,7 +229,7 @@ pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult
 
     // 6. `os`
     if (spec.os) |want_os| {
-        if (profile.os != want_os) {
+        if (profile.os == .unknown or profile.os != want_os) {
             return .{
                 .matched = false,
                 .specificity_score = 0,
@@ -241,6 +290,7 @@ pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult
 
     // 10. `min_vram_gb` / `max_vram_gb`
     if (spec.min_vram_gb) |min_vram| {
+        if (profile.vram_gb == 0) return reject("vram_gb unknown", "min_vram_gb");
         if (profile.vram_gb < min_vram) {
             return .{
                 .matched = false,
@@ -251,6 +301,7 @@ pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult
         score += 60;
     }
     if (spec.max_vram_gb) |max_vram| {
+        if (profile.vram_gb == 0) return reject("vram_gb unknown", "max_vram_gb");
         if (profile.vram_gb > max_vram) {
             return .{
                 .matched = false,
@@ -263,6 +314,7 @@ pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult
 
     // 11. `min_gpu_cores`
     if (spec.min_gpu_cores) |min_cores| {
+        if (profile.gpu_cores == 0) return reject("gpu_cores unknown", "min_gpu_cores");
         if (profile.gpu_cores < min_cores) {
             return .{
                 .matched = false,
@@ -275,6 +327,8 @@ pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult
 
     // 12. `unified_memory`
     if (spec.unified_memory) |want_um| {
+        if (!profile.unified_memory and profile.provenance.unified_memory == .missing)
+            return reject("unified_memory unknown", null);
         if (profile.unified_memory != want_um) {
             return .{
                 .matched = false,
@@ -358,9 +412,8 @@ fn appendTargetList(allocator: Allocator, field: *[]const []const u8, item: []co
 }
 
 fn setOptStr(allocator: Allocator, slot: *?[]const u8, val: []const u8) !void {
-    const dup = try prof.dupStr(allocator, val);
-    if (slot.*) |old| prof.freeStr(allocator, old);
-    slot.* = dup;
+    if (slot.* != null or val.len == 0) return yaml.YamlError.InvalidValue;
+    slot.* = try prof.dupStr(allocator, val);
 }
 
 /// Parses a `TargetSpec` from either:
@@ -386,8 +439,8 @@ pub fn parseTargetSpecFromYaml(allocator: Allocator, yaml_text: []const u8) yaml
                     const k = std.mem.trim(u8, trimmed[0..cidx], " \t");
                     const v = std.mem.trim(u8, trimmed[cidx + 1 ..], " \t");
                     if ((std.mem.eql(u8, k, "target") or std.mem.eql(u8, k, "match")) and v.len == 0) {
+                        if (has_target_section) return yaml.YamlError.InvalidValue;
                         has_target_section = true;
-                        break;
                     }
                 }
             }
@@ -457,9 +510,7 @@ pub fn parseTargetSpecFromYaml(allocator: Allocator, yaml_text: []const u8) yaml
         }
 
         if (indent != expected_indent) {
-            // Skip nested unknown blocks inside a recipe gracefully.
-            if (indent > expected_indent) continue;
-            break;
+            return yaml.YamlError.InvalidYaml;
         }
 
         const colon = yaml.findKeyColon(trimmed) orelse return yaml.YamlError.InvalidYaml;
@@ -468,7 +519,14 @@ pub fn parseTargetSpecFromYaml(allocator: Allocator, yaml_text: []const u8) yaml
         const key = try yaml.unquoteScalarAlloc(allocator, key_raw);
         defer allocator.free(key);
 
-        if (std.mem.eql(u8, key, "device_id")) {
+        if (std.mem.eql(u8, key, "runtime_abi") or std.mem.eql(u8, key, "driver_version") or std.mem.eql(u8, key, "min_driver_version")) {
+            const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
+            defer allocator.free(u);
+            if (u.len == 0) return yaml.YamlError.InvalidValue;
+            const slot = if (std.mem.eql(u8, key, "runtime_abi")) &spec.runtime_abi else if (std.mem.eql(u8, key, "driver_version")) &spec.driver_version else &spec.min_driver_version;
+            if (slot.* != null) return yaml.YamlError.InvalidValue;
+            try setOptStr(allocator, slot, u);
+        } else if (std.mem.eql(u8, key, "device_id")) {
             const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
             defer allocator.free(u);
             try setOptStr(allocator, &spec.device_id, u);
@@ -492,14 +550,17 @@ pub fn parseTargetSpecFromYaml(allocator: Allocator, yaml_text: []const u8) yaml
         } else if (std.mem.eql(u8, key, "vendor")) {
             const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
             defer allocator.free(u);
+            if (spec.vendor != null) return yaml.YamlError.InvalidValue;
             spec.vendor = Vendor.parse(u) orelse return yaml.YamlError.InvalidValue;
         } else if (std.mem.eql(u8, key, "arch")) {
             const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
             defer allocator.free(u);
+            if (spec.arch != null) return yaml.YamlError.InvalidValue;
             spec.arch = Arch.parse(u) orelse return yaml.YamlError.InvalidValue;
         } else if (std.mem.eql(u8, key, "os")) {
             const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
             defer allocator.free(u);
+            if (spec.os != null) return yaml.YamlError.InvalidValue;
             spec.os = Os.parse(u) orelse return yaml.YamlError.InvalidValue;
         } else if (std.mem.eql(u8, key, "endpoint")) {
             const u = try yaml.unquoteScalarAlloc(allocator, val_raw);
@@ -523,12 +584,16 @@ pub fn parseTargetSpecFromYaml(allocator: Allocator, yaml_text: []const u8) yaml
             defer allocator.free(u);
             try setOptStr(allocator, &spec.gpu_family, u);
         } else if (std.mem.eql(u8, key, "min_vram_gb") or std.mem.eql(u8, key, "min_memory_gib")) {
+            if (spec.min_vram_gb != null) return yaml.YamlError.InvalidValue;
             spec.min_vram_gb = try yaml.parseU32Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "max_vram_gb") or std.mem.eql(u8, key, "max_memory_gib")) {
+            if (spec.max_vram_gb != null) return yaml.YamlError.InvalidValue;
             spec.max_vram_gb = try yaml.parseU32Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "min_gpu_cores")) {
+            if (spec.min_gpu_cores != null) return yaml.YamlError.InvalidValue;
             spec.min_gpu_cores = try yaml.parseU32Scalar(val_raw);
         } else if (std.mem.eql(u8, key, "unified_memory")) {
+            if (spec.unified_memory != null) return yaml.YamlError.InvalidValue;
             spec.unified_memory = try yaml.parseBoolScalar(val_raw);
         } else if (std.mem.eql(u8, key, "required_features") or std.mem.eql(u8, key, "features")) {
             if (val_raw.len == 0) {
@@ -556,8 +621,9 @@ pub fn parseTargetSpecFromYaml(allocator: Allocator, yaml_text: []const u8) yaml
                 defer allocator.free(u);
                 try appendTargetList(allocator, &spec.required_tags, u);
             }
-        }
+        } else return yaml.YamlError.InvalidValue;
     }
 
+    if (has_target_section and target_indent == null) return yaml.YamlError.InvalidValue;
     return spec;
 }

@@ -1,0 +1,12 @@
+schema_version: 1
+device_id: amd-rx-9070-xt
+os: linux
+arch: x86_64
+vendor: amd
+gpu_family: gfx1201
+endpoints: [hip, rdna4, cpu]
+features: [wmma_bf16]
+vram_gb: 16
+unified_memory: false
+driver_version: "ROCm 6.10"
+runtime_abi: qs-1

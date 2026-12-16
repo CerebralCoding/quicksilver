@@ -506,3 +506,99 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     defer qd.c_abi.qs_device_free(probed_h);
     try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(probed_h, "cpu", 3));
 }
+
+test "Q2 replay standalone targets without host probes or catalog fallback" {
+    const targets = [_]qd.TargetSpec{
+        .{ .vendor = .apple, .os = .macos, .arch = .arm64, .endpoint = "metal", .required_features = &.{"simdgroup_matrix"} },
+        .{ .vendor = .apple, .gpu_family = "apple10", .endpoint = "metal", .required_features = &.{ "metal4", "nax_int8", "nax_bf16" } },
+        .{ .vendor = .amd, .os = .linux, .endpoint = "rdna4", .gpu_family = "gfx120*", .min_vram_gb = 16, .required_features = &.{"wmma_bf16"} },
+    };
+    const cases = [_]struct { data: []const u8, best: ?usize }{
+        .{ .data = @embedFile("fixtures/apple10.yaml"), .best = 1 },
+        .{ .data = @embedFile("fixtures/apple9.yaml"), .best = 0 },
+        .{ .data = @embedFile("fixtures/gfx1201.yaml"), .best = 2 },
+        .{ .data = @embedFile("fixtures/unknown.yaml"), .best = null },
+    };
+    for (cases) |case| {
+        var p = try qd.parseProfileYaml(testing.allocator, case.data);
+        defer p.deinit(testing.allocator);
+        try testing.expectEqual(case.best, qd.selectBestTarget(&p, &targets));
+        try testing.expect(p.provenance.device_id == .declared);
+    }
+}
+
+test "Q2 schema and missing observations fail closed" {
+    const a = testing.allocator;
+    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 2\n"));
+    try testing.expectError(error.InvalidValue, qd.parseTargetSpecFromYaml(a, "target:\n  runtime_abii: qs-1\n"));
+    var p = try qd.parseProfileYaml(a, @embedFile("fixtures/unknown.yaml"));
+    defer p.deinit(a);
+    const text = try qd.serializeYaml(a, &p);
+    defer a.free(text);
+    var replay = try qd.parseProfileYaml(a, text);
+    defer replay.deinit(a);
+    for ([_]qd.TargetSpec{
+        .{ .max_vram_gb = 64 }, .{ .min_gpu_cores = 0 }, .{ .unified_memory = false },
+        .{ .endpoint = "*" }, .{ .runtime_abi = "qs-1" }, .{ .min_driver_version = "1" },
+    }) |spec| {
+        try testing.expect(!qd.match(&replay, &spec).matched);
+    }
+    var catalog: qd.DeviceProfile = .{};
+    defer catalog.deinit(a);
+    try qd.probe.applyCatalogEntry(a, &catalog, qd.probe.lookupCatalogByChip("Apple M5 Ultra").?);
+    try testing.expect(!catalog.hasFeature("nax_int8"));
+    try testing.expect(catalog.vram_gb == 0);
+    try testing.expect(catalog.provenance.gpu_family == .catalog);
+}
+
+test "Q2 exact ABI, numeric driver floors, rejection details and explicit ties" {
+    const a = testing.allocator;
+    var p = try qd.parseProfileYaml(a, @embedFile("fixtures/gfx1201.yaml"));
+    defer p.deinit(a);
+    var spec = try qd.parseTargetSpecFromYaml(a, "target:\n  runtime_abi: qs-1\n  min_driver_version: ROCm 6.9\n  unified_memory: false\n");
+    defer spec.deinit(a);
+    try testing.expect(qd.match(&p, &spec).matched);
+    const wrong = qd.match(&p, &.{ .runtime_abi = "qs-2" });
+    try testing.expectEqualStrings("runtime_abi mismatch", wrong.mismatch_reason.?);
+    try testing.expectEqualStrings("qs-2", wrong.mismatch_detail.?);
+    for ([_][]const u8{ "ROCm 6.11", "CUDA 6.1", "6.x", "6..2" }) |floor| {
+        try testing.expect(!qd.match(&p, &.{ .min_driver_version = floor }).matched);
+    }
+    const os: qd.TargetSpec = .{ .os = .linux };
+    const arch: qd.TargetSpec = .{ .arch = .x86_64 };
+    try testing.expectEqual(@as(?usize, 0), qd.selectBestTarget(&p, &.{ os, arch }));
+    try testing.expectEqual(@as(?usize, 0), qd.selectBestTarget(&p, &.{ arch, os }));
+}
+
+test "Q2 overlays keep individual origins and reject conflicting duplicate keys" {
+    const a = testing.allocator;
+    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "overrides:\n  tile: 32\n  tile: 64\n"));
+    var base = try qd.parseProfileYaml(a, "features: [first]\noverrides:\n  tile: 32\n");
+    defer base.deinit(a);
+    var ov = try qd.parseOverlayYaml(a, "runtime_abi: qs-2\nadd_features: [second]\noverrides:\n  tile: 64\n");
+    defer ov.deinit(a);
+    var result = try qd.yaml.mergeFrom(a, &base, &ov, .project);
+    defer result.deinit(a);
+    try testing.expectEqualStrings("64", result.getOverride("tile").?);
+    try testing.expectEqualStrings("32", base.getOverride("tile").?);
+    try testing.expect(result.overrides[0].origin == .project);
+    try testing.expect(result.provenance.runtime_abi == .project);
+    const json = try qd.toJson(a, &result);
+    defer a.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"features\":[\"declared\",\"project\"]") != null);
+}
+
+test "Q2 DRM preference is independent of directory enumeration" {
+    const vendors = [_]u16{ 0x8086, 0x10de, 0x1002 };
+    for ([_][3]u32{ .{ 0, 1, 2 }, .{ 2, 1, 0 }, .{ 2, 0, 1 }, .{ 1, 2, 0 } }) |order| {
+        var vendor: u16 = 0;
+        var card: u32 = 0;
+        for (order) |index| {
+            if (qd.probe.preferCard(vendors[index], index, vendor, card)) {
+                vendor = vendors[index];
+                card = index;
+            }
+        }
+        try testing.expectEqual(@as(u32, 1), card);
+    }
+}
