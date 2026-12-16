@@ -69,6 +69,8 @@ int qs_ext_get_math_order(void);
 // balanced slab ladder (`64 KiB .. 64 MiB`) up to `budget_bytes`. Initializes the runtime lazily
 // if needed; returns total bytes warmed (or 0 on error / budget == 0).
 size_t qs_mlx_prewarm_pool(size_t budget_bytes);
+// Commit any pending Metal residency updates (weights, aligned slabs, warm pool) immediately.
+void qs_mlx_commit_residency(void);
 
 // Static bump-pointer scratch Arena (256-byte aligned, zero per-step malloc).
 void* qs_ext_arena_create(size_t capacity_bytes);

@@ -40,6 +40,7 @@ pub const c = struct {
     pub extern "c" fn qs_buffer_alloc(dev: ?*anyopaque, length: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_wrap_nocopy(dev: ?*anyopaque, page_aligned_ptr: ?*anyopaque, page_aligned_len: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_retain(buf: ?*anyopaque) ?*anyopaque;
+    pub extern "c" fn qs_buffer_purge(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_release(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_contents(buf: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_buffer_length(buf: ?*anyopaque) usize;
@@ -286,6 +287,12 @@ pub fn encoderUpdateFence(enc_raw: ?*anyopaque, fence_raw: ?*anyopaque) void {
 pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
         c.qs_queue_make_resident(stream_raw, buf_raw);
+    }
+}
+
+pub fn purgeBuffer(buf_raw: *anyopaque) void {
+    if (comptime is_macos) {
+        c.qs_buffer_purge(buf_raw);
     }
 }
 
