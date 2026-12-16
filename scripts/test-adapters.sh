@@ -213,3 +213,20 @@ if "$external" && [[ $1 == rdna4 && $commit == "$plasm_sha" ]]; then
   "$qpk" verify
   GIT_ALLOW_PROTOCOL= "$qpk" install --offline --recipe profile.yaml --device "$device" --endpoint rdna4
 fi
+
+# Only execute the reviewed, installed primitive when explicitly requested.
+if [[ ${RUN_METAL_GPU:-0} == 1 ]]; then
+  if ! "$external" || [[ $1 != metal || $commit != "$mlx_sha" ]]; then
+    echo "Metal execution requires --checkout metal at the reviewed pin" >&2
+    exit 2
+  fi
+  cd "$tmp/metal two"
+  "$qpk" verify
+  body=.quickpack/libs/mlx_serve_primitives/src/kernels/mlp/swiglu.metal
+  echo "f8e34292bc187540af7d2262d981e581de1bfea52bddfcb4323115c3eec20d72  $body" | shasum -a 256 -c -
+  xcrun clang -fobjc-arc -Wall -Werror -framework Foundation -framework Metal \
+    "$root/scripts/qpk-metal-probe.m" -o "$tmp/probe"
+  "$tmp/probe" "$body" >metal-result.txt
+  cat metal-result.txt
+  "$qpk" verify
+fi

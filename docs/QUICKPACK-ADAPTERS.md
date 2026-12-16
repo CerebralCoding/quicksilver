@@ -55,7 +55,19 @@ On eigen-mac512-1 both revisions above passed two clean workspaces with two inst
 | RDNA4 | arch/gfx1201 | 292 | `46f9a706cf3dca30045be6beccbf01646496b1f266a076b67ca187e4855528c1` |
 | Metal | src/mlx, src/kernels | 246 | `2b8522b3119537482cc4644afc6e22448f931c8208e0163f0db78d33affa8dd8` |
 
-These are source packages. No upstream scripts, compiled plugins or GPU kernels were executed.
+The inventory checks above operate on source packages. Hardware checks run separately.
+
+## Execute an installed Metal primitive
+
+On a Metal-capable Apple Silicon verification host with the macOS 15 SDK or newer, use a local Git repository containing the pinned mlx-serve revision. Build qpk first and run the following from the repository root.
+
+```sh
+RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 bash scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
+```
+
+This verifies the reinstalled package and checks the SHA-256 of the installed SwiGLU body before compiling it into a minimal Metal kernel. The CPU reference uses the same half-precision sigmoid table and rounds after each multiplication. The probe checks every output and the unused end of the buffer. The evidence directory contains `metal two/metal-result.txt` alongside the manifest, lock, notices and inventories.
+
+At the pinned revision on eigen-mac512-1 (Apple M5 Ultra), all 2,035 results matched bit-for-bit. Reassociating the two multiplications changed 592 reference results. All 13 guard elements were unchanged and package verification passed after dispatch. This checks one primitive and its operation order. It does not validate the entire model or the upstream runtime.
 
 ## Override a kernel from another repository
 
