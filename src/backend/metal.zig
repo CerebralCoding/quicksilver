@@ -103,6 +103,18 @@ pub const c = struct {
     pub extern "c" fn qs_encoder_set_bytes(enc: ?*anyopaque, bytes: *const anyopaque, length: usize, index: u32) void;
     pub extern "c" fn qs_encoder_set_tgmem(enc: ?*anyopaque, length: usize, index: u32) void;
     pub extern "c" fn qs_encoder_barrier_buffers(enc: ?*anyopaque) void;
+    pub extern "c" fn qs_encoder_replay_batch(
+        enc: ?*anyopaque,
+        cmds: [*]const hal.ReplayCmd,
+        n_cmds: u32,
+        binds: [*]const hal.ReplayBind,
+        n_binds: u32,
+        bytes_pool: ?[*]const u8,
+        bytes_pool_len: usize,
+        patches: ?[*]const hal.ReplayPatchTensor,
+        n_patches: u32,
+        barrier_mode: u8,
+    ) c_int;
     pub extern "c" fn qs_encoder_dispatch_threadgroups(
         enc: ?*anyopaque,
         gx: u32,
@@ -416,6 +428,60 @@ fn encSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const u
     c.qs_encoder_set_buffers(enc, bufs, offsets, start_slot, count);
 }
 
+fn encReplayBatch(
+    enc: *anyopaque,
+    cmds: [*]const hal.ReplayCmd,
+    n_cmds: u32,
+    binds: [*]const hal.ReplayBind,
+    n_binds: u32,
+    bytes_pool: ?[*]const u8,
+    bytes_pool_len: usize,
+    patches: ?[*]const hal.ReplayPatchTensor,
+    n_patches: u32,
+    barrier_mode: u8,
+) Error!void {
+    comptime {
+        if (@sizeOf(hal.ReplayCmd) != 56) @compileError("ReplayCmd size mismatch with C QsMetalReplayCmd");
+        if (@offsetOf(hal.ReplayCmd, "pso") != 0) @compileError("ReplayCmd.pso offset mismatch");
+        if (@offsetOf(hal.ReplayCmd, "binding_start") != 8) @compileError("ReplayCmd.binding_start offset mismatch");
+        if (@offsetOf(hal.ReplayCmd, "binding_count") != 12) @compileError("ReplayCmd.binding_count offset mismatch");
+        if (@offsetOf(hal.ReplayCmd, "barrier_before") != 13) @compileError("ReplayCmd.barrier_before offset mismatch");
+        if (@offsetOf(hal.ReplayCmd, "use_threadgroups") != 14) @compileError("ReplayCmd.use_threadgroups offset mismatch");
+        if (@offsetOf(hal.ReplayCmd, "grid") != 16) @compileError("ReplayCmd.grid offset mismatch");
+        if (@offsetOf(hal.ReplayCmd, "tg") != 28) @compileError("ReplayCmd.tg offset mismatch");
+        if (@offsetOf(hal.ReplayCmd, "tgmem_len") != 40) @compileError("ReplayCmd.tgmem_len offset mismatch");
+        if (@offsetOf(hal.ReplayCmd, "tgmem_idx") != 48) @compileError("ReplayCmd.tgmem_idx offset mismatch");
+        if (@sizeOf(hal.ReplayBind) != 24) @compileError("ReplayBind size mismatch with C QsMetalReplayBind");
+        if (@offsetOf(hal.ReplayBind, "mtl_buf") != 0) @compileError("ReplayBind.mtl_buf offset mismatch");
+        if (@offsetOf(hal.ReplayBind, "offset_or_len") != 8) @compileError("ReplayBind.offset_or_len offset mismatch");
+        if (@offsetOf(hal.ReplayBind, "bytes_pool_off") != 16) @compileError("ReplayBind.bytes_pool_off offset mismatch");
+        if (@offsetOf(hal.ReplayBind, "patch_id") != 20) @compileError("ReplayBind.patch_id offset mismatch");
+        if (@offsetOf(hal.ReplayBind, "slot") != 22) @compileError("ReplayBind.slot offset mismatch");
+        if (@offsetOf(hal.ReplayBind, "kind") != 23) @compileError("ReplayBind.kind offset mismatch");
+        if (@sizeOf(hal.ReplayPatchTensor) != 16) @compileError("ReplayPatchTensor size mismatch with C QsMetalPatchTensor");
+        if (@offsetOf(hal.ReplayPatchTensor, "mtl_buf") != 0) @compileError("ReplayPatchTensor.mtl_buf offset mismatch");
+        if (@offsetOf(hal.ReplayPatchTensor, "byte_offset") != 8) @compileError("ReplayPatchTensor.byte_offset offset mismatch");
+    }
+    const rc = c.qs_encoder_replay_batch(
+        enc,
+        cmds,
+        n_cmds,
+        binds,
+        n_binds,
+        bytes_pool,
+        bytes_pool_len,
+        patches,
+        n_patches,
+        barrier_mode,
+    );
+    return switch (rc) {
+        0 => {},
+        -2 => Error.BufferSlotOverflow,
+        -3 => Error.InvalidShape,
+        else => Error.EncoderBeginFailed,
+    };
+}
+
 fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {
     c.qs_encoder_set_bytes(enc, ptr, len, slot);
 }
@@ -491,6 +557,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .encSetKernel = encSetKernel,
     .encSetBuffer = encSetBuffer,
     .encSetBuffers = encSetBuffers,
+    .encReplayBatch = encReplayBatch,
     .encSetBytes = encSetBytes,
     .encSetSharedMem = encSetSharedMem,
     .encBarrier = encBarrier,
