@@ -60,6 +60,7 @@ pub const Buffer = buffer.Buffer;
 pub const WrapCache = buffer.WrapCache;
 pub const SlabPool = pool.SlabPool;
 pub const PooledBuf = pool.PooledBuf;
+pub const WarmSpec = pool.WarmSpec;
 pub const Arena = arena.Arena;
 pub const ArenaMark = arena.ArenaMark;
 pub const CommandBuffer = encoder.CommandBuffer;

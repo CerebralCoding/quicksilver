@@ -2556,3 +2556,138 @@ test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 
         }
     }
 }
+
+test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_pool hits" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer pool.deinit();
+
+    // budget == 0 is a strict no-op.
+    try std.testing.expectEqual(@as(usize, 0), pool.warmBufferPool(0));
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    const budget: usize = 16 * 1024 * 1024;
+    const warmed = pool.warmBufferPool(budget);
+    try std.testing.expect(warmed > 0);
+    try std.testing.expect(warmed <= budget);
+    try std.testing.expectEqual(warmed, pool.pooledBytes());
+
+    // Every warmed class in the 16 MiB ladder (64 KiB .. 4 MiB) must hit `from_pool == true` immediately.
+    const warmed_classes = [_]usize{
+        64 * 1024,
+        128 * 1024,
+        256 * 1024,
+        512 * 1024,
+        1 * 1024 * 1024,
+        2 * 1024 * 1024,
+        4 * 1024 * 1024,
+    };
+    var held: [warmed_classes.len]qs.PooledBuf = undefined;
+    var held_n: usize = 0;
+    errdefer {
+        for (held[0..held_n]) |pb| pool.release(pb, 0);
+    }
+
+    for (warmed_classes, 0..) |sz, i| {
+        const pb = if ((i & 1) == 0) try pool.acquire(sz) else try pool.acquireForGpu(sz);
+        try std.testing.expect(pb.from_pool);
+        try std.testing.expectEqual(sz, pb.capacity);
+        if (pb.buf.ptr) |p| {
+            // Pages were pre-faulted and zero-initialized on unified memory.
+            try std.testing.expectEqual(@as(u8, 0), p[0]);
+            try std.testing.expectEqual(@as(u8, 0), p[pb.buf.len - 1]);
+        }
+        held[held_n] = pb;
+        held_n += 1;
+    }
+
+    for (held[0..held_n]) |pb| pool.release(pb, 0);
+    try std.testing.expectEqual(warmed, pool.pooledBytes());
+
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+}
+
+test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer pool.deinit();
+
+    const specs = [_]qs.SlabPool.WarmSpec{
+        .{ .bytes = 256 * 1024, .count = 3 },
+        .{ .bytes = 2 * 1024 * 1024, .count = 2 },
+        .{ .bytes = 0, .count = 2 }, // ignored
+        .{ .bytes = 512 * 1024, .count = 0 }, // ignored
+    };
+    try std.testing.expectEqual(@as(usize, 0), pool.warmSpecs(&specs, 0));
+    try std.testing.expectEqual(@as(usize, 0), pool.warmSpecs(&.{}, 8 * 1024 * 1024));
+
+    const expected = 3 * (256 * 1024) + 2 * (2 * 1024 * 1024);
+    const warmed = pool.warmSpecs(&specs, 16 * 1024 * 1024);
+    try std.testing.expectEqual(expected, warmed);
+    try std.testing.expectEqual(expected, pool.pooledBytes());
+
+    // 3x 256 KiB slabs hit the pool; a 4th simultaneous acquire misses (`from_pool == false`).
+    const a0 = try pool.acquire(256 * 1024);
+    defer pool.release(a0, 0);
+    const a1 = try pool.acquire(256 * 1024);
+    defer pool.release(a1, 0);
+    const a2 = try pool.acquire(256 * 1024);
+    defer pool.release(a2, 0);
+    const a3 = try pool.acquire(256 * 1024);
+    defer pool.release(a3, 0);
+    try std.testing.expect(a0.from_pool);
+    try std.testing.expect(a1.from_pool);
+    try std.testing.expect(a2.from_pool);
+    try std.testing.expect(!a3.from_pool);
+
+    // 2x 2 MiB slabs hit the pool immediately.
+    const b0 = try pool.acquireForGpu(2 * 1024 * 1024);
+    defer pool.release(b0, 0);
+    const b1 = try pool.acquireForGpu(2 * 1024 * 1024);
+    defer pool.release(b1, 0);
+    try std.testing.expect(b0.from_pool);
+    try std.testing.expect(b1.from_pool);
+
+    // Verify `max_pool_bytes` cap is strictly respected even when `budget_bytes` is larger.
+    var capped = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer capped.deinit();
+    _ = capped.setCacheLimit(3 * 1024 * 1024);
+    const cap_specs = [_]qs.SlabPool.WarmSpec{
+        .{ .bytes = 1 * 1024 * 1024, .count = 5 },
+    };
+    const cap_warmed = capped.warmSpecs(&cap_specs, 8 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 3 * 1024 * 1024), cap_warmed);
+    try std.testing.expectEqual(@as(usize, 3 * 1024 * 1024), capped.pooledBytes());
+}
+
+test "gpu: mlx prewarmPool, prewarmPoolSpecs, and qs_mlx_prewarm_pool C-ABI entrypoint" {
+    const m = qs.mlx;
+
+    // budget == 0 / empty specs are strict no-ops.
+    try std.testing.expectEqual(@as(usize, 0), m.qs_mlx_prewarm_pool(0));
+    try std.testing.expectEqual(@as(usize, 0), m.prewarmPool(0));
+    try std.testing.expectEqual(@as(usize, 0), m.prewarmPoolSpecs(&.{}, 4 * 1024 * 1024));
+
+    // Reset cache so we verify exact bytes warmed through C-ABI + Zig spec helpers.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_clear_cache());
+
+    const c_warmed = m.qs_mlx_prewarm_pool(8 * 1024 * 1024);
+    try std.testing.expect(c_warmed > 0);
+    try std.testing.expect(c_warmed <= 8 * 1024 * 1024);
+
+    var cache_after_c: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cache_after_c));
+    try std.testing.expect(cache_after_c >= c_warmed);
+
+    const spec_warmed = m.prewarmPoolSpecs(&.{
+        .{ .bytes = 512 * 1024, .count = 2 },
+    }, 2 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), spec_warmed);
+
+    var cache_after_spec: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cache_after_spec));
+    try std.testing.expectEqual(cache_after_c + spec_warmed, cache_after_spec);
+}

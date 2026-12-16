@@ -1367,6 +1367,7 @@ const Runtime = struct {
         errdefer self.ctx.deinit();
         self.pool = try root.pool.SlabPool.init(std.heap.c_allocator, self.ctx.dev, self.ctx.queue);
         errdefer self.pool.deinit();
+        _ = self.pool.warmBufferPool(root.pool.resolveDefaultWarmPoolBytes());
         self.tiny_ring.initInPlace(&self.ctx);
         errdefer self.tiny_ring.deinit();
         self.stream_init_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -4154,6 +4155,30 @@ pub fn mlx_get_peak_memory(res: *usize) callconv(.c) c_int {
 pub fn mlx_reset_peak_memory() callconv(.c) c_int {
     g_peak_bytes.store(g_active_bytes.load(.monotonic), .monotonic);
     return 0;
+}
+
+/// Pre-allocate, page-fault, and register residency for the default balanced slab ladder
+/// (`64 KiB .. 64 MiB`) in the active `quicksilver.mlx` runtime's `SlabPool`.
+/// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
+pub fn prewarmPool(budget_bytes: usize) usize {
+    if (budget_bytes == 0) return 0;
+    const rt = getRuntime() catch return 0;
+    return rt.pool.warmBufferPool(budget_bytes);
+}
+
+/// Pre-allocate, page-fault, and register residency for custom `WarmSpec` slab classes in
+/// the active `quicksilver.mlx` runtime's `SlabPool`.
+/// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
+pub fn prewarmPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) usize {
+    if (budget_bytes == 0 or specs.len == 0) return 0;
+    const rt = getRuntime() catch return 0;
+    return rt.pool.warmSpecs(specs, budget_bytes);
+}
+
+/// C-ABI entrypoint to prewarm `quicksilver.mlx`'s `SlabPool` up to `budget_bytes`.
+/// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
+pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
+    return prewarmPool(budget_bytes);
 }
 
 // ── String & Version API ─────────────────────────────────────────────────────
