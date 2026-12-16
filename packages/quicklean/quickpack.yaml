@@ -21,7 +21,7 @@ libs:
   ziglean:
     source: github
     repo: davidtai/ziglean
-    rev: 7ab1413edc2629fb79a0c0499b3bc5605eb241c5
+    rev: 4fd21bc5418a48781d6bc29e267f233b9f372dde
   metalean:
     source: github
     repo: davidtai/metalean
