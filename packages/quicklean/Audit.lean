@@ -6,7 +6,9 @@ run_cmd do
   let env ← getEnv
   let allowed := [`propext, `Classical.choice, `Quot.sound]
   let mut count : Nat := 0
-  for name in [`QuicksilverProofs.MathOrder.threefry_schedule,
+  for name in [`QuicksilverProofs.Layout.expertRowBound,
+               `QuicksilverProofs.Layout.kvAppendBound,
+               `QuicksilverProofs.MathOrder.threefry_schedule,
                `QuicksilverProofs.MathOrder.counter_pair,
                `QuicksilverProofs.MathOrder.rms_order,
                `QuicksilverProofs.MathOrder.rope_order,

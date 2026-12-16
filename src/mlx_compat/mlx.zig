@@ -4045,20 +4045,7 @@ const QsMatmulGenParams = extern struct {
     _pad: u32 = 0,
 };
 
-const QsGatherMmParams = extern struct {
-    M: u32,
-    N: u32,
-    K: u32,
-    E: u32,
-    lhs_rows: u32,
-    has_lhs_idx: u32,
-    has_rhs_idx: u32,
-    transpose_w: u32,
-    group_size: u32,
-    bits: u32,
-    lhs_is_u32: u32,
-    rhs_is_u32: u32,
-};
+const QsGatherMmParams = ext.llm.QsGatherMmParams;
 
 const QsMaskedSdpaParams = extern struct {
     B: u32,

@@ -206,4 +206,17 @@ theorem layout_edge_cases_agree :
         mlxContiguousAliases [16, 32] [32, 1] 65536 1024 false) := by
   decide
 
+-- Token-major expert dispatch. The host checks that tokens * routes fits u32.
+-- A shared input row is selected without materializing a tiled activation.
+theorem expertRowBound (tokens routes row : Nat) (ht : 0 < tokens)
+    (hr : 0 < routes) (h : row < tokens * routes) :
+    row / (tokens * routes / tokens) < tokens := by
+  rw [Nat.mul_div_cancel_left _ ht]
+  exact (Nat.div_lt_iff_lt_mul hr).mpr h
+
+-- A successful prefix append stays within the allocated sequence dimension.
+theorem kvAppendBound (capacity used count : Nat) (hu : used ≤ capacity)
+    (hc : count ≤ capacity - used) : used + count ≤ capacity := by
+  omega
+
 end QuicksilverProofs.Layout
