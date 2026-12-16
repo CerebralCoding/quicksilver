@@ -35,7 +35,7 @@ Use `QPK_INSTALL_DIR` to override the default ~/.local/bin. Source builds requir
 ## Upgrade and recover
 
 1. Back up or commit the manifest and lock. Use a full `qpk install` to migrate a v1 lock to v2. Review the diff. A named installation may leave a partial lock. Run a full installation before committing it.
-2. Run `qpk update` for an intentional refresh. Dependency builds are disabled by default. Review all affected scripts and patches before passing `--allow-builds`. This is invocation-wide permission.
+2. Run `qpk update` for an intentional refresh. Dependency builds are disabled by default. Review each script and its source, then run `qpk approve <slot>` with the same endpoint and recipes. This stages inputs without running builds or activating them. Run `qpk install --allow-builds` to execute approved builds. Direct and transitive packages each require a local permit. Changing the command, patch, source, target or prepared files requires fresh approval.
 3. Check `qpk tree` and `qpk verify`. Use `qpk install --frozen` to reproduce a complete lock. Use `qpk install --offline` to verify a populated store without fetching. A cache miss fails offline.
 4. If a replacement fails, inspect the current store before taking action. Use `qpk rollback` to restore a previous complete install and lock without network access. Restore matching manifest, recipe and patch sources from version control and verify again. Runtime versions have a separate `qpk runtime rollback <version>` command.
 

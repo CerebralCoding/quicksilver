@@ -16,6 +16,7 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const approval = @import("approval.zig");
 const patcher = @import("patcher.zig");
 
 const Allocator = std.mem.Allocator;
@@ -34,6 +35,7 @@ pub const FetchError = error{
     SubdirNotFound,
     PathEscape,
     SecurityScanFailed,
+    BuildApprovalRequired,
     InvalidVersion,
     VersionResolutionFailed,
     DependencyVersionConflict,
@@ -60,6 +62,8 @@ pub const InstallOptions = struct {
     extra_version_ranges: []const []const u8 = &.{},
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
     run_builds: bool = false,
+    request: ?*approval.Request = null,
+    enforce_approval: bool = false,
     device: ?[]const u8 = null,
     expected_fingerprint: ?[64]u8 = null,
     recipe_digest: [32]u8 = @splat(0),
@@ -1255,8 +1259,27 @@ pub fn installDepWithOptions(
 
     if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
+    const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
     const ran_build = effective_build != null and options.run_builds;
     if (effective_build) |bcmd| {
+        const slot_name = options.store_name orelse dep.name;
+        if (options.request != null or (options.enforce_approval and options.run_builds)) {
+            const project = try realpathAlloc(allocator, ".");
+            defer allocator.free(project);
+            const id = try installIdentity(allocator, dep);
+            const token = approval.digest(project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
+            if (options.request) |request| {
+                if (std.mem.eql(u8, request.name, slot_name)) {
+                    request.digest = token;
+                    std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd, &token });
+                }
+            } else {
+                approval.check(allocator, io, token, false) catch {
+                    std.debug.print("qpk: unapproved build for {s}. Review inputs and run qpk approve {s} with the same target and recipes.\n", .{ slot_name, slot_name });
+                    return FetchError.BuildApprovalRequired;
+                };
+            }
+        }
         if (options.run_builds) {
             const has_ov_env = overlay_ptr != null and overlay_ptr.?.env.count() > 0;
             const has_rec_env = options.recipe_env != null and options.recipe_env.?.count() > 0;
@@ -1313,7 +1336,11 @@ pub fn installDepWithOptions(
     }
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`, including post-patch files!).
-    const final_digest = if (ran_build or wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
+    const final_digest = if (ran_build) try sha256Path(allocator, install_rel) else prepared;
+    const source_sha = try allocator.dupe(u8, &pre_digest);
+    errdefer allocator.free(source_sha);
+    const prepared_sha = try allocator.dupe(u8, &prepared);
+    errdefer allocator.free(prepared_sha);
     const name_dup = try allocator.dupe(u8, options.store_name orelse dep.name);
     errdefer allocator.free(name_dup);
     const subdir_dup = if (dep.subdir) |sd| try allocator.dupe(u8, sd) else null;
@@ -1336,6 +1363,8 @@ pub fn installDepWithOptions(
         .patches = applied_patches,
         .install_path = install_rel,
         .sha256 = sha_dup,
+        .source_sha256 = source_sha,
+        .prepared_sha256 = prepared_sha,
     };
 }
 
@@ -1571,6 +1600,10 @@ const GraphResolver = struct {
             .allow_update = self.options.allow_update,
             .store_root = self.options.store_root,
             .run_builds = self.options.run_builds,
+            .enforce_approval = self.options.enforce_approval,
+            .request = self.options.request,
+            .device = self.options.device,
+            .recipe_digest = self.options.recipe_digest,
             .license_policy = self.options.license_policy,
             .recipe_env = self.options.recipe_env,
         });
@@ -1892,9 +1925,15 @@ pub fn installTransactional(
     }
     var opts = options;
     opts.store_root = stage;
+    opts.enforce_approval = true;
     const count = try installManifestDeps(allocator, io, m, lf, filter, endpoint, opts);
     if (filter.len == 0) lf.pruneUnvisited();
     try verifyGeneration(allocator, stage, lf);
+
+    if (options.request) |request| {
+        try approval.check(allocator, io, request.digest orelse return error.NoMatchingBuild, true);
+        return count;
+    }
 
     // Attribute using physical paths, then serialize stable logical paths only.
     for (lf.entries.items) |*e| {

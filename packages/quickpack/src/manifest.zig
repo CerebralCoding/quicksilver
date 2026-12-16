@@ -1381,6 +1381,9 @@ pub const LockEntry = struct {
     patches: std.ArrayListUnmanaged(LockedPatch) = .empty,
     install_path: []u8,
     sha256: []u8,
+    /// Independently owned hex digests. Legacy locks only record sha256.
+    source_sha256: ?[]u8 = null,
+    prepared_sha256: ?[]u8 = null,
     transitive: bool = false,
     required_by: std.ArrayListUnmanaged([]u8) = .empty,
 
@@ -1397,6 +1400,8 @@ pub const LockEntry = struct {
         self.patches.deinit(a);
         a.free(self.install_path);
         a.free(self.sha256);
+        if (self.source_sha256) |digest| a.free(digest);
+        if (self.prepared_sha256) |digest| a.free(digest);
         for (self.required_by.items) |r| a.free(r);
         self.required_by.deinit(a);
     }
@@ -1427,6 +1432,13 @@ fn validDigest(value: []const u8) bool {
     if (value.len != 64) return false;
     for (value) |c| if (!std.ascii.isHex(c)) return false;
     return true;
+}
+
+fn optionalLockDigest(a: Allocator, tbl: *const yaml.Map, key: []const u8) !?[]u8 {
+    const value = tbl.get(key) orelse return null;
+    const digest = value.asString() orelse return error.InvalidLockfile;
+    if (!validDigest(digest)) return error.InvalidLockfile;
+    return try a.dupe(u8, digest);
 }
 
 pub const Lockfile = struct {
@@ -1507,13 +1519,44 @@ pub const Lockfile = struct {
         try self.entries.append(self.allocator, entry);
     }
 
+    // Slot names are global across dependency kinds. Treat ASCII case aliases
+    // as collisions so a lock remains portable to case-insensitive stores.
+    fn validateSlots(self: *const Lockfile, a: Allocator) !void {
+        if (self.resolution) |digest| {
+            if (!validDigest(&digest)) return error.InvalidLockfile;
+        }
+        var slots: std.StringArrayHashMapUnmanaged(u8) = .empty;
+        defer {
+            for (slots.keys()) |key| a.free(key);
+            slots.deinit(a);
+        }
+        for (self.entries.items) |e| {
+            if (!isSafeName(e.name) or !std.mem.eql(u8, e.name, std.fs.path.basename(e.install_path)))
+                return error.InvalidLockfile;
+            if (!validDigest(e.sha256)) return error.InvalidLockfile;
+            if (e.source_sha256) |digest| {
+                if (!validDigest(digest)) return error.InvalidLockfile;
+            }
+            if (e.prepared_sha256) |digest| {
+                if (!validDigest(digest)) return error.InvalidLockfile;
+            }
+            for (e.patches.items) |patch| {
+                if (!validDigest(patch.sha256)) return error.InvalidLockfile;
+            }
+            const key = try a.dupe(u8, e.name);
+            errdefer a.free(key);
+            for (key) |*c| c.* = std.ascii.toLower(c.*);
+            if (slots.contains(key)) return error.InvalidLockfile;
+            try slots.put(a, key, 0);
+        }
+    }
+
     pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Lockfile {
         var doc = try yaml.parse(allocator, text);
         defer doc.deinit();
 
         var lf = Lockfile.init(allocator);
         errdefer lf.deinit();
-
 
         const root_map = doc.asMap() orelse return error.InvalidLockfile;
         const version = root_map.getInt("version") orelse return error.InvalidLockfile;
@@ -1620,6 +1663,10 @@ pub const Lockfile = struct {
             errdefer allocator.free(s_d);
 
             if (r_d.len == 0 or ip_d.len == 0 or !validDigest(s_d)) return error.InvalidLockfile;
+            const source_digest = try optionalLockDigest(allocator, tbl, "source_sha256");
+            errdefer if (source_digest) |digest| allocator.free(digest);
+            const prepared_digest = try optionalLockDigest(allocator, tbl, "prepared_sha256");
+            errdefer if (prepared_digest) |digest| allocator.free(digest);
             var transitive = false;
             if (tbl.get("transitive")) |tr_val| {
                 if (!tr_val.isNull()) {
@@ -1658,14 +1705,18 @@ pub const Lockfile = struct {
                 .patches = locked_patches,
                 .install_path = ip_d,
                 .sha256 = s_d,
+                .source_sha256 = source_digest,
+                .prepared_sha256 = prepared_digest,
                 .transitive = transitive,
                 .required_by = req_by,
             });
         }
+        try lf.validateSlots(allocator);
         return lf;
     }
 
     pub fn serialize(self: *const Lockfile, allocator: Allocator) ![]u8 {
+        try self.validateSlots(allocator);
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
@@ -1738,6 +1789,14 @@ pub const Lockfile = struct {
             try yaml.writeYamlString(w, e.install_path);
             try w.writeAll("\n    sha256: ");
             try yaml.writeYamlString(w, e.sha256);
+            if (e.source_sha256) |digest| {
+                try w.writeAll("\n    source_sha256: ");
+                try yaml.writeYamlString(w, digest);
+            }
+            if (e.prepared_sha256) |digest| {
+                try w.writeAll("\n    prepared_sha256: ");
+                try yaml.writeYamlString(w, digest);
+            }
             if (e.transitive) {
                 try w.writeAll("\n    transitive: true");
             }
@@ -1820,4 +1879,42 @@ test "Q1 migrate v1, bind target and build mode, canonical round trip" {
     try std.testing.expectEqualStrings(&parsed.resolution.?, &same);
     try std.testing.expect(!std.mem.eql(u8, &same, &other));
     try std.testing.expect(!std.mem.eql(u8, &same, &skipped));
+}
+
+test "Q1 optional source and prepared digests round trip and reject malformed values" {
+    const a = std.testing.allocator;
+    const source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const prepared = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const base = "version: 1\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: upstream\n    install_path: .quickpack/libs/demo\n    sha256: " ++ prepared ++ "\n";
+    const with_source = base ++ "    source_sha256: " ++ source ++ "\n";
+    const with_both = with_source ++ "    prepared_sha256: " ++ prepared ++ "\n";
+    const prepared_only = base ++ "    prepared_sha256: " ++ prepared ++ "\n";
+    for ([_][]const u8{ base, with_source, prepared_only, with_both }, 0..) |fixture, i| {
+        var lf = try Lockfile.parseFromYaml(a, fixture);
+        defer lf.deinit();
+        const bytes = try lf.serialize(a);
+        defer a.free(bytes);
+        var parsed = try Lockfile.parseFromYaml(a, bytes);
+        defer parsed.deinit();
+        const entry = parsed.findEntry("demo").?;
+        try std.testing.expectEqualStrings(if (i == 1 or i == 3) source else "", entry.source_sha256 orelse "");
+        try std.testing.expectEqualStrings(if (i > 1) prepared else "", entry.prepared_sha256 orelse "");
+        const again = try parsed.serialize(a);
+        defer a.free(again);
+        try std.testing.expectEqualStrings(bytes, again);
+        if (entry.prepared_sha256) |digest| {
+            digest[0] = 'x';
+            try std.testing.expectError(error.InvalidLockfile, parsed.serialize(a));
+        }
+    }
+    for ([_][]const u8{
+        base ++ "    source_sha256: null\n",
+        base ++ "    source_sha256: short\n",
+        with_source ++ "    prepared_sha256: " ++ source ++ "a\n",
+        with_source ++ "    prepared_sha256: z" ++ source[1..] ++ "\n",
+        base ++ "  other:\n    kind: libs\n    source: path\n    resolved: other\n    install_path: .quickpack/libs/demo\n    sha256: " ++ source ++ "\n",
+        base ++ "  Demo:\n    kind: libs\n    source: path\n    resolved: other\n    install_path: .quickpack/libs/Demo\n    sha256: " ++ source ++ "\n",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidLockfile, Lockfile.parseFromYaml(a, bad));
+    }
 }

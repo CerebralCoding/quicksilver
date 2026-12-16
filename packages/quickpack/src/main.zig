@@ -44,6 +44,7 @@ const USAGE =
     \\                                           Direct URL asset or archive subdir
     \\      path:../local-pkg[//subdir]          Local directory or monorepo subdir package
     \\  qpk remove <name>                        Remove dependency from quickpack.yaml
+    \\  qpk approve <name> [--endpoint <ep>] [--recipe <path>]   Grant a local permit for these exact build inputs
     \\  qpk install | i [name|spec...] [--frozen] [--offline] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
     \\                                           Install dependencies into .quickpack/ (honoring quickpack.lock & recipes) & write quickpack.lock
     \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
@@ -386,6 +387,7 @@ fn cmdInstallWithMode(
     var offline = false;
     var no_build = false;
     var allow_builds = false;
+    var request: ?@import("approval.zig").Request = null;
     var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
     defer cli_recipes.deinit(allocator);
     var filter_names: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -416,6 +418,10 @@ fn cmdInstallWithMode(
             try cli_recipes.append(allocator, arg["--recipe=".len..]);
         } else if (std.mem.eql(u8, arg, "--no-build")) {
             no_build = true;
+        } else if (std.mem.eql(u8, arg, "--approve-build")) {
+            ai += 1;
+            if (request != null or ai >= raw_args.len or !manifest.isSafeName(raw_args[ai])) return error.InvalidArgs;
+            request = .{ .name = raw_args[ai] };
         } else if (std.mem.eql(u8, arg, "--allow-builds")) {
             allow_builds = true;
         } else if (std.mem.eql(u8, arg, "--frozen")) {
@@ -432,6 +438,7 @@ fn cmdInstallWithMode(
     }
 
     if (allow_builds and no_build) return error.InvalidArgs;
+    if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     const locked_mode = frozen or offline;
     if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     var lf = try resolution.load(allocator, io, locked_mode or allow_update);
@@ -484,6 +491,7 @@ fn cmdInstallWithMode(
         .{
             .allow_update = allow_update,
             .run_builds = allow_builds,
+            .request = if (request) |*r| r else null,
             .device = rc.probe.device,
             .recipe_digest = inputs,
             .expected_fingerprint = expected_fingerprint,
@@ -493,6 +501,10 @@ fn cmdInstallWithMode(
 
     if (frozen) {
         std.debug.print("qpk: installed {d} packages matching the frozen lock\n", .{installed});
+        return;
+    }
+    if (request != null) {
+        std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{request.?.name});
         return;
     }
     std.debug.print("qpk: done ({d} package(s) {s}, wrote {s})\n", .{
@@ -1510,6 +1522,14 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "rm")) {
         try cmdRemove(gpa, io, rest);
         return;
+    }
+    if (std.mem.eql(u8, cmd, "approve")) {
+        if (rest.len == 0) return error.InvalidArgs;
+        const forwarded = try gpa.alloc([]const u8, rest.len + 1);
+        defer gpa.free(forwarded);
+        forwarded[0] = "--approve-build";
+        @memcpy(forwarded[1..], rest);
+        return cmdInstallWithMode(gpa, io, init.environ_map, forwarded, false);
     }
     if (std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "i")) {
         try cmdInstall(gpa, io, init.environ_map, rest);

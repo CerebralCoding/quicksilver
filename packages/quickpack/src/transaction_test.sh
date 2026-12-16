@@ -5,6 +5,7 @@ qpk=${1:?absolute qpk executable}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
+export QUICKPACK_HOME="$work/home"
 mkdir upstream
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
 echo original > upstream/data
@@ -30,7 +31,14 @@ cp quickpack.lock first.lock
 "$qpk" install
 cmp first.lock quickpack.lock
 test "$(cat upstream/data)" = original
+"$qpk" approve fixture
+test ! -e "$pkg/marker"
 echo second > replacement
+if "$qpk" install --allow-builds; then exit 1; fi
+test ! -e "$pkg/marker"
+cmp first.lock quickpack.lock
+"$qpk" approve fixture
+cmp first.lock quickpack.lock
 "$qpk" install --allow-builds
 test "$(cat "$pkg/marker")" = allowed
 test "$(cat "$pkg/data")" = second
@@ -42,3 +50,40 @@ rm replacement
 cmp first.lock quickpack.lock
 test "$(cat "$pkg/data")" = first
 test ! -e "$pkg/marker"
+
+# A transitive package needs its own permit. Neither a changed command nor
+# a different prepared tree can reuse an earlier authorization.
+mkdir -p sub nested
+cp unavailable/LICENSE sub/
+cp sub/LICENSE nested/
+cat > quickpack.yaml <<'YAML'
+package:
+  name: permissions
+libs:
+  parent:
+    source: path
+    path: sub
+YAML
+cat > sub/quickpack.yaml <<'YAML'
+package:
+  name: parent
+  version: 1.0.0
+libs:
+  child:
+    source: path
+    path: nested
+    build: "echo approved > marker"
+YAML
+"$qpk" install
+if "$qpk" install --allow-builds; then exit 1; fi
+"$qpk" approve child
+"$qpk" install --allow-builds
+test "$(cat .quickpack/libs/child/marker)" = approved
+echo new > nested/change
+if "$qpk" install --allow-builds; then exit 1; fi
+test ! -e .quickpack/libs/child/change
+rm nested/change
+sed 's/echo approved/echo unapproved/' sub/quickpack.yaml > other
+mv other sub/quickpack.yaml
+if "$qpk" install --allow-builds; then exit 1; fi
+test "$(cat .quickpack/libs/child/marker)" = approved
