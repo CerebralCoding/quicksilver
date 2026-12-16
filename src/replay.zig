@@ -304,9 +304,9 @@ pub const ReplayGraph = struct {
             self.baked_vt == enc.vt and
             self.baked_cmds.items.len == self.cmds.items.len and
             self.baked_binds.items.len == self.bindings.items.len and
-            patch_tensors.len <= 128)
+            patch_tensors.len <= 512)
         {
-            var c_patches: [128]hal.ReplayPatchTensor = undefined;
+            var c_patches: [512]hal.ReplayPatchTensor = undefined;
             var all_buf_patches = true;
             for (patch_tensors, 0..) |pt, i| {
                 if (pt.mtl_buf == null) {

@@ -64,9 +64,30 @@ const QsMlxQmmParams = extern struct {
 
 var g_qmm_swizzle_override: std.atomic.Value(i8) = .init(-1);
 var g_qmm_swizzle_env: std.atomic.Value(i8) = .init(-1);
+var g_qmm_bm128_override: std.atomic.Value(i8) = .init(-1);
+var g_qmm_bm128_env: std.atomic.Value(i8) = .init(-1);
+
+fn qmmBm128EnvEnabled() bool {
+    var v = g_qmm_bm128_env.load(.acquire);
+    if (v < 0) {
+        // Default ON for M>=128, tiles_n>=128 (N>=8192): A/B-verified 0-ULP on M5 Ultra
+        // (+79 tok/s at B=64 W=4 on wide DFlash2 gate_up N=12288; 3/3 exact SHA on p01/p14/p21).
+        v = 1;
+        if (std.c.getenv("QUICKSILVER_QMM_BM128")) |p| {
+            const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+            if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) v = 0;
+        }
+        g_qmm_bm128_env.store(v, .release);
+    }
+    return v != 0;
+}
 
 pub fn setQmmSwizzleOverrideForTest(val: ?u32) void {
     g_qmm_swizzle_override.store(if (val) |v| @intCast(@min(v, 3)) else -1, .release);
+}
+
+pub fn setQmmBm128OverrideForTest(val: ?bool) void {
+    g_qmm_bm128_override.store(if (val) |v| (if (v) 1 else 0) else -1, .release);
 }
 
 fn resolveQmmSwizzleLog(tiles_m: u32, tiles_n: u32) u32 {
@@ -899,13 +920,23 @@ fn dispatchQ4IntNax(
 
     // Stage 2: INT8 NAX QMM (`split_k == 1` writes BF16 `y` directly; `split_k > 1` writes f32 partials + accum).
     const tiles_n: u32 = N / 64;
-    const tiles_m: u32 = ceilDiv(M, 64);
-    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
-    const tile: u32 = @as(u32, 1) << @intCast(swz);
-    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
-    const grid_y = ceilDiv(tiles_m, tile);
     if (split_k == 1) {
-        const pso = try getPso(dev, cache, "qs_q4_g64_mlx_qmm_t_int_nax_bf16");
+        // Use BM=128, WM=8 (256 threads/TG, identical 10.5 KB SMEM, 2x fewer Q4 weight/scale/bias reads)
+        // on wide N >= 8192 matrices (tiles_n >= 128, e.g. DFlash2 gate_up N=12288) where BM=128 fills
+        // 4.8-9.6 full waves on 80-core Ultra; keep BM=64 on narrow N=2048/2560 where 128-thread TGs
+        // maintain 2x wave count and avoid tail-wave stalls (strictly 0-ULP bit-identical).
+        const tiles_m128: u32 = ceilDiv(M, 128);
+        const bm128_ovr = g_qmm_bm128_override.load(.acquire);
+        const use_bm128 = if (bm128_ovr >= 0)
+            (bm128_ovr != 0)
+        else
+            qmmBm128EnvEnabled() and (M >= 128) and (tiles_n >= 128);
+        const tiles_m: u32 = if (use_bm128) tiles_m128 else ceilDiv(M, 64);
+        const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
+        const tile: u32 = @as(u32, 1) << @intCast(swz);
+        const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
+        const grid_y = ceilDiv(tiles_m, tile);
+        const pso = try getPso(dev, cache, if (use_bm128) "qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16" else "qs_q4_g64_mlx_qmm_t_int_nax_bf16");
         const params: QsMlxQmmParams = .{
             .K = @intCast(K),
             .N = @intCast(N),
@@ -921,9 +952,15 @@ fn dispatchQ4IntNax(
         try enc.setTensorReadOnly(xs_view, 4);
         try enc.setTensor(y, 5);
         try enc.setValue(QsMlxQmmParams, &params, 6);
-        try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
+        try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ if (use_bm128) 256 else 128, 1, 1 });
         return;
     }
+
+    const tiles_m: u32 = ceilDiv(M, 64);
+    const swz = resolveQmmSwizzleLog(tiles_m, tiles_n);
+    const tile: u32 = @as(u32, 1) << @intCast(swz);
+    const grid_x = std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape;
+    const grid_y = ceilDiv(tiles_m, tile);
 
     const inter_view = try sliceScratchView(scratch, off_inter, inter_raw);
     const pso = try getPso(dev, cache, "qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16");

@@ -292,6 +292,10 @@ const TINY_CONST_MAX_BYTES: usize = 256;
 const TINY_CONST_SLOT_BYTES: usize = 256;
 const TINY_CONST_RING_BYTES: usize = 4 * 1024 * 1024; // 4 MiB pre-registered shared ring
 const TINY_CONST_NUM_SLOTS: usize = TINY_CONST_RING_BYTES / TINY_CONST_SLOT_BYTES; // 16,384 slots
+const MED_CONST_MAX_BYTES: usize = 4096;
+const MED_CONST_SLOT_BYTES: usize = 4096;
+const MED_CONST_RING_BYTES: usize = 4 * 1024 * 1024; // 4 MiB pre-registered shared ring (B=64/128 QSA/DFlash2 metadata)
+const MED_CONST_NUM_SLOTS: usize = MED_CONST_RING_BYTES / MED_CONST_SLOT_BYTES; // 1,024 slots
 const TINY_CONST_PROBE_LIMIT: usize = 64;
 
 const TinyConstSlot = struct {
@@ -305,98 +309,112 @@ const MAX_GPU_STREAMS: usize = root.pool.MAX_STREAMS;
 const EpochVec = root.pool.EpochVec;
 const ZERO_EPOCHS = root.pool.ZERO_EPOCHS;
 
-/// Pre-registered 4 MiB shared Metal ring buffer for tiny host-created metadata arrays (<= 256 B).
-/// Tracks live references AND per-stream retired GPU epochs per 256 B slot so permanent constants
+/// Pre-registered shared Metal ring buffer for host-created metadata arrays (tier 0: <= 256 B, tier 1: <= 4 KiB).
+/// Tracks live references AND per-stream retired GPU epochs per slot so permanent constants
 /// are never clobbered and ephemeral per-step arrays never invoke `newBuffer` + `commitResidency`.
-const TinyConstRing = struct {
-    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    buf: ?ext.Buffer = null,
-    queue_raw: ?*anyopaque = null,
-    is_metal: bool = false,
-    cursor: usize = 0,
-    slot_in_use: [TINY_CONST_NUM_SLOTS]bool = @splat(false),
-    slot_retired_epochs: [TINY_CONST_NUM_SLOTS]EpochVec = @splat(ZERO_EPOCHS),
-
-    fn initInPlace(self: *TinyConstRing, ctx: *root.Context) void {
-        self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
-        self.buf = null;
-        self.queue_raw = ctx.queue.raw;
-        self.is_metal = (ctx.dev.info.backend == .metal);
-        self.cursor = 0;
-        @memset(&self.slot_in_use, false);
-        @memset(&self.slot_retired_epochs, ZERO_EPOCHS);
-        if (!ctx.dev.info.has_unified_memory) return;
-        const b = ext.Buffer.alloc(ctx.dev, TINY_CONST_RING_BYTES) catch return;
-        if (b.ptr == null) {
-            var tmp = b;
-            tmp.deinit();
-            return;
-        }
-        if (self.is_metal) {
-            root.backend.metal.makeBufferResident(ctx.queue.raw, b.raw);
-            root.backend.metal.commitResidency(ctx.queue.raw);
-        }
-        self.buf = b;
+fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
+    comptime {
+        std.debug.assert(num_slots > 0 and (num_slots & (num_slots - 1)) == 0);
+        std.debug.assert(num_slots <= std.math.maxInt(u16) + 1);
     }
+    const ring_bytes: usize = slot_bytes * num_slots;
+    return struct {
+        const Self = @This();
+        mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+        buf: ?ext.Buffer = null,
+        queue_raw: ?*anyopaque = null,
+        is_metal: bool = false,
+        cursor: usize = 0,
+        slot_in_use: [num_slots]bool = @splat(false),
+        slot_retired_epochs: [num_slots]EpochVec = @splat(ZERO_EPOCHS),
 
-    fn deinit(self: *TinyConstRing) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        if (self.buf) |*b| {
+        fn initInPlace(self: *Self, ctx: *root.Context) void {
+            self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+            self.buf = null;
+            self.queue_raw = ctx.queue.raw;
+            self.is_metal = (ctx.dev.info.backend == .metal);
+            self.cursor = 0;
+            @memset(&self.slot_in_use, false);
+            @memset(&self.slot_retired_epochs, ZERO_EPOCHS);
+            if (!ctx.dev.info.has_unified_memory) return;
+            const b = ext.Buffer.alloc(ctx.dev, ring_bytes) catch return;
+            if (b.ptr == null) {
+                var tmp = b;
+                tmp.deinit();
+                return;
+            }
             if (self.is_metal) {
-                if (self.queue_raw) |qr| {
-                    root.backend.metal.evictBufferResident(qr, b.raw);
-                    root.backend.metal.commitResidency(qr);
+                root.backend.metal.makeBufferResident(ctx.queue.raw, b.raw);
+                root.backend.metal.commitResidency(ctx.queue.raw);
+            }
+            self.buf = b;
+        }
+
+        fn deinit(self: *Self) void {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            if (self.buf) |*b| {
+                if (self.is_metal) {
+                    if (self.queue_raw) |qr| {
+                        root.backend.metal.evictBufferResident(qr, b.raw);
+                        root.backend.metal.commitResidency(qr);
+                    }
+                }
+                b.deinit();
+                self.buf = null;
+            }
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            _ = std.c.pthread_mutex_destroy(&self.mu);
+        }
+
+        inline fn slotReady(retired: EpochVec, completed: EpochVec) bool {
+            inline for (0..MAX_GPU_STREAMS) |k| {
+                if (retired[k] > completed[k]) return false;
+            }
+            return true;
+        }
+
+        fn allocSlot(self: *Self, completed_eps: EpochVec) ?TinyConstSlot {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            const b = self.buf orelse return null;
+            const base_ptr = b.ptr orelse return null;
+
+            const start = self.cursor;
+            var probe: usize = 0;
+            while (probe < TINY_CONST_PROBE_LIMIT) : (probe += 1) {
+                const idx = (start + probe) & (num_slots - 1);
+                if (!self.slot_in_use[idx] and slotReady(self.slot_retired_epochs[idx], completed_eps)) {
+                    self.slot_in_use[idx] = true;
+                    self.cursor = (idx + 1) & (num_slots - 1);
+                    const off = idx * slot_bytes;
+                    return .{
+                        .slot_idx = @intCast(idx),
+                        .byte_offset = off,
+                        .mtl_buf = b.raw,
+                        .host_ptr = base_ptr + off,
+                    };
                 }
             }
-            b.deinit();
-            self.buf = null;
+            // Advance cursor past a contiguous pinned/in-flight block so immediate retry and
+            // subsequent allocations scan free regions instead of re-probing the same 64 busy slots.
+            self.cursor = (start + TINY_CONST_PROBE_LIMIT) & (num_slots - 1);
+            return null;
         }
-        _ = std.c.pthread_mutex_unlock(&self.mu);
-        _ = std.c.pthread_mutex_destroy(&self.mu);
-    }
 
-    inline fn slotReady(retired: EpochVec, completed: EpochVec) bool {
-        inline for (0..MAX_GPU_STREAMS) |k| {
-            if (retired[k] > completed[k]) return false;
-        }
-        return true;
-    }
-
-    fn allocSlot(self: *TinyConstRing, completed_eps: EpochVec) ?TinyConstSlot {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        const b = self.buf orelse return null;
-        const base_ptr = b.ptr orelse return null;
-
-        const start = self.cursor;
-        var probe: usize = 0;
-        while (probe < TINY_CONST_PROBE_LIMIT) : (probe += 1) {
-            const idx = (start + probe) & (TINY_CONST_NUM_SLOTS - 1);
-            if (!self.slot_in_use[idx] and slotReady(self.slot_retired_epochs[idx], completed_eps)) {
-                self.slot_in_use[idx] = true;
-                self.cursor = (idx + 1) & (TINY_CONST_NUM_SLOTS - 1);
-                const off = idx * TINY_CONST_SLOT_BYTES;
-                return .{
-                    .slot_idx = @intCast(idx),
-                    .byte_offset = off,
-                    .mtl_buf = b.raw,
-                    .host_ptr = base_ptr + off,
-                };
+        fn releaseSlot(self: *Self, slot_idx: u16, last_use_eps: EpochVec) void {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            const idx: usize = slot_idx;
+            if (idx < num_slots) {
+                self.slot_retired_epochs[idx] = last_use_eps;
+                self.slot_in_use[idx] = false;
             }
         }
-        return null;
-    }
+    };
+}
 
-    fn releaseSlot(self: *TinyConstRing, slot_idx: u16, last_use_eps: EpochVec) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        const idx: usize = slot_idx;
-        if (idx < TINY_CONST_NUM_SLOTS) {
-            self.slot_retired_epochs[idx] = last_use_eps;
-            self.slot_in_use[idx] = false;
-        }
-    }
-};
+const TinyConstRing = ConstRing(TINY_CONST_SLOT_BYTES, TINY_CONST_NUM_SLOTS);
+const MedConstRing = ConstRing(MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
 
 const InflightCb = struct {
     epoch: u64 = 0,
@@ -1503,6 +1521,7 @@ const Runtime = struct {
     ctx: root.Context,
     pool: root.pool.SlabPool,
     tiny_ring: TinyConstRing,
+    med_ring: MedConstRing,
     streams: [MAX_GPU_STREAMS]ActiveStream,
     stream_ready: [MAX_GPU_STREAMS]std.atomic.Value(bool),
     any_secondary_active: std.atomic.Value(bool),
@@ -1522,6 +1541,8 @@ const Runtime = struct {
         _ = self.pool.warmBufferPool(root.pool.resolveDefaultWarmPoolBytes());
         self.tiny_ring.initInPlace(&self.ctx);
         errdefer self.tiny_ring.deinit();
+        self.med_ring.initInPlace(&self.ctx);
+        errdefer self.med_ring.deinit();
         self.stream_init_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.deferred_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.deferred_frees = .empty;
@@ -1609,6 +1630,7 @@ const Runtime = struct {
         }
         self.any_secondary_active.store(false, .release);
         self.streams[0].deinit();
+        self.med_ring.deinit();
         self.tiny_ring.deinit();
         self.pool.deinit();
         self.ctx.deinit();
@@ -2095,6 +2117,7 @@ const Storage = union(enum) {
     },
     tiny_const: struct {
         slot_idx: u16,
+        tier: u8 = 0,
         rt: *Runtime,
     },
     owned_buf: ext.Buffer,
@@ -2234,7 +2257,11 @@ pub const ArrayBox = struct {
                     p.rt.pool.releaseMulti(p.pb, eps);
                 },
                 .tiny_const => |tc| {
-                    tc.rt.tiny_ring.releaseSlot(tc.slot_idx, eps);
+                    if (tc.tier == 1) {
+                        tc.rt.med_ring.releaseSlot(tc.slot_idx, eps);
+                    } else {
+                        tc.rt.tiny_ring.releaseSlot(tc.slot_idx, eps);
+                    }
                 },
                 .owned_buf => |*b| {
                     const res_rt = self.resident_rt.load(.acquire);
@@ -2364,6 +2391,36 @@ fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only:
     else
         0;
     return allocFreshPooledBoxOnStream(rt, dims, dt, gpu_only, target_sid);
+}
+
+fn allocFreshPooledBoxWithAvoid(
+    rt: *Runtime,
+    dims: []const i32,
+    dt: ext.DType,
+    target_sid: u8,
+    avoid_dirty: []const *anyopaque,
+    avoid_reads: []const *anyopaque,
+) ext.Error!*ArrayBox {
+    const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
+    errdefer std.heap.c_allocator.destroy(box);
+    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
+    const need_bytes = @max(tmp_t.nbytes(), 16);
+    const sid: u8 = if (target_sid < MAX_GPU_STREAMS) target_sid else 0;
+    const pb = try rt.pool.acquireForGpuOnStream(need_bytes, sid, avoid_dirty, avoid_reads);
+    errdefer rt.pool.releaseMulti(pb, pb.retired_epochs);
+    const t = try pb.buf.asTensor(dims, dt);
+    noteAllocBytes(pb.capacity);
+    box.* = .{
+        .tensor = t,
+        .storage = .{ .pooled_buf = .{ .pb = pb, .rt = rt } },
+    };
+    inline for (0..MAX_GPU_STREAMS) |k| {
+        if (pb.retired_epochs[k] > 0) {
+            box.use_epochs[k].store(pb.retired_epochs[k], .release);
+        }
+    }
+    box.syncStridesU();
+    return box;
 }
 
 fn allocFreshPooledBoxOnStream(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool, target_sid: u8) ext.Error!*ArrayBox {
@@ -3623,10 +3680,34 @@ pub const NativeGraph = struct {
             }
         }
 
+        // Snapshot stream 0's open-CB hazard pointers ONCE for all fresh outputs of this replay
+        // (avoids ~220 redundant 8 KB `@memcpy` + mutex lock/unlock cycles per batched round).
+        var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
+        var avoid_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined;
+        var n_dirty: usize = 0;
+        var n_reads: usize = 0;
+        const st0_snap = &rt.streams[0];
+        if (st0_snap.has_open_cb.load(.acquire)) {
+            _ = std.c.pthread_mutex_lock(&st0_snap.mu);
+            defer _ = std.c.pthread_mutex_unlock(&st0_snap.mu);
+            if (st0_snap.open_cb != null and st0_snap.barrier_tracker.enabled) {
+                n_dirty = st0_snap.barrier_tracker.dirty_len;
+                n_reads = st0_snap.barrier_tracker.reads_len;
+                if (n_dirty > 0) @memcpy(avoid_dirty[0..n_dirty], st0_snap.barrier_tracker.dirty_writes[0..n_dirty]);
+                if (n_reads > 0) @memcpy(avoid_reads[0..n_reads], st0_snap.barrier_tracker.recent_reads[0..n_reads]);
+            }
+        }
         var any_copy_out = false;
         for (self.out_specs.items, 0..) |*os, i| {
             if (self.out_patch_ids.items[i] == null) {
-                const fb = try allocFreshPooledBoxOnStream(rt, os.shapeSlice(), os.dtype, true, 0);
+                const fb = try allocFreshPooledBoxWithAvoid(
+                    rt,
+                    os.shapeSlice(),
+                    os.dtype,
+                    0,
+                    avoid_dirty[0..n_dirty],
+                    avoid_reads[0..n_reads],
+                );
                 fresh_outs[i] = fb;
                 if (self.out_direct_patch_ids.items[i]) |dpid| {
                     pts[dpid] = fb.tensor;
@@ -3882,7 +3963,14 @@ pub const NativeGraph = struct {
         var any_copy_out = false;
         for (self.out_specs.items, 0..) |*os, i| {
             if (self.out_patch_ids.items[i] == null) {
-                const fb = try allocFreshPooledBoxOnStream(rt, os.shapeSlice(), os.dtype, true, 0);
+                const fb = try allocFreshPooledBoxWithAvoid(
+                    rt,
+                    os.shapeSlice(),
+                    os.dtype,
+                    0,
+                    &.{},
+                    &.{},
+                );
                 fresh_outs[i] = fb;
                 if (self.out_direct_patch_ids.items[i]) |dpid| {
                     pts[dpid] = fb.tensor;
@@ -4568,30 +4656,34 @@ pub fn mlx_array_new_data(
         }
     }
 
-    // Fast path for tiny host-created metadata arrays (<= 256 B, e.g. dims/scale/offset/step):
-    // sub-allocate from the pre-registered 4 MiB shared Metal `TinyConstRing` (ZERO newBuffer/residency ioctls!).
+    // Fast path for host-created metadata arrays (tier 0 <= 256 B, tier 1 <= 4 KiB for B=64/128 QSA/DFlash2):
+    // sub-allocate from pre-registered shared Metal `ConstRing`s (ZERO newBuffer/residency ioctls!).
     const allow_tiny_ring = if (tls_session) |sess| (!sess.record_only and sess.arena == null and sess.epoch > 0) else true;
-    if (allow_tiny_ring and nb <= TINY_CONST_MAX_BYTES) {
+    if (allow_tiny_ring and nb <= MED_CONST_MAX_BYTES) {
         if (getRuntime()) |rt| {
-            const slot_opt = rt.tiny_ring.allocSlot(rt.completedEpochs(false)) orelse
-                rt.tiny_ring.allocSlot(rt.completedEpochs(true));
+            const use_med = (nb > TINY_CONST_MAX_BYTES);
+            const tier: u8 = if (use_med) 1 else 0;
+            const slot_opt = if (use_med)
+                (rt.med_ring.allocSlot(rt.completedEpochs(false)) orelse rt.med_ring.allocSlot(rt.completedEpochs(true)))
+            else
+                (rt.tiny_ring.allocSlot(rt.completedEpochs(false)) orelse rt.tiny_ring.allocSlot(rt.completedEpochs(true)));
             if (slot_opt) |slot| {
                 if (ext.Tensor.initContiguous(slot.mtl_buf, slot.byte_offset, slot.host_ptr, dims[0..nd], dt)) |tt| {
                     if (nb > 0) {
                         @memcpy(slot.host_ptr[0..nb], src_ptr.?[0..nb]);
                     }
                     const box = std.heap.c_allocator.create(ArrayBox) catch {
-                        rt.tiny_ring.releaseSlot(slot.slot_idx, ZERO_EPOCHS);
+                        if (use_med) rt.med_ring.releaseSlot(slot.slot_idx, ZERO_EPOCHS) else rt.tiny_ring.releaseSlot(slot.slot_idx, ZERO_EPOCHS);
                         return .{ .ctx = null };
                     };
                     box.* = .{
                         .tensor = tt,
-                        .storage = .{ .tiny_const = .{ .slot_idx = slot.slot_idx, .rt = rt } },
+                        .storage = .{ .tiny_const = .{ .slot_idx = slot.slot_idx, .tier = tier, .rt = rt } },
                     };
                     box.syncStridesU();
                     return arrFromBox(box);
                 } else |_| {
-                    rt.tiny_ring.releaseSlot(slot.slot_idx, ZERO_EPOCHS);
+                    if (use_med) rt.med_ring.releaseSlot(slot.slot_idx, ZERO_EPOCHS) else rt.tiny_ring.releaseSlot(slot.slot_idx, ZERO_EPOCHS);
                 }
             }
         } else |_| {}

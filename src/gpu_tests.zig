@@ -3197,3 +3197,97 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
     const prev2 = m.setStreamCbDispatches(prev0);
     try std.testing.expectEqual(prev0, prev2);
 }
+
+test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstRing roundtrip" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    if (ctx.dev.info.supportsNax()) {
+        var arena = try ctx.createArena(64 * 1024 * 1024);
+        defer arena.deinit();
+
+        // Verify 0-ULP bit-for-bit parity between BM=64 (WM=4) and BM=128 (WM=8) on aligned (M=256)
+        // and unaligned edge (M=133, M=193) shapes at N=10240 (tiles_n=160, triggers BM=128).
+        const N: u32 = 10240;
+        const K: u32 = 256;
+        const ng64: u32 = K / 64;
+        const k_words: u32 = K / 8;
+
+        const w_q = try arena.allocTensor(&.{ @intCast(N), @intCast(k_words) }, .uint32);
+        const scales = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
+        const biases = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
+
+        var rng: u64 = 0x22AA_9988_7766_5544;
+        for (w_q.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
+        for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.25));
+        for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+
+        defer qs.mlx_nax_qmm.setQmmBm128OverrideForTest(null);
+        for ([_]u32{ 256, 133, 193 }) |M| {
+            const x = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
+            const y64 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+            const y128 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+            for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            @memset(y64.hostSlice(u16).?, 0x1234);
+            @memset(y128.hostSlice(u16).?, 0x5678);
+            const sb = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset);
+            const scratch = try arena.allocTensor(&.{@intCast(@max(sb, 4096))}, .uint8);
+
+            qs.mlx_nax_qmm.setQmmBm128OverrideForTest(false);
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y64, M, N, K, scratch);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            qs.mlx_nax_qmm.setQmmBm128OverrideForTest(true);
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y128, M, N, K, scratch);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try std.testing.expectEqualSlices(u16, y64.hostSlice(u16).?, y128.hostSlice(u16).?);
+        }
+    }
+
+    // Verify TinyConstRing/MedConstRing/HostBox boundary payloads (256 B, 260 B, 4096 B, 4100 B)
+    // and >64 consecutive pinned MedConstRing slots (cursor advance past busy run).
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    for ([_]usize{ 64, 65, 1024, 1025 }) |n_elems| {
+        var host_buf: [1025]i32 = undefined;
+        for (host_buf[0..n_elems], 0..) |*v, i| v.* = @as(i32, @intCast(i)) * 3 - 512;
+        const arr = m.mlx_array_new_data(&host_buf, &[_]c_int{@intCast(n_elems)}, 1, .int32);
+        defer _ = m.mlx_array_free(arr);
+        var copy_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(copy_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&copy_arr, arr, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const got = m.mlx_array_data_int32(copy_arr).?;
+        for (host_buf[0..n_elems], 0..) |exp, i| {
+            try std.testing.expectEqual(exp, got[i]);
+        }
+    }
+    var pinned: [80]m.mlx_array = undefined;
+    var p_count: usize = 0;
+    defer for (pinned[0..p_count]) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    var med_payload: [128]i32 = undefined; // 512 B -> MedConstRing tier
+    for (&pinned, 0..) |*slot, k| {
+        for (&med_payload, 0..) |*v, i| v.* = @as(i32, @intCast(k * 1000 + i));
+        slot.* = m.mlx_array_new_data(&med_payload, &[_]c_int{128}, 1, .int32);
+        p_count += 1;
+    }
+    var last_copy = m.mlx_array_new();
+    defer _ = m.mlx_array_free(last_copy);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&last_copy, pinned[pinned.len - 1], gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const got_last = m.mlx_array_data_int32(last_copy).?;
+    for (0..128) |i| {
+        try std.testing.expectEqual(@as(i32, @intCast((pinned.len - 1) * 1000 + i)), got_last[i]);
+    }
+}

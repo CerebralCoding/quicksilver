@@ -1149,8 +1149,9 @@ QS_HIDDEN int qs_encoder_replay_batch(
     if (n_patches > 0u && patches == NULL) return -1;
 
     __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-    Class cls = object_getClass(e);
+    __unsafe_unretained Class cls = object_getClass(e);
     if (cls == Nil) return -1;
+    const void* cls_key = (__bridge const void*)cls;
 
     typedef void (*QsBarrierImp)(__unsafe_unretained id, SEL, MTLBarrierScope);
     typedef void (*QsSetPsoImp)(__unsafe_unretained id, SEL, __unsafe_unretained id);
@@ -1169,35 +1170,71 @@ QS_HIDDEN int qs_encoder_replay_batch(
     const SEL sel_disp_tg = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
     const SEL sel_disp_th = @selector(dispatchThreads:threadsPerThreadgroup:);
 
-    Method m_barrier = class_getInstanceMethod(cls, sel_barrier);
-    Method m_set_pso = class_getInstanceMethod(cls, sel_set_pso);
-    Method m_set_tgmem = class_getInstanceMethod(cls, sel_set_tgmem);
-    Method m_set_buf = class_getInstanceMethod(cls, sel_set_buf);
-    Method m_set_bufs = class_getInstanceMethod(cls, sel_set_bufs);
-    Method m_set_bytes = class_getInstanceMethod(cls, sel_set_bytes);
-    Method m_disp_tg = class_getInstanceMethod(cls, sel_disp_tg);
-    Method m_disp_th = class_getInstanceMethod(cls, sel_disp_th);
+    // Thread-local 1-entry IMP cache keyed on concrete encoder Class pointer (raw void*
+    // for strict -fobjc-arc struct compatibility; zero locks/atomics; avoids 16 Obj-C
+    // runtime method lookups per NativeGraph replay segment).
+    typedef struct {
+        const void* cls_key;
+        QsBarrierImp fn_barrier;
+        QsSetPsoImp fn_set_pso;
+        QsSetTgMemImp fn_set_tgmem;
+        QsSetBufImp fn_set_buf;
+        QsSetBufsImp fn_set_bufs;
+        QsSetBytesImp fn_set_bytes;
+        QsDispatchImp fn_disp_tg;
+        QsDispatchImp fn_disp_th;
+    } QsReplayImpCache;
+    static _Thread_local QsReplayImpCache tl_imp = {0};
 
-    if (m_barrier == NULL || m_set_pso == NULL || m_set_tgmem == NULL ||
-        m_set_buf == NULL || m_set_bufs == NULL || m_set_bytes == NULL ||
-        m_disp_tg == NULL || m_disp_th == NULL) {
-        return -1;
+    if (tl_imp.cls_key != cls_key) {
+        Method m_barrier = class_getInstanceMethod(cls, sel_barrier);
+        Method m_set_pso = class_getInstanceMethod(cls, sel_set_pso);
+        Method m_set_tgmem = class_getInstanceMethod(cls, sel_set_tgmem);
+        Method m_set_buf = class_getInstanceMethod(cls, sel_set_buf);
+        Method m_set_bufs = class_getInstanceMethod(cls, sel_set_bufs);
+        Method m_set_bytes = class_getInstanceMethod(cls, sel_set_bytes);
+        Method m_disp_tg = class_getInstanceMethod(cls, sel_disp_tg);
+        Method m_disp_th = class_getInstanceMethod(cls, sel_disp_th);
+
+        if (m_barrier == NULL || m_set_pso == NULL || m_set_tgmem == NULL ||
+            m_set_buf == NULL || m_set_bufs == NULL || m_set_bytes == NULL ||
+            m_disp_tg == NULL || m_disp_th == NULL) {
+            return -1;
+        }
+
+        const QsBarrierImp lb = (QsBarrierImp)method_getImplementation(m_barrier);
+        const QsSetPsoImp lp = (QsSetPsoImp)method_getImplementation(m_set_pso);
+        const QsSetTgMemImp lt = (QsSetTgMemImp)method_getImplementation(m_set_tgmem);
+        const QsSetBufImp lbuf = (QsSetBufImp)method_getImplementation(m_set_buf);
+        const QsSetBufsImp lbufs = (QsSetBufsImp)method_getImplementation(m_set_bufs);
+        const QsSetBytesImp lbytes = (QsSetBytesImp)method_getImplementation(m_set_bytes);
+        const QsDispatchImp ldtg = (QsDispatchImp)method_getImplementation(m_disp_tg);
+        const QsDispatchImp ldth = (QsDispatchImp)method_getImplementation(m_disp_th);
+
+        if (lb == NULL || lp == NULL || lt == NULL || lbuf == NULL ||
+            lbufs == NULL || lbytes == NULL || ldtg == NULL || ldth == NULL) {
+            return -1;
+        }
+
+        tl_imp.cls_key = cls_key;
+        tl_imp.fn_barrier = lb;
+        tl_imp.fn_set_pso = lp;
+        tl_imp.fn_set_tgmem = lt;
+        tl_imp.fn_set_buf = lbuf;
+        tl_imp.fn_set_bufs = lbufs;
+        tl_imp.fn_set_bytes = lbytes;
+        tl_imp.fn_disp_tg = ldtg;
+        tl_imp.fn_disp_th = ldth;
     }
 
-    const QsBarrierImp fn_barrier = (QsBarrierImp)method_getImplementation(m_barrier);
-    const QsSetPsoImp fn_set_pso = (QsSetPsoImp)method_getImplementation(m_set_pso);
-    const QsSetTgMemImp fn_set_tgmem = (QsSetTgMemImp)method_getImplementation(m_set_tgmem);
-    const QsSetBufImp fn_set_buf = (QsSetBufImp)method_getImplementation(m_set_buf);
-    const QsSetBufsImp fn_set_bufs = (QsSetBufsImp)method_getImplementation(m_set_bufs);
-    const QsSetBytesImp fn_set_bytes = (QsSetBytesImp)method_getImplementation(m_set_bytes);
-    const QsDispatchImp fn_disp_tg = (QsDispatchImp)method_getImplementation(m_disp_tg);
-    const QsDispatchImp fn_disp_th = (QsDispatchImp)method_getImplementation(m_disp_th);
-
-    if (fn_barrier == NULL || fn_set_pso == NULL || fn_set_tgmem == NULL ||
-        fn_set_buf == NULL || fn_set_bufs == NULL || fn_set_bytes == NULL ||
-        fn_disp_tg == NULL || fn_disp_th == NULL) {
-        return -1;
-    }
+    const QsBarrierImp fn_barrier = tl_imp.fn_barrier;
+    const QsSetPsoImp fn_set_pso = tl_imp.fn_set_pso;
+    const QsSetTgMemImp fn_set_tgmem = tl_imp.fn_set_tgmem;
+    const QsSetBufImp fn_set_buf = tl_imp.fn_set_buf;
+    const QsSetBufsImp fn_set_bufs = tl_imp.fn_set_bufs;
+    const QsSetBytesImp fn_set_bytes = tl_imp.fn_set_bytes;
+    const QsDispatchImp fn_disp_tg = tl_imp.fn_disp_tg;
+    const QsDispatchImp fn_disp_th = tl_imp.fn_disp_th;
 
     void* last_pso = NULL;
     __unsafe_unretained id run_bufs[31];

@@ -1945,16 +1945,27 @@ struct QuantizedBlockLoaderInt {
   }
 
   void store(threadgroup int8_t* dst, threadgroup T* sb) const thread {
-    dst += bi * dst_ld + bj * pack_factor;
-    uint q[8];
+    static_assert(n_words == 2 || n_words == 4, "Q4-G64 INT8 NAX loader expects 128 or 256 threads");
+    uint q[2 * n_words];
     QS_QMM_PRAGMA_UNROLL
-    for (short i = 0; i < 4; i++) {
+    for (short i = 0; i < n_words; i++) {
       const uint u = raw[i];
       q[2 * i]     = ((u & 0x0f0f0f0f) + 0x78787878) ^ 0x80808080;
       q[2 * i + 1] = (((u >> 4) & 0x0f0f0f0f) + 0x78787878) ^ 0x80808080;
     }
-    *(threadgroup uint4*)dst = uint4(q[0], q[2], q[4], q[6]);
-    *(threadgroup uint4*)(dst + 16) = uint4(q[1], q[3], q[5], q[7]);
+    if constexpr (n_words == 4) {
+      dst += bi * dst_ld + bj * pack_factor;
+      *(threadgroup uint4*)dst = uint4(q[0], q[2], q[4], q[6]);
+      *(threadgroup uint4*)(dst + 16) = uint4(q[1], q[3], q[5], q[7]);
+    } else {
+      // For WM=8 (256 threads, n_words=2): preserve exact 16-byte low/high nibble
+      // de-interleaving within each 32-element half-tile (`bj` in {0, 8, 16, 24}).
+      const short bj_blk = (bj / 16) * 32;
+      const short bj_half = bj % 16;
+      dst += bi * dst_ld + bj_blk + bj_half;
+      *(threadgroup uint2*)dst = uint2(q[0], q[2]);
+      *(threadgroup uint2*)(dst + 16) = uint2(q[1], q[3]);
+    }
 
     const short col = bj * pack_factor;
     if (col % GK == 0) {
@@ -2249,7 +2260,7 @@ template <int bits, int BM, bool aligned_N>
       w, scales, biases, x, y, Ws, p.K, p.N, p.M, p.K, tid, simd_gid, simd_lid);
 }
 
-template <bool SPLITK, typename OutT>
+template <bool SPLITK, typename OutT, int BM = 64, int WM = 4>
 [[kernel]] void qs_q4_g64_mlx_qmm_t_int_nax_kernel(
     const device uint32_t* w [[buffer(0)]],
     const device bfloat* scales [[buffer(1)]],
@@ -2263,10 +2274,8 @@ template <bool SPLITK, typename OutT>
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int group_size = 64;
   constexpr int bits = 4;
-  constexpr int BM = 64;
   constexpr int BK = 64;
   constexpr int BN = 64;
-  constexpr int WM = 4;
   constexpr int GS = 1;
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
@@ -2377,6 +2386,7 @@ QS_QMM_INSTANTIATE("qs_q2_g64_mlx_qmm_t_nax_tgp_bm32_aln1_bf16", qs_mlx_qmm_nax:
 QS_QMM_INSTANTIATE("qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln1_bf16", qs_mlx_qmm_nax::qs_mlx_qmm_t_nax_tgp_kernel, 2, 64, true)
 
 QS_QMM_INSTANTIATE("qs_q4_g64_mlx_qmm_t_int_nax_bf16", qs_mlx_qmm_nax::qs_q4_g64_mlx_qmm_t_int_nax_kernel, false, bfloat)
+QS_QMM_INSTANTIATE("qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16", qs_mlx_qmm_nax::qs_q4_g64_mlx_qmm_t_int_nax_kernel, false, bfloat, 128, 8)
 QS_QMM_INSTANTIATE("qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16", qs_mlx_qmm_nax::qs_q4_g64_mlx_qmm_t_int_nax_kernel, true, float)
 
 #endif // __METAL_VERSION__ >= 400
