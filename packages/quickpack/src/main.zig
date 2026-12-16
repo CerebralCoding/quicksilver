@@ -32,8 +32,8 @@ const USAGE =
     \\  qpk add <spec> [--name <n>] [--kind <k>] [--subdir <p>] [--version <range>] [--sha256 <hex>] [--build <cmd>] [--endpoint <ep>] [--no-install]
     \\                                           Add backend/weight/kernel/model/lib/asset & install
     \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
-    \\      backend:<metal|cuda|rdna4|hip>[@ref|^range]
-    \\                                           Quicksilver GPU engine backend extension (quickmetal/quickcuda/quickrdna4/quickhip)
+    \\      backend:<metal|cuda>[@ref|^range]
+    \\                                           Quicksilver GPU engine backend extension (quickmetal/quickcuda)
     \\      hf://org/model[//subdir][@rev]       Hugging Face repo (weights)
     \\      github:owner/repo[//subdir][@ref|^range]
     \\                                           GitHub repo, monorepo subdir & SemVer range/tag (kernels/libs/backends)
@@ -55,7 +55,7 @@ const USAGE =
     \\                                           Install dependencies with an external device recipe applied (alias for `qpk install --recipe <file>`)
     \\  qpk adapt <dir> [--name <n>] [--kind <k>] [--overlay <file>] [--write]
     \\                                           Inspect a non-Quicksilver repo (Cargo/CMake/Zig/Make/HF) & print/write its synthesized quickpack.yaml
-    \\  qpk resolve [dep] [--endpoint <metal|cuda|rdna4|hip|cpu>] [--device <dev>] [--recipe <file>...]
+    \\  qpk resolve [dep] [--endpoint <metal|cuda|cpu>] [--device <dev>] [--recipe <file>...]
     \\                                           Resolve per-endpoint module entrypoint (library, symbol, build)
     \\  qpk verify [--recipe <file>...] [--device <dev>]
     \\                                           Verify every installed file & locked patch in .quickpack/ against quickpack.lock
@@ -81,7 +81,7 @@ const USAGE =
 
 const INIT_ENTRYPOINTS_COMMENT =
     \\
-    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|rdna4|hip|cpu>]`):
+    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
     \\# entrypoints:
     \\#   default:
     \\#     library: zig-out/lib/libmyplugin.dylib
@@ -91,9 +91,6 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\#     library: zig-out/lib/libmyplugin.dylib
     \\#     symbol: qs_plugin_init_metal
     \\#     build: zig build -Doptimize=ReleaseFast
-    \\#   rdna4:
-    \\#     library: zig-out/lib/libmyplugin_rdna4.so
-    \\#     symbol: qs_plugin_init_rdna4
     \\
 ;
 
@@ -105,7 +102,7 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     defer allocator.free(text);
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk: generic 'backend:rdna' is not supported; use RDNA 4 specific 'backend:rdna4' (quickrdna4)\n", .{});
+            std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidVersion) {
@@ -232,7 +229,7 @@ fn cmdAdd(
     args: []const []const u8,
 ) !void {
     if (args.len == 0) {
-        std.debug.print("qpk add: missing package spec (e.g. backend:rdna4, hf://org/model@main, or github:owner/repo@v1)\n", .{});
+        std.debug.print("qpk add: missing package spec (e.g. backend:metal, hf://org/model@main, or github:owner/repo@v1)\n", .{});
         return error.InvalidArgs;
     }
     const spec_str = args[0];
@@ -292,7 +289,7 @@ fn cmdAdd(
 
     var dep = manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk add: generic 'backend:rdna' is not supported; use RDNA 4 specific 'backend:rdna4' (quickrdna4)\n", .{});
+            std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
         } else if (err == error.InvalidVersion) {

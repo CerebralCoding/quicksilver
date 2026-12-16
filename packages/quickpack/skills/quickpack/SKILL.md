@@ -4,7 +4,7 @@ description: >-
   Operate `qpk` (Quickpack) — the YAML-configured (`quickpack.yaml`) package
   manager, per-endpoint module resolver, script runner, backend extension
   installer, and runtime updater for the Quicksilver ecosystem (`quicksilver`,
-  `quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`, `quickquant`,
+  `quickmetal`, `quickcuda`, `quickquant`,
   `quickdraft`, `quickbatch`, `quickstream`) — with a mandatory PARANOID
   supply-chain security scan on EVERY downloaded package, weight shard, kernel
   plugin, build script, and binary before executing or loading anything.
@@ -21,7 +21,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | Command | Purpose |
 | --- | --- |
 | `qpk init [name]` | Initialize `quickpack.yaml` (with commented `entrypoints:` template) and `.quickpack/{backends,plugins,bin}/` |
-| `qpk add backend:<metal\|cuda\|rdna4\|hip>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`; generic `backend:rdna` is rejected) |
+| `qpk add backend:<metal\|cuda>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickmetal`, `quickcuda`; generic `backend:rdna` is rejected) |
 | `qpk add hf://<org>/<repo>[//subdir][@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
 | `qpk add github:<owner>/<repo>[//subdir][@ref\|^range] [--subdir <p>] [--version <r>]` | Add a GitHub kernel plugin, backend, or monorepo subdir (supports SemVer ranges & sparse-checkout) |
 | `qpk add git:https://<host>/<repo>.git[//subdir][@ref\|^range]` | Add a custom Git server package (also accepts `git+https://` / `git+ssh://`) |
@@ -30,7 +30,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk install [name\|spec...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/` (honoring pinned `quickpack.lock`, sparse-checkout + paranoid scan on subdirs), run audited build, and write deterministic YAML `quickpack.lock` |
 | `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
 | `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
-| `qpk resolve [dep] [--endpoint <metal\|cuda\|rdna4\|hip\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
+| `qpk resolve [dep] [--endpoint <metal\|cuda\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
 | `qpk scan [path]` | **MANDATORY**: Run the built-in paranoid static supply-chain scanner over `.quickpack/` or a target path |
 | `qpk verify` | Verify every file in `.quickpack/` against `quickpack.lock` SHA-256 digests |
 | `qpk run <script> [-- args...]` | Run a `scripts:` entry with `pre<script>`/`post<script>` hooks and `.quickpack` + endpoint env injected |
@@ -60,7 +60,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
   - Records `transitive: true` and `required_by: [...]` deterministically in `quickpack.lock` so `qpk list` / `qpk status` displays the dependency tree and `qpk verify` verifies every direct and transitive package bit-for-bit.
 - **Package Adapter Layer (`adapter:` / `endpoints:` / `qpk adapt`)**:
   - Pull in, adapt, build, and expose non-Quicksilver upstream repos (Cargo/Rust, CMake/C/C++/HIP/CUDA, Zig `build.zig`/`build.zig.zon`, Make, HuggingFace models, or raw C-ABI libs) without forking upstream repos.
-  - Supports inline `adapter:` maps (fields: `kind`, `language`, `build`, `library`, `symbol`, `shutdown_symbol`, `include`, `header`, `shim`, `env:`, `entrypoints:`, `extra_deps:`) or external recipe files (`adapter: adapters/foo.yaml`), plus `endpoints: [rdna4, hip]` filtering so platform-specific external deps are skipped cleanly on non-matching endpoints.
+  - Supports inline `adapter:` maps (fields: `kind`, `language`, `build`, `library`, `symbol`, `shutdown_symbol`, `include`, `header`, `shim`, `env:`, `entrypoints:`, `extra_deps:`) or external recipe files (`adapter: adapters/foo.yaml`), plus `endpoints: [cuda, hip]` filtering so platform-specific external deps are skipped cleanly on non-matching endpoints.
   - Synthesizes `.quickpack-adapted.yaml` (read automatically by `qpk resolve`, `qpk list`, `qpk run`, `qpk verify`, and transitive resolution) and records `adapter:` in `quickpack.lock`.
   - Use `qpk adapt <dir> [--write]` to inspect and emit a synthesized `quickpack.yaml` for any upstream repository.
   - Paranoid scanner (`qpk scan` & install gate) flags hostile Cargo `build.rs` (network/shell/env exfil), `CMakeLists.txt` (`file(DOWNLOAD)` / `execute_process` with curl/wget/sh), and `Makefile` (`curl`/`wget`/`bash -c`) BEFORE any adapter `build:` executes.
@@ -84,15 +84,9 @@ entrypoints:
     library: zig-out/lib/libturbonax_qs.dylib
     symbol: qs_plugin_init_metal
     build: zig build quicksilver-plugin -Doptimize=ReleaseFast
-  rdna4:
-    library: zig-out/lib/libturbonax_rdna4.so
-    symbol: qs_plugin_init_rdna4
   cuda:
     library: zig-out/lib/libturbonax_cuda.so
     symbol: qs_plugin_init_cuda
-  hip:
-    library: zig-out/lib/libturbonax_hip.so
-    symbol: qs_plugin_init_hip
   cpu:
     library: zig-out/lib/libturbonax_qs.dylib
     symbol: qs_plugin_init_cpu
@@ -100,7 +94,7 @@ entrypoints:
 
 Resolution order (`qpk resolve [dep] [--endpoint <ep>]` and `qpk run`):
 1. Active endpoint comes from `--endpoint`, else `QUICKSILVER_ENDPOINT`, else `QUICKSILVER_BACKEND`, else host default (`metal` on macOS, `cpu` otherwise).
-2. Hierarchical lookup: exact match (e.g. `rdna4-gfx1201`) -> prefix before first `-` (e.g. `rdna4`) -> `default`.
+2. Hierarchical lookup: exact match (e.g. `cuda-sm86`) -> prefix before first `-` (e.g. `cuda`) -> `default`.
 3. For dependencies, consumer-side `entrypoints:` / `endpoint_overrides:` takes precedence, falling back to `<store_path>/quickpack.yaml`.
 
 Environment variables automatically injected by `qpk run`:
@@ -173,7 +167,7 @@ Before running ANY `build` command, loading ANY `.dylib`/`.so`, or invoking `qpk
 ### Gate 5 — Check Plugin, Backend & Entrypoint ABI Boundaries
 - Verify `qpk resolve <dep> --endpoint <ep>` resolves ONLY a safe store-relative `library` path and expected C `symbol` / `shutdown_symbol` identifiers.
 - For Quicksilver kernel extensions (`kind: kernel`): verify the resolved init symbol (e.g. `qs_plugin_init*`) only registers expected ops via `host->register_op` and does not spawn background threads, touch the network, or open arbitrary files.
-- For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init` matches `QS_BACKEND_ABI_VERSION == 1` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`, `libhsa-runtime64` for `quickrdna4`, `libamdhip64` for `quickhip`).
+- For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init` matches `QS_BACKEND_ABI_VERSION == 1` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`).
 
 ### Gate 6 — Lockfile & Hash Integrity
 - After building audited packages, verify YAML `quickpack.lock` records exact 64-char SHA-256 hashes for every installed dependency, and run `qpk verify` before every production or benchmark run.
