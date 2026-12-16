@@ -447,6 +447,23 @@ pub fn writeSortedEntrypoints(
     }
 }
 
+/// Emits an unordered manifest string list in canonical byte order.
+fn writeSortedStringList(w: *std.Io.Writer, allocator: Allocator, items: []const []u8) !void {
+    const order = try allocator.alloc(usize, items.len);
+    defer allocator.free(order);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, order, items, struct {
+        fn lessThan(all: []const []u8, a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, all[a], all[b]);
+        }
+    }.lessThan);
+    for (order) |idx| {
+        try w.writeAll("      - ");
+        try yaml.writeYamlString(w, items[idx]);
+        try w.writeByte('\n');
+    }
+}
+
 // ── Manifest Schema ──────────────────────────────────────────────────────────
 
 pub const PatchRef = struct {
@@ -926,11 +943,7 @@ pub const Manifest = struct {
                 }
                 if (d.endpoints.items.len > 0) {
                     try w.writeAll("    endpoints:\n");
-                    for (d.endpoints.items) |ep| {
-                        try w.writeAll("      - ");
-                        try yaml.writeYamlString(w, ep);
-                        try w.writeByte('\n');
-                    }
+                    try writeSortedStringList(w, allocator, d.endpoints.items);
                 }
                 if (d.adapter_recipe) |rec| {
                     try w.writeAll("    adapter: ");
@@ -958,11 +971,7 @@ pub const Manifest = struct {
                 }
                 if (d.files.items.len > 0) {
                     try w.writeAll("    files:\n");
-                    for (d.files.items) |f| {
-                        try w.writeAll("      - ");
-                        try yaml.writeYamlString(w, f);
-                        try w.writeByte('\n');
-                    }
+                    try writeSortedStringList(w, allocator, d.files.items);
                 }
                 if (d.entrypoints.count() > 0) {
                     try w.writeAll("    entrypoints:\n");

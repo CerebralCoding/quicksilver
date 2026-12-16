@@ -94,7 +94,12 @@ pub fn preflight(
         defer lf.allocator.free(path);
         if (!std.mem.eql(u8, path, e.install_path)) return error.InvalidLockfile;
         for (e.patches.items) |patch| {
-            const actual = try fetcher.sha256File(lf.allocator, patch.path);
+            const actual = fetcher.sha256File(lf.allocator, patch.path) catch {
+                std.debug.print("qpk: unavailable patch {s} sha256={s} for ", .{ patch.path, patch.sha256 });
+                try report(lf, e, m.name);
+                std.debug.print("\n", .{});
+                return error.PatchMissing;
+            };
             if (!std.ascii.eqlIgnoreCase(&actual, patch.sha256)) return error.PatchDrift;
         }
         _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {

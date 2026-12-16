@@ -95,3 +95,140 @@ YAML
     grep '^version: 99$' quickpack.lock
 done
 cmp "$work/a/original" "$work/b/original"
+
+# Reordering deps, scripts, entrypoints, endpoints: and files: must produce
+# byte-identical locks, including the resolution fingerprint.
+mkdir "$work/order"
+for variant in first second; do
+    dir=$work/order/$variant
+    mkdir -p "$dir/upstream/files"
+    printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$dir/upstream/LICENSE"
+    echo demo > "$dir/upstream/data"
+    echo beta > "$dir/upstream/files/beta.txt"
+    echo alpha > "$dir/upstream/files/alpha.txt"
+    cd "$dir"
+    if [ "$variant" = first ]; then
+        cat > quickpack.yaml <<'YAML'
+package:
+  name: canonical
+  version: 0.1.0
+scripts:
+  zeta: "echo z"
+  alpha: "echo a"
+entrypoints:
+  zeta:
+    library: libdemo.dylib
+    symbol: init_zeta
+  alpha:
+    library: libdemo.dylib
+    symbol: init_alpha
+libs:
+  zeta:
+    source: path
+    path: upstream
+    endpoints:
+      - metal
+      - cpu
+  alpha:
+    source: path
+    path: upstream
+    files:
+      - files/beta.txt
+      - files/alpha.txt
+kernels:
+  selected:
+    source: path
+    path: upstream
+    endpoints: [metal, cpu]
+    entrypoints:
+      metal:
+        library: libsel.dylib
+        symbol: init_metal
+      default:
+        library: libsel.dylib
+        symbol: init_default
+YAML
+    else
+        cat > quickpack.yaml <<'YAML'
+package:
+  name: canonical
+  version: 0.1.0
+kernels:
+  selected:
+    source: path
+    path: upstream
+    endpoints: [cpu, metal]
+    entrypoints:
+      default:
+        library: libsel.dylib
+        symbol: init_default
+      metal:
+        library: libsel.dylib
+        symbol: init_metal
+libs:
+  alpha:
+    source: path
+    path: upstream
+    files: [files/alpha.txt, files/beta.txt]
+  zeta:
+    source: path
+    path: upstream
+    endpoints: [cpu, metal]
+scripts:
+  alpha: "echo a"
+  zeta: "echo z"
+entrypoints:
+  alpha:
+    library: libdemo.dylib
+    symbol: init_alpha
+  zeta:
+    library: libdemo.dylib
+    symbol: init_zeta
+YAML
+    fi
+    "$qpk" install
+done
+cmp "$work/order/first/quickpack.lock" "$work/order/second/quickpack.lock"
+
+# Relocating a relative-path workspace preserves lock bytes and inode under
+# frozen offline replay from the copied store.
+mkdir -p "$work/relocated/nested"
+cp -R "$work/order/first" "$work/relocated/nested/project"
+cd "$work/relocated/nested/project"
+ln quickpack.lock lock-inode
+"$qpk" install --frozen --offline
+test quickpack.lock -ef lock-inode
+cmp "$work/order/first/quickpack.lock" quickpack.lock
+"$qpk" verify
+
+# Removing a locked patch file reports its digest and chain instead of IoFailed.
+mkdir "$work/patched"
+cd "$work/patched"
+mkdir upstream
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+echo original > upstream/data
+echo replacement > replacement
+cat > quickpack.yaml <<'YAML'
+package:
+  name: patchapp
+libs:
+  patched:
+    source: path
+    path: upstream
+    patches:
+      - replace: data
+        path: replacement
+YAML
+"$qpk" install
+cp quickpack.lock original
+patch_sha=$(grep -A1 '^      - path: replacement$' original | sed -n 's/^        sha256: //p' | tr -d '"')
+test -n "$patch_sha"
+rm replacement
+reject "$qpk" install --offline --frozen
+grep -Eq "sha256=$patch_sha for patchapp -> patched$" log
+if grep -q IoFailed log; then
+    echo "missing patch reported generic IoFailed" >&2
+    exit 1
+fi
+cmp original quickpack.lock
+test "$(cat .quickpack/libs/patched/data)" = replacement
