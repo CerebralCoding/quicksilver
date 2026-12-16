@@ -71,19 +71,9 @@ jobs:
       - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
         run: |
           zig build qpk -Doptimize=ReleaseFast
-          ./zig-out/bin/qpk --version
-          bash scripts/test-qpk-patches.sh
-          bash scripts/test-qpk-graph.sh
-          bash scripts/test-adapters.sh
-          bash scripts/test-qpk-selection.sh
-          python3 scripts/test-qpk-sources.py
-          python3 packages/quickpack/src/gc_test.py "$PWD/zig-out/bin/qpk"
+          bash scripts/test-qpk-projects.sh
           bash scripts/check-qpk-recovery.sh
-          bash scripts/test-qpk-kernel-recipes.sh
-          bash scripts/test-qpk-device-profile.sh
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
-          bash packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
-          bash packages/quickpack/src/resolution_test.sh "$PWD/zig-out/bin/qpk"
           ./zig-out/bin/qpk skill print | head -n 5
           ./zig-out/bin/qpk scan src/
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)

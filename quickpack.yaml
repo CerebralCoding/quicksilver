@@ -92,11 +92,8 @@ backends:
     version: "^0.1.0"
     build: zig build quickhip -Doptimize=ReleaseFast
   quickmetal:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/backends/quickmetal
-    version: "^0.1.0"
-    build: zig build quickmetal -Doptimize=ReleaseFast
+    source: "backend:metal"
+    endpoints: [metal]
   quickrdna4:
     source: github
     repo: quicksilver-ai/quicksilver

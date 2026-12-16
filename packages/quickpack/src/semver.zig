@@ -806,6 +806,18 @@ pub fn selectBestTagSatisfyingAll(
     range_exprs: []const []const u8,
     scope_names: []const []const u8,
 ) SemverError!?TagMatch {
+    return selectSharedTag(allocator, ls_remote_stdout, range_exprs, scope_names, &.{});
+}
+
+/// Enforce all required ranges. Prefer releases that can satisfy more
+/// pending requesters, breaking ties by the usual SemVer and scope rules.
+pub fn selectSharedTag(
+    allocator: Allocator,
+    ls_remote_stdout: []const u8,
+    range_exprs: []const []const u8,
+    scope_names: []const []const u8,
+    peers: []const Range,
+) SemverError!?TagMatch {
     if (range_exprs.len == 0) return SemverError.InvalidRange;
     var ranges: std.ArrayListUnmanaged(Range) = .empty;
     defer {
@@ -851,6 +863,7 @@ pub fn selectBestTagSatisfyingAll(
     var best_sha: []const u8 = "";
     var best_ver: Version = .{ .major = 0, .minor = 0, .patch = 0 };
     var best_scoped = false;
+    var best_count: usize = 0;
 
     var it = tag_shas.iterator();
     while (it.next()) |kv| {
@@ -867,7 +880,12 @@ pub fn selectBestTagSatisfyingAll(
         }
         if (!satisfies_all) continue;
 
+        var count: usize = 0;
+        for (peers) |*peer| {
+            if (peer.matches(parsed.version)) count += 1;
+        }
         const better = if (best_tag == null) true else blk: {
+            if (count != best_count) break :blk count > best_count;
             const ord = Version.order(parsed.version, best_ver);
             if (ord == .gt) break :blk true;
             if (ord == .lt) break :blk false;
@@ -876,6 +894,7 @@ pub fn selectBestTagSatisfyingAll(
             break :blk std.mem.lessThan(u8, tag, best_tag.?);
         };
         if (better) {
+            best_count = count;
             best_tag = tag;
             best_sha = sha;
             best_ver = parsed.version;

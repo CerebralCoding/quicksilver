@@ -39,7 +39,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []co
             return;
         }
         for (e.required_by.items) |parent| {
-            const line = try std.fmt.allocPrint(a,"{s} -> {s}@{s}  {s}\n",.{parent,e.name,e.version orelse "unversioned",e.install_path});
+            const origin = if (e.source == .path) " [local snapshot]" else "";
+            const line = try std.fmt.allocPrint(a, "{s} -> {s}@{s}  {s}{s}\n", .{
+                parent, e.name, e.version orelse "unversioned", e.install_path, origin,
+            });
             defer a.free(line);
             try std.Io.File.stdout().writeStreamingAll(io,line);
             if (!tree) try pending.put(a,parent,{});
