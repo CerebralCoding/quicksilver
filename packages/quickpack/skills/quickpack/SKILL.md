@@ -27,7 +27,8 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk add git:https://<host>/<repo>.git[//subdir][@ref\|^range]` | Add a custom Git server package (also accepts `git+https://` / `git+ssh://`) |
 | `qpk add https://<host>/<file>[//subdir][#sha256=<hex>]` | Add a direct URL asset or archive/tarball subdir (always pin `#sha256=`) |
 | `qpk add path:<../local-pkg>[//subdir]` | Add a local package directory or monorepo subdir |
-| `qpk install [name\|spec...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/` (honoring pinned `quickpack.lock`, sparse-checkout + paranoid scan on subdirs), run audited build, and write deterministic YAML `quickpack.lock` |
+| `qpk approve <name> [--endpoint <ep>] [--recipe <path>]` | Review and record a local permit for that package's exact build inputs (stages inputs, runs no build) |
+| `qpk install [name\|spec...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/` (honoring pinned `quickpack.lock`, sparse-checkout + paranoid scan on subdirs), **deny builds by default** unless `--allow-builds` runs approved builds (`--no-build` skips), and write deterministic YAML `quickpack.lock` |
 | `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
 | `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
 | `qpk resolve [dep] [--endpoint <metal\|cuda\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
@@ -60,7 +61,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
   - Records `transitive: true` and `required_by: [...]` deterministically in `quickpack.lock` so `qpk list` / `qpk status` displays the dependency tree and `qpk verify` verifies every direct and transitive package bit-for-bit.
 - **Package Adapter Layer (`adapter:` / `endpoints:` / `qpk adapt`)**:
   - Pull in, adapt, build, and expose non-Quicksilver upstream repos (Cargo/Rust, CMake/C/C++/HIP/CUDA, Zig `build.zig`/`build.zig.zon`, Make, HuggingFace models, or raw C-ABI libs) without forking upstream repos.
-  - Supports inline `adapter:` maps (fields: `kind`, `language`, `build`, `library`, `symbol`, `shutdown_symbol`, `include`, `header`, `shim`, `env:`, `entrypoints:`, `extra_deps:`) or external recipe files (`adapter: adapters/foo.yaml`), plus `endpoints: [cuda, hip]` filtering so platform-specific external deps are skipped cleanly on non-matching endpoints.
+  - Supports inline `adapter:` maps (fields: `kind`, `language`, `build`, `library`, `symbol`, `shutdown_symbol`, `include`, `header`, `shim`, `env:`, `entrypoints:`, `extra_deps:`) or external recipe files (`adapter: recipes/adapters/mlx-serve-primitives.yaml`), plus `endpoints: [cuda, hip]` filtering so platform-specific external deps are skipped cleanly on non-matching endpoints.
   - Synthesizes `.quickpack-adapted.yaml` (read automatically by `qpk resolve`, `qpk list`, `qpk run`, `qpk verify`, and transitive resolution) and records `adapter:` in `quickpack.lock`.
   - Use `qpk adapt <dir> [--write]` to inspect and emit a synthesized `quickpack.yaml` for any upstream repository.
   - Paranoid scanner (`qpk scan` & install gate) flags hostile Cargo `build.rs` (network/shell/env exfil), `CMakeLists.txt` (`file(DOWNLOAD)` / `execute_process` with curl/wget/sh), and `Makefile` (`curl`/`wget`/`bash -c`) BEFORE any adapter `build:` executes.
@@ -111,14 +112,14 @@ Environment variables automatically injected by `qpk run`:
 
 ### External Device Recipes & Safe Dependency Patching
 
-Keep hardware-specific tuning, dependency overrides, and patches **outside** the repo's base `quickpack.yaml` using external recipe files (e.g. `recipes/m5-ultra-512gb.recipe.yaml`):
+Keep hardware-specific tuning, dependency overrides, and patches **outside** the repo's base `quickpack.yaml` using external recipe files (e.g. `recipes/m5-ultra-512.yaml`):
 
 ```sh
-qpk recipe inspect recipes/m5-ultra-512gb.recipe.yaml --device quickdevice.yaml
-qpk recipe apply recipes/m5-ultra-512gb.recipe.yaml --device quickdevice.yaml
-qpk install --recipe recipes/base.recipe.yaml --recipe recipes/m5-ultra-512gb.recipe.yaml --device quickdevice.yaml
-qpk run --recipe recipes/m5-ultra-512gb.recipe.yaml --device quickdevice.yaml bench
-qpk verify --recipe recipes/m5-ultra-512gb.recipe.yaml
+qpk recipe inspect recipes/m5-ultra-512.yaml --device quickdevice.yaml
+qpk recipe apply recipes/m5-ultra-512.yaml --device quickdevice.yaml
+qpk install --recipe recipes/m5-ultra-512.yaml --device quickdevice.yaml
+qpk run --recipe recipes/m5-ultra-512.yaml --device quickdevice.yaml bench
+qpk verify --recipe recipes/m5-ultra-512.yaml
 ```
 
 - **Device capability matching (`quickdevice.yaml`)**: `--device <path/to/quickdevice.yaml>` (or auto-loaded `./quickdevice.yaml` / `~/.quickdevice/device.yaml`, or `--device <name>`) evaluates recipe `target:` predicates: `device_id` / `chip` / `devices` (glob `*`), `vendor`, `arch`, `os`, `endpoint` / `endpoints` / `endpoints_any`, `gpu_family` (glob `*`), `min_vram_gb` (`min_memory_gib`), `max_vram_gb`, `min_gpu_cores`, `unified_memory`, `features` / `required_features`, and `tags` / `required_tags`. Non-matching recipes are skipped cleanly; ordered recipes (`QPK_RECIPES` + repeatable `--recipe`) merge deterministically (later wins) without modifying `quickpack.yaml`.
@@ -137,9 +138,10 @@ qpk verify --recipe recipes/m5-ultra-512gb.recipe.yaml
 An agent MUST NEVER blindly download, compile (`build: ...`), `dlopen`, or execute any third-party package, model weight, kernel plugin, or script. Follow ALL 7 gates in strict order:
 
 ### Gate 1 — Pin Before Fetching (Zero Floating Refs on Untrusted Sources)
-- **Pin exact commit SHAs** (`@<40-char-hex>`) or immutable tags, plus `#sha256=<64-hex>` wherever known.
+- **Pin exact commit SHAs** (`@<40-char-hex>`) or immutable tags, plus `#sha256=<64-hex>` wherever known (e.g. `qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc`).
 - Reject unpinned `@main` / `@HEAD` on third-party repos unless the user explicitly approves fetching HEAD for inspection first.
-- **Inspect `quickpack.yaml` BEFORE running `qpk install`**: check every `build:` command (both top-level dependency `build:` and every `entrypoints.<ep>.build:`) and `scripts:` entry for shell injection, piped downloads (`curl ... | sh`), or arbitrary code execution. If an untrusted dependency declares a `build` hook (or ships its own `quickpack.yaml` with `entrypoints.*.build`), **disable `build` first**, fetch source-only, complete Gates 2–5, and ONLY run `build` after the entire source tree is audited clean!
+- **Inspect `quickpack.yaml` BEFORE running `qpk install`**: check every `build:` command (both top-level dependency `build:` and every `entrypoints.<ep>.build:`) and `scripts:` entry for shell injection, piped downloads (`curl ... | sh`), or arbitrary code execution.
+- **Builds are denied by default**: `qpk install` and `qpk update` stage sources and skip all build commands unless `--allow-builds` is passed. Fetch source-only, complete Gates 2–5, then run `qpk approve <slot>` with the same `--endpoint`, `--device` and `--recipe` inputs to grant a local permit (it stages inputs and runs no build). Only then run `qpk install --allow-builds` with the same target and recipes. Direct and transitive packages each require their own permit; any change to the build command, source, patch, prepared files or `PATH` requires fresh approval. A recipe or downloaded lockfile cannot grant permission.
 
 ### Gate 2 — Run `qpk scan` Immediately After Download (Before Any Build or Load)
 ```sh
