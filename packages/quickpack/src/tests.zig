@@ -285,7 +285,9 @@ test "quickpack.manifest: shorthand specs (backend:rdna4 + reject generic backen
     try std.testing.expectEqual(manifest.SourceKind.github, d_metal.source);
     try std.testing.expectEqualStrings("quickmetal", d_metal.name);
     try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_metal.repo.?);
-    try std.testing.expectEqualStrings("zig build quickmetal -Doptimize=ReleaseFast", d_metal.build_cmd.?);
+    try std.testing.expect(std.mem.indexOf(u8, d_metal.build_cmd.?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", d_metal.resolveEntrypoint("metal").?.library);
+    try std.testing.expectEqualStrings("qs_backend_plugin_init", d_metal.resolveEntrypoint("metal").?.symbol);
 
     var d_rdna4 = try manifest.parseShorthandSpec(std.testing.allocator, "backend:rdna4", null, null);
     defer d_rdna4.deinit(std.testing.allocator);
