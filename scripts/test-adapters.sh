@@ -354,6 +354,40 @@ for mut_name, mutator in [
 PYTHON
 fi
 
+# An endpoint-filtered dependency that excludes the active endpoint fails with
+# its name, allowed endpoints and active endpoint, filtered and unfiltered.
+mkdir "$tmp/endpoint-mismatch"
+cd "$tmp/endpoint-mismatch"
+mkdir upstream
+printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+echo fixture > upstream/data
+cat > quickpack.yaml <<'YAML'
+package:
+  name: endpoint-fixture
+  version: 0.1.0
+  license: MIT
+libs:
+  rdna_only:
+    source: path
+    path: upstream
+    endpoints: [rdna4, hip]
+YAML
+check_unsupported() {
+  if "$qpk" install --endpoint metal "$@" >unsupported.log 2>&1; then
+    echo "Unsupported endpoint install succeeded: $*" >&2
+    exit 1
+  fi
+  grep -Fq 'rdna_only' unsupported.log
+  grep -Fq 'allowed endpoints: rdna4, hip' unsupported.log
+  grep -Fq "active endpoint 'metal'" unsupported.log
+  test ! -e .quickpack/libs/rdna_only
+}
+check_unsupported
+check_unsupported rdna_only
+test ! -e quickpack.lock
+"$qpk" install --endpoint rdna4 --no-build
+test -f .quickpack/libs/rdna_only/data
+
 
 # Only execute the reviewed, installed primitive when explicitly requested.
 if [[ ${RUN_METAL_GPU:-0} == 1 ]]; then

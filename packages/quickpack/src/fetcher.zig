@@ -46,6 +46,7 @@ pub const FetchError = error{
     CommandFailed,
     HashMismatch,
     UnsupportedArchive,
+    UnsupportedEndpoint,
     IoFailed,
     OutOfMemory,
 };
@@ -1490,6 +1491,20 @@ fn selected(filter: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+/// Print why `dep` cannot be installed for `active_endpoint`: its name, allowed endpoints, and active endpoint.
+pub fn reportUnsupportedEndpoint(dep: *const manifest.DepSpec, active_endpoint: []const u8) void {
+    std.debug.print("qpk: [{s}] {s} does not support active endpoint '{s}' (allowed endpoints: ", .{
+        dep.kind.sectionPrefix(),
+        dep.name,
+        active_endpoint,
+    });
+    for (dep.endpoints.items, 0..) |ep, i| {
+        if (i > 0) std.debug.print(", ", .{});
+        std.debug.print("{s}", .{ep});
+    }
+    std.debug.print(")\nqpk: choose an allowed endpoint with `--endpoint <name>` or remove this dependency\n", .{});
+}
+
 fn detachRoots(a: Allocator, lf: *manifest.Lockfile, project: []const u8, filter: []const []const u8) Allocator.Error!void {
     var keep: std.StringArrayHashMapUnmanaged(void) = .empty;
     defer keep.deinit(a);
@@ -1664,12 +1679,8 @@ const GraphResolver = struct {
     ) FetchError!void {
         if (!manifest.isSafeName(dep.name)) return FetchError.MissingSourceField;
         if (!dep.matchesEndpoint(self.active_endpoint)) {
-            std.debug.print("qpk: skipping [{s}] {s} (endpoints filter does not match '{s}')\n", .{
-                dep.kind.sectionPrefix(),
-                dep.name,
-                self.active_endpoint,
-            });
-            return;
+            reportUnsupportedEndpoint(dep, self.active_endpoint);
+            return FetchError.UnsupportedEndpoint;
         }
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;

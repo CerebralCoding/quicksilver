@@ -1397,7 +1397,7 @@ test "quickpack.adapter: ROCm/plasm inline adapter, endpoints filter, and YAML r
     );
 }
 
-test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_deps, endpoint skip, and lockfile round-trip" {
+test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_deps, endpoint mismatch, and lockfile round-trip" {
     const alloc = std.testing.allocator;
     const builtin = @import("builtin");
     const lib_ext = if (builtin.os.tag == .macos) ".dylib" else ".so";
@@ -1489,12 +1489,25 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
 
-    // Install on `metal` with `run_builds = false` (no external cargo/cmake required!).
-    const n_metal = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{}, "metal", .{
+    // An unfiltered install on `metal` rejects the rdna4/hip-only `cmake_math`.
+    const store_metal_reject = try std.fmt.allocPrint(alloc, "{s}/store_metal_reject", .{root});
+    defer alloc.free(store_metal_reject);
+    var lf_reject = manifest.Lockfile.init(alloc);
+    defer lf_reject.deinit();
+    try std.testing.expectError(
+        fetcher.FetchError.UnsupportedEndpoint,
+        fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf_reject, &.{}, "metal", .{
+            .store_root = store_metal_reject,
+            .run_builds = false,
+        }),
+    );
+
+    // Install the `metal` roots with `run_builds = false` (no external cargo/cmake required!).
+    const n_metal = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{ "rust_tok", "zig_ops", "rust_custom", "hf_weights" }, "metal", .{
         .store_root = store_metal,
         .run_builds = false,
     });
-    // `cmake_math` skipped on `metal`; 5 installed (`rust_tok`, `zig_ops`, `rust_custom`, `extra_helper`, `hf_weights`).
+    // Filtered to the compatible roots: 5 installed including transitive `extra_helper`; `cmake_math` is not.
     try std.testing.expectEqual(@as(usize, 5), n_metal);
     try std.testing.expect(lf.findEntry("cmake_math") == null);
 
