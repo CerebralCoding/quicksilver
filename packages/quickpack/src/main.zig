@@ -144,6 +144,7 @@ fn collectAndApplyRecipes(
 
     var applied = recipe.AppliedRecipes.init(allocator);
     errdefer applied.deinit();
+    try applied.applyProfile(probe.asProbe());
 
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
@@ -925,6 +926,7 @@ fn cmdRecipe(
     var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);
     defer probe.deinit(allocator);
     const matched = r.target.matches(probe.asProbe());
+    if (r.target.mismatchReason(probe.asProbe())) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
 
     std.debug.print("Recipe: {s}@{s} ({s})\n", .{ r.name, r.version, recipe_path });
     if (r.description) |desc| std.debug.print("Description: {s}\n", .{desc});
@@ -975,6 +977,9 @@ fn cmdRecipe(
         std.debug.print("Overrides ({d}):\n", .{r.overrides.items.len});
         for (r.overrides.items) |*ov| {
             std.debug.print("  [{s}] {s}", .{ ov.kind.sectionPrefix(), ov.name });
+            if (ov.source) |src| std.debug.print(" source={s}", .{src.asString()});
+            if (ov.repo) |repo| std.debug.print(" repo={s}", .{repo});
+            if (ov.path) |path| std.debug.print(" path={s}", .{path});
             if (ov.version) |v| std.debug.print(" version={s}", .{v});
             if (ov.rev) |rv| std.debug.print(" rev={s}", .{rv});
             if (ov.subdir) |sd| std.debug.print(" subdir={s}", .{sd});

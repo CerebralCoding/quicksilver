@@ -56,3 +56,21 @@ On eigen-mac512-1 both revisions above passed two clean workspaces with two inst
 | Metal | src/mlx, src/kernels | 246 | `2b8522b3119537482cc4644afc6e22448f931c8208e0163f0db78d33affa8dd8` |
 
 These are source packages. No upstream scripts, compiled plugins or GPU kernels were executed.
+
+## Override a kernel from another repository
+
+```yaml
+recipe:
+  name: alternate-attention
+target:
+  endpoint: metal
+overrides:
+  kernels:
+    attention:
+      source: github
+      repo: example/alternative-kernels
+      tag: v1.0.0
+      files: [src/attention]
+```
+
+Use your repository and a published tag. Choose one selector. `tag` resolves an exact Git tag, `rev` specifies a Git revision and `version` selects a SemVer range. Verify the planned repository with `qpk recipe inspect alternate.yaml --endpoint metal`. Run `qpk install --recipe alternate.yaml --endpoint metal` and inspect the commit in quickpack.lock. Repeat the same options for offline or frozen replay. Later matching recipes take precedence. The source manifest stays unchanged.

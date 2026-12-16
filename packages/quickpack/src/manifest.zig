@@ -195,6 +195,16 @@ fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
     return buf.toOwnedSlice(a);
 }
 
+/// Exact tags always use the tags namespace, even if a branch shares the name.
+pub fn exactTag(a: Allocator, fields: *const yaml.Map) !?[]u8 {
+    const value = fields.get("tag") orelse return null;
+    if (fields.get("rev") != null or fields.get("version") != null) return error.ConflictingRevision;
+    const tag = value.asString() orelse return error.InvalidVersion;
+    if (!isSafeSubdir(tag) or std.mem.indexOf(u8, tag, "..") != null or
+        std.mem.indexOfAny(u8, tag, " ~^?*[") != null) return error.InvalidVersion;
+    return try std.fmt.allocPrint(a, "refs/tags/{s}", .{tag});
+}
+
 fn localSpec(s: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, s, "path:")) return s[5..];
     if (std.mem.startsWith(u8, s, "file:///")) return s[7..];
@@ -1086,7 +1096,12 @@ fn parseDepFromMap(
             }
         }
     }
-    if (entries.getString("rev")) |s| try setOptDup(a, &dep.rev, s);
+    if (try exactTag(a, entries)) |tag| {
+        if (dep.rev) |prev| a.free(prev);
+        if (dep.version) |prev| a.free(prev);
+        dep.version = null;
+        dep.rev = tag;
+    } else if (entries.getString("rev")) |s| try setOptDup(a, &dep.rev, s);
     if (entries.getString("sha256")) |s| try setOptDup(a, &dep.sha256, s);
     if (entries.getString("build")) |s| try setOptDup(a, &dep.build_cmd, s);
     if (entries.get("endpoints")) |eps_val| {
