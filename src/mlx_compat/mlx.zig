@@ -274,11 +274,11 @@ pub fn check(ret: c_int) !void {
 
 // ── Auto-Pipelined Single-Queue Stream + 16-Entry Epoch Ring + TinyConstRing ─
 
-const DEFAULT_CB_DISPATCHES: u32 = 512;
-const DEFAULT_PREFILL_EARLY_KICK_DISPATCHES: u32 = 48;
-const DEFAULT_PREFILL_CB_DISPATCHES: u32 = 2048;
+const DEFAULT_CB_DISPATCHES: u32 = 48;
+const DEFAULT_PREFILL_EARLY_KICK_DISPATCHES: u32 = 3;
+const DEFAULT_PREFILL_CB_DISPATCHES: u32 = 12;
 // True prefill threshold (>= 4M elems, e.g. 2048 tokens * 2048 hidden) so decode/commit/draft
-// tensors (GDN state_out 524K elems, DFlash2 attn split partials 704K elems) keep 512-dispatch CBs.
+// tensors (GDN state_out 524K elems, DFlash2 attn split partials 704K elems) keep 48-dispatch CBs.
 const HEAVY_OP_ELEM_THRESHOLD: usize = 4 * 1024 * 1024;
 const DEFAULT_ASYNC_EVAL_MIN_DISPATCHES: u32 = 16;
 const DEFAULT_DIRECT_EARLY_KICK: u32 = 64;

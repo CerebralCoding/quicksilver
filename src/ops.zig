@@ -1631,13 +1631,106 @@ pub fn copyStrided(
     if (dst.elemCount() != total) return Error.InvalidShape;
     if (total == 0) return;
 
+    const last = src.ndim - 1;
+    const cols_i = src.shape[last];
+    const elem_bytes = src.dtype.byteSize();
+
+    // Dtype-agnostic 128-bit (uint4) vectorized fast path whenever innermost dimension is
+    // contiguous and row_bytes is a non-zero multiple of 16 (covers i8/u8 prequantized Q
+    // slices `[1, 16, S, 256]`, bf16/f16 K/V/QKV, and f32/i32 scales at full DRAM BW!).
+    if (src.strides[last] == 1 and cols_i > 0 and elem_bytes > 0) {
+        const cols_u: usize = @intCast(cols_i);
+        const row_bytes_opt = std.math.mul(usize, cols_u, elem_bytes) catch null;
+        if (row_bytes_opt) |row_bytes| {
+            if (row_bytes >= 16 and (row_bytes & 15) == 0) {
+                const cols_v16_opt = std.math.cast(u32, row_bytes >> 4);
+                const cols_v16_i32_opt = std.math.cast(i32, row_bytes >> 4);
+                if (cols_v16_opt != null and cols_v16_i32_opt != null) {
+                    const cols_v16 = cols_v16_opt.?;
+                    const rows: u32 = total / @as(u32, @intCast(cols_i));
+
+                    // Check if outer dimensions collapse to a single 2D row stride.
+                    var collapsible_2d = true;
+                    var row_stride_elems: i64 = @intCast(cols_i);
+                    var expected_stride: ?i64 = null;
+                    var d: usize = last;
+                    while (d > 0) {
+                        d -= 1;
+                        const dim = src.shape[d];
+                        if (dim <= 1) continue;
+                        if (expected_stride) |exp_s| {
+                            if (src.strides[d] != exp_s) {
+                                collapsible_2d = false;
+                                break;
+                            }
+                            expected_stride = std.math.mul(i64, exp_s, @as(i64, dim)) catch {
+                                collapsible_2d = false;
+                                break;
+                            };
+                        } else {
+                            row_stride_elems = src.strides[d];
+                            expected_stride = std.math.mul(i64, row_stride_elems, @as(i64, dim)) catch {
+                                collapsible_2d = false;
+                                break;
+                            };
+                        }
+                    }
+
+                    const eb_i64: i64 = @intCast(elem_bytes);
+                    const tg_x = @min(cols_v16, 256);
+                    const tg_y = @min(rows, 256 / tg_x);
+                    if (collapsible_2d) {
+                        if (std.math.mul(i64, row_stride_elems, eb_i64)) |row_stride_bytes| {
+                            const p2d: QsCopyStrided2dParams = .{
+                                .rows = rows,
+                                .cols_v4 = cols_v16,
+                                .src_row_stride = row_stride_bytes,
+                            };
+                            const pso2d = try getOpPso(dev, cache, "qs_copy_strided_2d_vec16");
+                            enc.setPipeline(pso2d);
+                            try enc.setTensorReadOnly(src, 0);
+                            try enc.setTensor(dst, 1);
+                            try enc.setValue(QsCopyStrided2dParams, &p2d, 2);
+                            try enc.dispatchThreads(.{ cols_v16, rows, 1 }, .{ tg_x, tg_y, 1 });
+                            return;
+                        } else |_| {}
+                    } else {
+                        var byte_strides: [8]i64 = @splat(0);
+                        var strides_ok = true;
+                        for (0..last) |si| {
+                            byte_strides[si] = std.math.mul(i64, src.strides[si], eb_i64) catch {
+                                strides_ok = false;
+                                break;
+                            };
+                        }
+                        if (strides_ok) {
+                            var shape_v16 = src.shape;
+                            shape_v16[last] = cols_v16_i32_opt.?;
+                            const pnd: QsStridedCopyParams = .{
+                                .total = rows,
+                                .ndim = src.ndim,
+                                .shape = shape_v16,
+                                .strides = byte_strides,
+                            };
+                            const psond = try getOpPso(dev, cache, "qs_copy_strided_nd_vec16");
+                            enc.setPipeline(psond);
+                            try enc.setTensorReadOnly(src, 0);
+                            try enc.setTensor(dst, 1);
+                            try enc.setValue(QsStridedCopyParams, &pnd, 2);
+                            try enc.dispatchThreads(.{ cols_v16, rows, 1 }, .{ tg_x, tg_y, 1 });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Vectorized bf16x4 / u16x4 fast path whenever innermost dimension is contiguous & a multiple of 4.
     const is_u16 = switch (src.dtype) {
         .bfloat16, .float16, .uint16, .int16 => true,
         else => false,
     };
-    const last = src.ndim - 1;
-    const cols_i = src.shape[last];
     if (is_u16 and src.strides[last] == 1 and cols_i >= 4 and (cols_i & 3) == 0) {
         const cols: u32 = @intCast(cols_i);
         const cols_v4: u32 = cols >> 2;
