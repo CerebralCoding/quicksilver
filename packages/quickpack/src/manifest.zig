@@ -664,6 +664,9 @@ pub const Manifest = struct {
         if (doc.root.isNull()) return m;
         const root_map = doc.asMap() orelse return error.InvalidManifest;
 
+        if (root_map.get("schema") != null and (root_map.getInt("schema") orelse 0) != 1)
+            return error.InvalidManifest;
+
         // `package:` section (or optional root-level `name`/`version`/`description`).
         const pkg_map = root_map.getMap("package") orelse root_map;
         if (pkg_map.getString("name")) |n| {
@@ -763,7 +766,7 @@ pub const Manifest = struct {
         errdefer aw.deinit();
         const w = &aw.writer;
 
-        try w.writeAll("package:\n  name: ");
+        try w.writeAll("schema: 1\npackage:\n  name: ");
         try yaml.writeYamlString(w, self.name);
         try w.writeAll("\n  version: ");
         try yaml.writeYamlString(w, self.version);
@@ -1420,9 +1423,55 @@ pub const LockEntry = struct {
     }
 };
 
+fn validDigest(value: []const u8) bool {
+    if (value.len != 64) return false;
+    for (value) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
 pub const Lockfile = struct {
     allocator: Allocator,
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,
+    resolution: ?[64]u8 = null,
+
+    // Frame each field so target and device boundaries cannot collide.
+    pub fn fingerprint(self: *const Lockfile, m: *const Manifest, endpoint: []const u8, device: ?[]const u8, builds: bool, recipes: [32]u8) ![64]u8 {
+        const a = self.allocator;
+        const project = try m.serialize(a);
+        defer a.free(project);
+        var graph = self.*;
+        graph.resolution = null;
+        const packages = try graph.serialize(a);
+        defer a.free(packages);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        for ([_][]const u8{ "qpk-resolution-v2", project, endpoint, device orelse "", if (builds) "build" else "no-build", &recipes, packages }) |field| {
+            var size: [8]u8 = undefined;
+            std.mem.writeInt(u64, &size, field.len, .little);
+            hash.update(&size);
+            hash.update(field);
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+
+    pub fn clearRequesters(self: *Lockfile) void {
+        for (self.entries.items) |*e| {
+            for (e.required_by.items) |name| self.allocator.free(name);
+            e.required_by.clearRetainingCapacity();
+        }
+    }
+
+    pub fn pruneUnvisited(self: *Lockfile) void {
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.entries.items[i].required_by.items.len == 0) {
+                var stale = self.entries.swapRemove(i);
+                stale.deinit(self.allocator);
+            }
+        }
+    }
 
     pub fn init(allocator: Allocator) Lockfile {
         return .{ .allocator = allocator };
@@ -1465,20 +1514,26 @@ pub const Lockfile = struct {
         var lf = Lockfile.init(allocator);
         errdefer lf.deinit();
 
-        if (doc.root.isNull()) return lf;
+
         const root_map = doc.asMap() orelse return error.InvalidLockfile;
-        const pkgs = root_map.getMap("packages") orelse return lf;
+        const version = root_map.getInt("version") orelse return error.InvalidLockfile;
+        if (version == 2) {
+            const value = root_map.getString("resolution") orelse return error.InvalidLockfile;
+            if (!validDigest(value)) return error.InvalidLockfile;
+            lf.resolution = value[0..64].*;
+        } else if (version != 1 or root_map.get("resolution") != null) return error.InvalidLockfile;
+        const pkgs = root_map.getMap("packages") orelse return error.InvalidLockfile;
 
         var it = pkgs.entries.iterator();
         while (it.next()) |kv| {
             const name = kv.key_ptr.*;
             if (!isSafeName(name)) return error.InvalidName;
             const tbl = kv.value_ptr.asMap() orelse return error.InvalidLockfile;
-            const kind = DepKind.fromString(tbl.getString("kind") orelse "asset") orelse .asset;
-            const source = SourceKind.fromString(tbl.getString("source") orelse "url") orelse .url;
+            const kind = DepKind.fromString(tbl.getString("kind") orelse return error.InvalidLockfile) orelse return error.InvalidLockfile;
+            const source = SourceKind.fromString(tbl.getString("source") orelse return error.InvalidLockfile) orelse return error.InvalidLockfile;
             const n_d = try allocator.dupe(u8, name);
             errdefer allocator.free(n_d);
-            const r_d = try allocator.dupe(u8, tbl.getString("resolved") orelse "");
+            const r_d = try allocator.dupe(u8, tbl.getString("resolved") orelse return error.InvalidLockfile);
             errdefer allocator.free(r_d);
 
             var sd_d: ?[]u8 = null;
@@ -1549,6 +1604,7 @@ pub const Lockfile = struct {
                         const pp = pm.getString("path") orelse return error.InvalidLockfile;
                         if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
                         const ps = pm.getString("sha256") orelse return error.InvalidLockfile;
+                        if (!validDigest(ps)) return error.InvalidLockfile;
                         const pp_d = try allocator.dupe(u8, pp);
                         errdefer allocator.free(pp_d);
                         const ps_d = try allocator.dupe(u8, ps);
@@ -1558,11 +1614,12 @@ pub const Lockfile = struct {
                 }
             }
 
-            const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse "");
+            const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse return error.InvalidLockfile);
             errdefer allocator.free(ip_d);
-            const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse "");
+            const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse return error.InvalidLockfile);
             errdefer allocator.free(s_d);
 
+            if (r_d.len == 0 or ip_d.len == 0 or !validDigest(s_d)) return error.InvalidLockfile;
             var transitive = false;
             if (tbl.get("transitive")) |tr_val| {
                 if (!tr_val.isNull()) {
@@ -1613,7 +1670,12 @@ pub const Lockfile = struct {
         errdefer aw.deinit();
         const w = &aw.writer;
 
-        try w.writeAll("# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 1\n");
+        try w.writeAll("# Auto-generated by quickpack (qpk). Do not edit manually.\n");
+        if (self.resolution) |digest| {
+            try w.print("version: 2\nresolution: \"{s}\"\n", .{&digest});
+        } else {
+            try w.writeAll("version: 1\n");
+        }
         if (self.entries.items.len == 0) {
             try w.writeAll("packages: {}\n");
             return aw.toOwnedSlice();
@@ -1727,3 +1789,35 @@ pub const Lockfile = struct {
         return license.generateNotices(allocator, io, project_name, project_version, inputs);
     }
 };
+
+test "Q1 rejects unsupported schemas and incomplete locks" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "", "version: 1\n", "version: 9\npackages: {}\n", "version: 1\npackages:\n  foo: {}\n" }) |bad| {
+        try std.testing.expectError(error.InvalidLockfile, Lockfile.parseFromYaml(a, bad));
+    }
+    try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(a, "schema: 9\n"));
+}
+
+test "Q1 migrate v1, bind target and build mode, canonical round trip" {
+    const a = std.testing.allocator;
+    var lf = try Lockfile.parseFromYaml(a, "version: 1\npackages: {}\n");
+    defer lf.deinit();
+    try std.testing.expect(lf.resolution == null);
+    var m = try Manifest.parseFromYaml(a, "package:\n  name: demo\n");
+    defer m.deinit();
+    const recipes: [32]u8 = @splat(0);
+    lf.resolution = try lf.fingerprint(&m, "metal", null, true, recipes);
+    const bytes = try lf.serialize(a);
+    defer a.free(bytes);
+    var parsed = try Lockfile.parseFromYaml(a, bytes);
+    defer parsed.deinit();
+    const again = try parsed.serialize(a);
+    defer a.free(again);
+    try std.testing.expectEqualStrings(bytes, again);
+    const same = try parsed.fingerprint(&m, "metal", null, true, recipes);
+    const other = try parsed.fingerprint(&m, "cpu", null, true, recipes);
+    const skipped = try parsed.fingerprint(&m, "metal", null, false, recipes);
+    try std.testing.expectEqualStrings(&parsed.resolution.?, &same);
+    try std.testing.expect(!std.mem.eql(u8, &same, &other));
+    try std.testing.expect(!std.mem.eql(u8, &same, &skipped));
+}

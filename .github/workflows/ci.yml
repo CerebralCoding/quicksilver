@@ -74,6 +74,8 @@ jobs:
           ./zig-out/bin/qpk --version
           bash scripts/test-qpk-patches.sh
           bash scripts/test-qpk-graph.sh
+          bash packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
+          bash packages/quickpack/src/resolution_test.sh "$PWD/zig-out/bin/qpk"
           ./zig-out/bin/qpk skill print | head -n 5
           ./zig-out/bin/qpk scan src/
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)

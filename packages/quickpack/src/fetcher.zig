@@ -59,7 +59,10 @@ pub const InstallOptions = struct {
     /// Additional SemVer range constraints (used for diamond intersection re-resolution on git sources).
     extra_version_ranges: []const []const u8 = &.{},
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
-    run_builds: bool = true,
+    run_builds: bool = false,
+    device: ?[]const u8 = null,
+    expected_fingerprint: ?[64]u8 = null,
+    recipe_digest: [32]u8 = @splat(0),
     /// Optional license compliance policy (`licenses:` / `license_policy:` from `quickpack.yaml`).
     license_policy: ?*const license.LicensePolicy = null,
     /// Optional extra environment variables from active external device recipes (`--recipe`).
@@ -480,6 +483,9 @@ pub fn extractArchiveSubdirInStaging(
     defer allocator.free(stage_dir);
     defer cwd.deleteTree(io, stage_dir) catch {};
 
+    // Validate the entire archive before any extraction. A link in another
+    // package may exist, but no member may write through it.
+    try validateArchive(allocator, io, archive_path, kind == .zip);
     switch (kind) {
         .tar_gz => try runCmd(io, &.{ "tar", "-xzf", archive_path, "-C", stage_dir }, .inherit),
         .tar_xz => try runCmd(io, &.{ "tar", "-xJf", archive_path, "-C", stage_dir }, .inherit),
@@ -1028,6 +1034,11 @@ pub fn installDepWithOptions(
         },
     }
 
+    const real_install = try realpathAlloc(allocator, install_rel);
+    defer allocator.free(real_install);
+    try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+    try runParanoidScan(allocator, install_rel, dep.name);
+
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
     // For direct `.url` downloads/archives, accept either the downloaded file/archive's raw SHA-256
     // or the extracted directory tree hash.
@@ -1181,6 +1192,7 @@ pub fn installDepWithOptions(
         }
     }
 
+    if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
     const ran_build = effective_build != null and options.run_builds;
     if (effective_build) |bcmd| {
@@ -1226,6 +1238,10 @@ pub fn installDepWithOptions(
         }
     }
 
+    if (ran_build or wrote_adapter_files) {
+        try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+        try runParanoidScan(allocator, install_rel, dep.name);
+    }
     // Auto-wire compiled `.dylib` / `.so` shared libraries:
     // - `kind: kernel`  -> `<store_root>/plugins/` (`QUICKSILVER_PLUGIN_PATH`)
     // - `kind: backend` -> `<store_root>/backends/` (`QUICKSILVER_BACKEND_PATH`)
@@ -1654,4 +1670,234 @@ fn wireSharedLibsIn(
         defer allocator.free(dst);
         try runCmd(io, &.{ "cp", "-f", "--", src, dst }, .inherit);
     }
+}
+
+fn validateArchive(a: Allocator, io: std.Io, path: []const u8, zip: bool) FetchError!void {
+    if (path.len == 0 or path[0] == '-') return error.PathEscape;
+    const names = try runCmdCapture(a, io, if (zip) &.{ "unzip", "-Z1", path } else &.{ "tar", "-tf", path });
+    defer a.free(names);
+    const listing = try runCmdCapture(a, io, if (zip) &.{ "unzip", "-Z", "-l", path } else &.{ "tar", "-tvf", path });
+    defer a.free(listing);
+    try validateMembers(a, names, listing, zip);
+}
+
+fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bool) FetchError!void {
+    var entries: std.StringArrayHashMapUnmanaged(u8) = .empty;
+    defer entries.deinit(a);
+    var lines = std.mem.tokenizeScalar(u8, listing, '\n');
+    var paths = std.mem.tokenizeScalar(u8, names, '\n');
+    while (lines.next()) |line| {
+        if (zip and (std.mem.startsWith(u8, line, "Archive:") or
+            std.mem.startsWith(u8, line, "Zip file size:") or std.ascii.isDigit(line[0]))) continue;
+        const kind = line[0];
+        if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) return error.PathEscape;
+        if (zip and kind == 'l') return error.PathEscape;
+        var name = paths.next() orelse return error.PathEscape;
+        while (std.mem.startsWith(u8, name, "./")) name = name[2..];
+        name = std.mem.trimEnd(u8, name, "/");
+        if (kind == 'd' and (name.len == 0 or std.mem.eql(u8, name, "."))) continue;
+        if (!manifest.isSafeRelPath(name) or entries.contains(name)) return error.PathEscape;
+        try entries.put(a, name, kind);
+    }
+    if (paths.next() != null or entries.count() == 0) return error.PathEscape;
+    var it = entries.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        for (key, 0..) |c, i| {
+            if (c == '/' and (entries.get(key[0..i]) orelse 'd') != 'd') return error.PathEscape;
+        }
+    }
+}
+
+test "Q3 archive rejects traversal, link descendants and duplicate paths" {
+    const a = std.testing.allocator;
+    try validateMembers(a, "./\n./pkg/file\n", "d root\n- file\n", false);
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "../out\n", "- file\n", false));
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "a/x\na\n", "- x\nl a\n", false));
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "x\n./x\n", "- x\n- x\n", false));
+    try std.testing.expect(!(InstallOptions{}).run_builds);
+}
+
+const activation = @import("activation.zig");
+const history = ".qpk-history";
+const pending = history ++ "/pending";
+const live = manifest.STORE_DIR;
+
+fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
+    return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
+}
+
+fn readSmall(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 * 1024 * 1024));
+}
+
+// The lock inside the directory is authoritative during publication. The
+// project lock is a regular file so it remains portable through source control.
+pub fn recover(a: Allocator, io: std.Io) !void {
+    const next = readSmall(a, io, pending) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer a.free(next);
+    const current = readSmall(a, io, live ++ "/.qpk-lock") catch |err| switch (err) {
+        error.FileNotFound => return std.Io.Dir.cwd().deleteFile(io, pending),
+        else => return err,
+    };
+    defer a.free(current);
+    if (std.mem.eql(u8, next, current)) {
+        try activation.move(pending, manifest.LOCK_FILE);
+    } else {
+        try std.Io.Dir.cwd().deleteFile(io, pending);
+    }
+}
+
+fn publish(io: std.Io, stage: [:0]const u8, lock: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (lock.len > 4 * 1024 * 1024) return error.LockTooLarge;
+    const draft = history ++ "/draft";
+    cwd.deleteFile(io, draft) catch |err| if (err != error.FileNotFound) return err;
+    defer cwd.deleteFile(io, draft) catch {};
+    try cwd.writeFile(io, .{ .sub_path = draft, .data = lock });
+    try activation.move(draft, pending);
+    activation.exchange(stage, live) catch |err| {
+        cwd.deleteFile(io, pending) catch {};
+        return err;
+    };
+    activation.move(pending, manifest.LOCK_FILE) catch |err| {
+        activation.exchange(stage, live) catch return error.RecoveryRequired;
+        cwd.deleteFile(io, pending) catch {};
+        return err;
+    };
+}
+
+fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
+    for (lf.entries.items) |e| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root, e.kind.storeSubdir(), e.name });
+        defer a.free(path);
+        if (!manifest.isSafeName(e.name)) return error.PathEscape;
+        const real = try realpathAlloc(a, path);
+        defer a.free(real);
+        try checkNoEscapingSymlinksRec(a, path, real, 0);
+        const digest = try sha256Path(a, path);
+        if (!std.ascii.eqlIgnoreCase(&digest, e.sha256)) return error.HashMismatch;
+    }
+}
+
+pub fn installTransactional(
+    allocator: Allocator,
+    io: std.Io,
+    m: *const manifest.Manifest,
+    lf: *manifest.Lockfile,
+    filter: []const []const u8,
+    endpoint: []const u8,
+    options: InstallOptions,
+) !usize {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const fd = try activation.acquire(".");
+    defer _ = std.c.close(fd);
+    try cwd.createDirPath(io, history);
+    try cwd.createDirPath(io, live);
+    if (lstatFileTypeZ(history) != std.c.S.IFDIR or lstatFileTypeZ(live) != std.c.S.IFDIR) return error.PathEscape;
+    try recover(a, io);
+    // The CLI reads pins before entering the project writer lock. Reject
+    // stale plans if another installer finished in that interval.
+    const old = readSmall(a, io, manifest.LOCK_FILE) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (old) |bytes| {
+        const disk = try manifest.Lockfile.parseFromYaml(a, bytes);
+        if (!std.mem.eql(u8, try disk.serialize(a), try lf.serialize(a))) return error.InstallConflict;
+    } else if (lf.entries.items.len != 0) return error.InstallConflict;
+    const slot = try activation.temporary(a, history);
+    const stage = try childPath(a, slot, "store");
+    var retain = false;
+    defer {
+        if (!retain) cwd.deleteTree(io, slot) catch {};
+    }
+
+    // Start from pristine sources on every full install, including local
+    // dependencies whose patches have already been applied in the live tree.
+    if (filter.len != 0) {
+        try runCmd(io, &.{ "cp", "-R", "-P", "--", live, stage }, .inherit);
+    } else {
+        lf.clearRequesters();
+        try cwd.createDirPath(io, stage);
+        if (lstatFileTypeZ(live ++ "/runtime") == std.c.S.IFLNK)
+            try runCmd(io, &.{ "cp", "-P", "--", live ++ "/runtime", stage }, .inherit);
+    }
+    var opts = options;
+    opts.store_root = stage;
+    const count = try installManifestDeps(allocator, io, m, lf, filter, endpoint, opts);
+    if (filter.len == 0) lf.pruneUnvisited();
+    try verifyGeneration(allocator, stage, lf);
+
+    // Attribute using physical paths, then serialize stable logical paths only.
+    for (lf.entries.items) |*e| {
+        const physical = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ stage, e.kind.storeSubdir(), e.name });
+        allocator.free(e.install_path);
+        e.install_path = physical;
+    }
+    const notices = try lf.generateNotices(a, io, m.name, m.version);
+    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), .data = notices });
+    for (lf.entries.items) |*e| {
+        const logical = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ live, e.kind.storeSubdir(), e.name });
+        allocator.free(e.install_path);
+        e.install_path = logical;
+    }
+    lf.resolution = if (filter.len == 0)
+        try lf.fingerprint(m, endpoint, options.device, options.run_builds, options.recipe_digest)
+    else
+        null;
+    if (options.expected_fingerprint) |expected| {
+        if (lf.resolution == null or !std.mem.eql(u8, &expected, &lf.resolution.?))
+            return error.FrozenResolutionMismatch;
+    }
+    const lock = try lf.serialize(a);
+    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, ".qpk-lock"), .data = lock });
+    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, ".qpk-previous"), .data = std.fs.path.basename(slot) });
+    if (old) |bytes| {
+        try cwd.writeFile(io, .{ .sub_path = try childPath(a, slot, "lock"), .data = bytes });
+        const hash = try sha256Path(allocator, live);
+        try cwd.writeFile(io, .{ .sub_path = try childPath(a, slot, "digest"), .data = &hash });
+    }
+    if (options.expected_fingerprint != null) {
+        // Frozen CI only publishes the verified store. Preserve the existing
+        // lock bytes, metadata and inode, even for a cold installation.
+        if (!std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
+        try activation.exchange(stage, live);
+        retain = true;
+        return count;
+    }
+    publish(io, stage, lock) catch |err| {
+        retain = err == error.RecoveryRequired;
+        return err;
+    };
+    retain = true;
+    return count;
+}
+
+pub fn rollback(allocator: Allocator, io: std.Io) !void {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const fd = try activation.acquire(".");
+    defer _ = std.c.close(fd);
+    try recover(a, io);
+    const id = try readSmall(a, io, live ++ "/.qpk-previous");
+    if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.PathEscape;
+    const slot = try childPath(a, history, id);
+    const stage = try childPath(a, slot, "store");
+    if (lstatFileTypeZ(history) != std.c.S.IFDIR or lstatFileTypeZ(slot.ptr) != std.c.S.IFDIR or
+        lstatFileTypeZ(stage.ptr) != std.c.S.IFDIR) return error.PathEscape;
+    const bytes = readSmall(a, io, try childPath(a, slot, "lock")) catch return error.NoPreviousInstallation;
+    const digest = try readSmall(a, io, try childPath(a, slot, "digest"));
+    const actual = try sha256Path(allocator, stage);
+    if (!std.mem.eql(u8, digest, &actual)) return error.HashMismatch;
+    const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
+    try verifyGeneration(allocator, stage, &lf);
+    try publish(io, stage, bytes);
 }

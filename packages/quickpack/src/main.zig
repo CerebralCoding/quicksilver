@@ -44,9 +44,9 @@ const USAGE =
     \\                                           Direct URL asset or archive subdir
     \\      path:../local-pkg[//subdir]          Local directory or monorepo subdir package
     \\  qpk remove <name>                        Remove dependency from quickpack.yaml
-    \\  qpk install | i [name|spec...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--no-build]
+    \\  qpk install | i [name|spec...] [--frozen] [--offline] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
     \\                                           Install dependencies into .quickpack/ (honoring quickpack.lock & recipes) & write quickpack.lock
-    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--no-build]
+    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
     \\                                           Re-resolve highest satisfying SemVer tags (or `qpk update quicksilver`) & refresh quickpack.lock
     \\  qpk recipe inspect <file> [--endpoint <ep>] [--device <dev>]
     \\                                           Inspect an external device recipe, its target predicates, overrides, patches & host match
@@ -69,8 +69,9 @@ const USAGE =
     \\                                           List configured entrypoints, dependencies (subdir + SemVer + recipe + locked state), and scripts
     \\  qpk run [--recipe <file>...] [--device <dev>] [--endpoint <ep>] <script> [-- args...]
     \\                                           Run a `scripts:` entry with .quickpack, endpoint & recipe env/settings injected
-    \\  qpk runtime <install|use|update|list|which> [ver] [--repo <url>]
+    \\  qpk runtime <install|use|update|list|which|rollback> [ver] [--repo <url>] [--allow-builds]
     \\                                           Manage Quicksilver runtime versions (like nvm/volta)
+    \\  qpk rollback                             Restore the previous project installation offline
     \\  qpk clean                                Remove .quickpack/ local store
     \\  qpk <script> [-- args...]                Shorthand for `qpk run <script>`
     \\
@@ -380,7 +381,11 @@ fn cmdInstallWithMode(
 ) anyerror!void {
     var explicit_ep: ?[]const u8 = null;
     var explicit_dev: ?[]const u8 = null;
+    const resolution = @import("resolution.zig");
+    var frozen = false;
+    var offline = false;
     var no_build = false;
+    var allow_builds = false;
     var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
     defer cli_recipes.deinit(allocator);
     var filter_names: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -411,12 +416,26 @@ fn cmdInstallWithMode(
             try cli_recipes.append(allocator, arg["--recipe=".len..]);
         } else if (std.mem.eql(u8, arg, "--no-build")) {
             no_build = true;
+        } else if (std.mem.eql(u8, arg, "--allow-builds")) {
+            allow_builds = true;
+        } else if (std.mem.eql(u8, arg, "--frozen")) {
+            frozen = true;
+        } else if (std.mem.eql(u8, arg, "--offline")) {
+            offline = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.InvalidArgs;
         } else if (!allow_update and manifest.looksLikeShorthandSpec(arg)) {
             try inline_specs.append(allocator, arg);
         } else {
             try filter_names.append(allocator, arg);
         }
     }
+
+    if (allow_builds and no_build) return error.InvalidArgs;
+    const locked_mode = frozen or offline;
+    if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
+    var lf = try resolution.load(allocator, io, locked_mode or allow_update);
+    defer lf.deinit();
 
     // Support `qpk install github:owner/repo//sub/dir@^0.2.0` (npm-style shorthand install).
     if (inline_specs.items.len > 0) {
@@ -428,6 +447,9 @@ fn cmdInstallWithMode(
             }
         }
         if (filter_names.items.len == 0) return;
+        const refreshed = try resolution.load(allocator, io, true);
+        lf.deinit();
+        lf = refreshed;
     }
 
     var m = try readManifest(allocator, io);
@@ -436,17 +458,23 @@ fn cmdInstallWithMode(
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
-    var lf = blk_lf: {
-        const prev = std.Io.Dir.cwd().readFileAlloc(io, manifest.LOCK_FILE, allocator, .limited(4 * 1024 * 1024)) catch null;
-        if (prev) |txt| {
-            defer allocator.free(txt);
-            break :blk_lf manifest.Lockfile.parseFromYaml(allocator, txt) catch manifest.Lockfile.init(allocator);
+    const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
+    var expected_fingerprint: ?[64]u8 = null;
+    if (locked_mode) {
+        const expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
+        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, expected, offline)) {
+            .warm => {
+                std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
+                return;
+            },
+            .stage => {
+                if (offline) return error.StoreMiss;
+                expected_fingerprint = expected;
+            },
         }
-        break :blk_lf manifest.Lockfile.init(allocator);
-    };
-    defer lf.deinit();
+    }
 
-    const installed = try fetcher.installManifestDeps(
+    const installed = try fetcher.installTransactional(
         allocator,
         io,
         &m,
@@ -455,12 +483,18 @@ fn cmdInstallWithMode(
         rc.probe.endpoint,
         .{
             .allow_update = allow_update,
-            .run_builds = !no_build,
+            .run_builds = allow_builds,
+            .device = rc.probe.device,
+            .recipe_digest = inputs,
+            .expected_fingerprint = expected_fingerprint,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
         },
     );
 
-    try writeLockfile(allocator, io, &lf);
+    if (frozen) {
+        std.debug.print("qpk: installed {d} packages matching the frozen lock\n", .{installed});
+        return;
+    }
     std.debug.print("qpk: done ({d} package(s) {s}, wrote {s})\n", .{
         installed,
         if (allow_update) "updated" else "installed",
@@ -1370,6 +1404,10 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         return;
     }
     const sub = args[0];
+    if (std.mem.eql(u8, sub, "rollback")) {
+        if (args.len != 2) return error.InvalidArgs;
+        return runtime_mod.rollbackVersion(allocator, io, args[1]);
+    }
     if (std.mem.eql(u8, sub, "which")) {
         const cur = try runtime_mod.activeRuntimeDir(allocator);
         defer allocator.free(cur);
@@ -1382,6 +1420,7 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         return;
     }
     if (std.mem.eql(u8, sub, "install") or std.mem.eql(u8, sub, "update")) {
+        var approved = false;
         var ver: []const u8 = "main";
         var repo: []const u8 = manifest.DEFAULT_QS_REPO;
         var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
@@ -1397,16 +1436,22 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
             if (std.mem.eql(u8, args[i], "--repo") and i + 1 < args.len) {
                 i += 1;
                 repo = args[i];
+            } else if (std.mem.eql(u8, args[i], "--allow-builds")) {
+                approved = true;
             } else {
                 ver = args[i];
             }
+        }
+        if (!approved) {
+            std.debug.print("Runtime compilation requires --allow-builds after source review.\n", .{});
+            return error.BuildApprovalRequired;
         }
         const installed_dir = try runtime_mod.installVersion(allocator, io, ver, repo);
         allocator.free(installed_dir);
         try runtime_mod.useVersion(allocator, io, ver);
         return;
     }
-    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected install|use|update|list|which)\n", .{sub});
+    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected install|use|update|list|which|rollback)\n", .{sub});
     return error.InvalidArgs;
 }
 
@@ -1446,6 +1491,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdAdd(gpa, io, init.environ_map, rest);
         return;
     }
+    if (std.mem.eql(u8, cmd, "rollback")) {
+        if (rest.len != 0) return error.InvalidArgs;
+        return fetcher.rollback(gpa, io);
+    }
     if (std.mem.eql(u8, cmd, "tree") or std.mem.eql(u8, cmd, "why") or std.mem.eql(u8, cmd, "path")) {
         return @import("graph.zig").run(gpa, io, cmd, rest);
     }
@@ -1468,7 +1517,8 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "update")) {
         if (rest.len > 0 and std.mem.eql(u8, rest[0], "quicksilver")) {
-            try cmdRuntime(gpa, io, &.{"update"});
+            if (rest.len != 2 or !std.mem.eql(u8, rest[1], "--allow-builds")) return error.BuildApprovalRequired;
+            try cmdRuntime(gpa, io, &.{"update", "--allow-builds"});
             return;
         }
         try cmdInstallWithMode(gpa, io, init.environ_map, rest, true);
@@ -1625,7 +1675,10 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "clean")) {
-        std.Io.Dir.cwd().deleteTree(io, manifest.STORE_DIR) catch {};
+        const fd = try @import("activation.zig").acquire(".");
+        defer _ = std.c.close(fd);
+        try fetcher.recover(gpa, io);
+        try std.Io.Dir.cwd().deleteTree(io, manifest.STORE_DIR);
         std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
         return;
     }
