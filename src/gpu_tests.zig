@@ -2790,3 +2790,84 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
         try std.testing.expectEqualSlices(u16, ref_u16[n_elems .. n_elems * 2], got_u16[n_elems .. n_elems * 2]);
     }
 }
+
+test "gpu: Wave 20 SlabPool purge-on-evict, pendingFreeBytes, committed-epoch backpressure, and residency commit" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer pool.deinit();
+
+    const MiB: usize = 1024 * 1024;
+    // Cap pool at 32 MiB so 3x 16 MiB slabs trigger eviction/pending_free + purgeBuffer cleanly.
+    _ = pool.setCacheLimit(32 * MiB);
+
+    const WaitTracker = struct {
+        ev: qs.Event,
+        submitted: std.atomic.Value(u64) = .init(0),
+        waits: usize = 0,
+
+        fn onWait(raw: *anyopaque, target_epochs: qs.pool.EpochVec) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.waits += 1;
+            if (target_epochs[0] > 0) {
+                self.ev.signalCpu(target_epochs[0]);
+            }
+        }
+    };
+
+    var tracker = WaitTracker{ .ev = pool.event };
+    pool.registerStreamSubmittedEpoch(0, &tracker.submitted);
+    pool.setBackpressureWaiter(&tracker, &WaitTracker.onWait);
+    defer {
+        pool.setBackpressureWaiter(null, null);
+        pool.registerStreamSubmittedEpoch(0, null);
+    }
+
+    // Acquire three 16 MiB slabs and retire them with committed GPU epochs (1, 2, 3).
+    const s1 = try pool.acquireForGpu(16 * MiB);
+    const s2 = try pool.acquireForGpu(16 * MiB);
+    const s3 = try pool.acquireForGpu(16 * MiB);
+    tracker.submitted.store(3, .release);
+
+    pool.release(s1, 1); // enters bucket (live=16 MiB)
+    pool.release(s2, 2); // enters bucket (live=32 MiB)
+    pool.release(s3, 3); // exceeds 32 MiB while in-flight -> enters pending_free (16 MiB)
+    try std.testing.expectEqual(@as(usize, 32 * MiB), pool.pooledBytes());
+    try std.testing.expectEqual(@as(usize, 16 * MiB), pool.pendingFreeBytes());
+
+    // Acquiring a different 24 MiB class (>= 16 MiB miss) triggers committed-epoch backpressure,
+    // advancing epoch 3 -> reaping pending_free (purgeBuffer + deinit) & evicting completed buckets.
+    const s4 = try pool.acquireForGpu(24 * MiB);
+    defer pool.release(s4, 0);
+    try std.testing.expect(tracker.waits >= 1);
+    try std.testing.expectEqual(@as(usize, 0), pool.pendingFreeBytes());
+    try std.testing.expect(pool.pooledBytes() <= 8 * MiB);
+
+    // Verify `topUpSpecs` sums colliding same-class specs minus initial existing slabs.
+    var topup = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer topup.deinit();
+    _ = topup.warmSpecs(&.{.{ .bytes = 1 * MiB, .count = 1 }}, 8 * MiB);
+    // Both 900 KiB and 1 MiB round to the 1 MiB class; total target = 2 + 3 = 5, existing = 1 -> need 4.
+    const st = topup.topUpSpecs(&.{
+        .{ .bytes = 900 * 1024, .count = 2 },
+        .{ .bytes = 1 * MiB, .count = 3 },
+    }, 8 * MiB);
+    try std.testing.expectEqual(@as(usize, 4), st.slabs);
+    try std.testing.expectEqual(@as(usize, 4 * MiB), st.bytes);
+    try std.testing.expectEqual(@as(usize, 5 * MiB), topup.pooledBytes());
+
+    // Public residency helpers (`makeArrayResident` + `commitResidency` + C-ABI `qs_mlx_commit_residency`)
+    // must be safe on null, empty, and real arrays.
+    const m = qs.mlx;
+    m.makeArrayResident(.{ .ctx = null });
+    var arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr);
+    m.makeArrayResident(arr); // empty ArrayBox
+    const sh = [_]c_int{ 64 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&arr, &sh, 1, .bfloat16, m.gpuStream()));
+    m.makeArrayResident(arr);
+    m.commitResidency();
+    m.qs_mlx_commit_residency();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(m.gpuStream()));
+}

@@ -18,17 +18,23 @@ const buffer = @import("buffer.zig");
 const metal = @import("backend/metal.zig");
 
 pub const MIN_CLASS_SHIFT: u6 = 12; // 4 KiB
-pub const MAX_CLASS_SHIFT: u6 = 30; // 1 GiB (covers S=18K 512 MiB prefill transients!)
+pub const MAX_CLASS_SHIFT: u6 = 30; // 1 GiB (covers S=18K..1M QSA/prefill slabs; >1 GiB exact unpooled)
 pub const MIN_CLASS_BYTES: usize = @as(usize, 1) << MIN_CLASS_SHIFT;
 pub const MAX_POOLED_BYTES: usize = @as(usize, 1) << MAX_CLASS_SHIFT;
 pub const RESIDENCY_MAX_BYTES: usize = 768 * 1024 * 1024; // 768 MiB (keeps 18K prefill slabs resident)
 pub const HAZARD_FRESH_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap for barrier-avoidance fresh alloc
 pub const CROSS_STREAM_FRESH_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for cross-stream fresh alloc; huge slabs reuse with GPU event fence
 pub const HAZARD_FRESH_MAX_BUCKET_LEN: usize = 8; // max pooled slabs/class before oldest-FIFO fallback
-pub const DEFAULT_MAX_POOL_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB
+pub const DEFAULT_MAX_POOL_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB (preserves 512K/1M prefill/decode slab reuse; evicted slabs purge immediately)
+pub const UNPOOLED_TRIM_FLOOR_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GiB hot transient floor preserved when trimming for >1 GiB allocs
+pub const BACKPRESSURE_MIN_ALLOC_BYTES: usize = 16 * 1024 * 1024; // Only apply GPU backpressure on >=16 MiB misses
+pub const BACKPRESSURE_MIN_RECLAIM_BYTES: usize = 1024 * 1024; // Prefer waiting on >=1 MiB reclaimable slabs first
+pub const MAX_BACKPRESSURE_WAITS: usize = 8; // Upper bound on backpressure waits per miss
 pub const DEFAULT_WARM_POOL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB default startup warmbuffer budget
 pub const WARM_PAGE_STRIDE: usize = 16 * 1024; // 16 KiB Apple Silicon VM page stride
 pub const UNPOOLED_CLASS: u8 = 0xFF;
+
+pub const BackpressureWaitFn = *const fn (ctx: *anyopaque, target_epochs: EpochVec) void;
 
 const WarmSpecImpl = struct {
     bytes: usize,
@@ -57,7 +63,8 @@ pub const MAX_STREAMS: usize = 4;
 pub const EpochVec = [MAX_STREAMS]u64;
 pub const ZERO_EPOCHS: EpochVec = @splat(0);
 
-/// 17 powers of two (4 KiB .. 256 MiB) + 16 half-steps (6 KiB .. 192 MiB) = 33 classes.
+/// 19 powers of two (4 KiB .. 1 GiB) + 18 half-steps (6 KiB .. 768 MiB) = 37 classes.
+/// Low-fragmentation half-step ladder maximizes FIFO GPU-timeline reuse across async prefill chunks.
 pub const NUM_CLASSES: usize = (@as(usize, MAX_CLASS_SHIFT - MIN_CLASS_SHIFT) * 2) + 1;
 
 pub const CLASS_SIZES: [NUM_CLASSES]usize = blk: {
@@ -76,7 +83,7 @@ pub const CLASS_SIZES: [NUM_CLASSES]usize = blk: {
 };
 
 /// Map a requested byte count to its smallest fitting slab class index (`0..NUM_CLASSES-1`),
-/// or `null` if `min_bytes > MAX_POOLED_BYTES` (bypasses pooling).
+/// or `null` if `min_bytes > MAX_POOLED_BYTES` (bypasses pooling with exact allocation).
 pub fn sizeClassFor(min_bytes: usize) ?u8 {
     if (min_bytes > MAX_POOLED_BYTES) return null;
     if (min_bytes <= MIN_CLASS_BYTES) return 0;
@@ -187,6 +194,9 @@ pub const SlabPool = struct {
     queue: device.Stream,
     event: device.Event,
     stream_events: [MAX_STREAMS]?device.Event = @splat(null),
+    stream_submitted_epochs: [MAX_STREAMS]?*const std.atomic.Value(u64) = @splat(null),
+    backpressure_wait_fn: ?BackpressureWaitFn = null,
+    backpressure_wait_ctx: ?*anyopaque = null,
     has_secondary_streams: bool = false,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     next_epoch: u64 = 0,
@@ -194,6 +204,8 @@ pub const SlabPool = struct {
     reap_probe_counter: u32 = 0,
     max_pool_bytes: usize = DEFAULT_MAX_POOL_BYTES,
     live_pooled_bytes: usize = 0,
+    pending_free_bytes: usize = 0,
+    backpressure_wait_count: u64 = 0,
     lru_counter: u64 = 0,
     buckets: [NUM_CLASSES]std.ArrayListUnmanaged(BucketEntry) = @splat(.empty),
     pending_free: std.ArrayListUnmanaged(PendingFree) = .empty,
@@ -235,19 +247,50 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.stream_events[stream_id] = null;
+        self.stream_submitted_epochs[stream_id] = null;
         self.cached_completed[stream_id] = std.math.maxInt(u64);
+    }
+
+    /// Register an atomic submitted-epoch pointer for `stream_id` (`0..MAX_STREAMS-1`) so GPU
+    /// memory backpressure only ever waits on command buffers already committed to Metal.
+    pub fn registerStreamSubmittedEpoch(self: *SlabPool, stream_id: u8, ptr: ?*const std.atomic.Value(u64)) void {
+        if (stream_id >= MAX_STREAMS) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.stream_submitted_epochs[stream_id] = ptr;
+    }
+
+    /// Install (or clear with `null, null`) the unlocked GPU-epoch wait callback used for
+    /// long-context / high-concurrency memory backpressure when in-flight reclaimable bytes
+    /// exceed `max_pool_bytes`.
+    pub fn setBackpressureWaiter(self: *SlabPool, ctx: ?*anyopaque, wait_fn: ?BackpressureWaitFn) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.backpressure_wait_ctx = ctx;
+        self.backpressure_wait_fn = wait_fn;
     }
 
     pub fn deinit(self: *SlabPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
+        const completed = self.refreshCompletedLocked();
+        var batch: [64]buffer.Buffer = undefined;
+        var purge_ok: [64]bool = undefined;
+        var batch_len: usize = 0;
         var evicted_residency = false;
+
         for (&self.buckets) |*bucket| {
             for (bucket.items) |*ent| {
                 if (self.shouldRegisterResidency(ent.buf.len)) {
                     metal.evictBufferResident(self.queue.raw, ent.buf.raw);
                     evicted_residency = true;
                 }
-                ent.buf.deinit();
+                batch[batch_len] = ent.buf;
+                purge_ok[batch_len] = (self.dev.info.backend == .metal) and allCompleted(ent.retired_epochs, completed);
+                batch_len += 1;
+                if (batch_len == batch.len) {
+                    self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+                    batch_len = 0;
+                }
             }
             bucket.deinit(self.allocator);
         }
@@ -256,13 +299,20 @@ pub const SlabPool = struct {
                 metal.evictBufferResident(self.queue.raw, pf.buf.raw);
                 evicted_residency = true;
             }
-            pf.buf.deinit();
+            batch[batch_len] = pf.buf;
+            purge_ok[batch_len] = (self.dev.info.backend == .metal) and allCompleted(pf.retired_epochs, completed);
+            batch_len += 1;
+            if (batch_len == batch.len) {
+                self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+                batch_len = 0;
+            }
+        }
+        if (batch_len > 0 or evicted_residency) {
+            self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
         }
         self.pending_free.deinit(self.allocator);
         self.live_pooled_bytes = 0;
-        if (evicted_residency) {
-            metal.commitResidency(self.queue.raw);
-        }
+        self.pending_free_bytes = 0;
         self.event.deinit();
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
@@ -372,7 +422,9 @@ pub const SlabPool = struct {
         self.reapCompletedLocked(completed.*);
         if (self.pending_free.items.len == 0) return;
 
-        var should_refresh = force_refresh or self.pending_free.items.len >= 8;
+        var should_refresh = force_refresh or
+            self.pending_free.items.len >= 8 or
+            self.pending_free_bytes >= 256 * 1024 * 1024;
         if (!should_refresh) {
             const probe = self.reap_probe_counter;
             self.reap_probe_counter +%= 1;
@@ -565,20 +617,121 @@ pub const SlabPool = struct {
                 self.reapPendingLazyLocked(&refreshed, &completed, true);
             }
 
-            // Cache miss: trim idle completed entries if adding this class would exceed max_pool_bytes.
-            if (class_opt) |cidx| {
-                const alloc_size = CLASS_SIZES[cidx];
-                const target = if (self.max_pool_bytes >= alloc_size)
-                    self.max_pool_bytes - alloc_size
-                else
-                    self.max_pool_bytes;
-                if (self.live_pooled_bytes > target) {
-                    self.evictToLimitLocked(target, completed);
-                    if (self.live_pooled_bytes > target and !refreshed) {
+            // Cache miss: trim idle completed entries if adding this class would exceed max_pool_bytes,
+            // or for huge unpooled (>1 GiB) KV allocations trim idle slabs above the 4 GiB hot floor.
+            var target: usize = if (class_opt) |cidx| blk_t: {
+                const alloc_size_t = CLASS_SIZES[cidx];
+                break :blk_t self.max_pool_bytes -| alloc_size_t;
+            } else @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
+
+            const evict_target0 = target -| self.pending_free_bytes;
+            if (self.live_pooled_bytes > evict_target0) {
+                self.evictToLimitLocked(evict_target0, completed);
+                if (self.live_pooled_bytes > (target -| self.pending_free_bytes) and !refreshed) {
+                    completed = self.refreshCompletedLocked();
+                    refreshed = true;
+                    if (self.pending_free.items.len > 0) {
+                        self.reapCompletedLocked(completed);
+                    }
+                    self.evictToLimitLocked(target -| self.pending_free_bytes, completed);
+                }
+            }
+
+            // Deadlock-free GPU backpressure for large (>=16 MiB) misses during async prefill /
+            // high-concurrency bursts: when reclaimable in-flight bytes (`live_pooled + pending_free`)
+            // still exceed `target`, wait ONLY on the oldest ALREADY-COMMITTED GPU epoch so dead
+            // KV-growth and QSA buffers are freed while newer chunks continue executing on the GPU.
+            const miss_bytes = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
+            if (miss_bytes >= BACKPRESSURE_MIN_ALLOC_BYTES and
+                self.backpressure_wait_fn != null and
+                self.backpressure_wait_ctx != null)
+            {
+                var waits: usize = 0;
+                while (waits < MAX_BACKPRESSURE_WAITS and
+                    (self.live_pooled_bytes +| self.pending_free_bytes) > target) : (waits += 1)
+                {
+                    if (!refreshed) {
                         completed = self.refreshCompletedLocked();
                         refreshed = true;
-                        self.evictToLimitLocked(target, completed);
+                        if (self.pending_free.items.len > 0) {
+                            self.reapCompletedLocked(completed);
+                        }
+                        const et = target -| self.pending_free_bytes;
+                        if (self.live_pooled_bytes > et) {
+                            self.evictToLimitLocked(et, completed);
+                        }
+                        if ((self.live_pooled_bytes +| self.pending_free_bytes) <= target) break;
                     }
+                    const submitted = self.snapshotSubmittedEpochsLocked();
+                    const wait_eps = self.findOldestCommittedReclaimEpochLocked(completed, submitted, target -| self.pending_free_bytes) orelse break;
+                    const wfn = self.backpressure_wait_fn orelse break;
+                    const wctx = self.backpressure_wait_ctx orelse break;
+                    const prev_completed = completed;
+
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                    wfn(wctx, wait_eps);
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+
+                    // Recompute target under lock in case `setCacheLimit` changed concurrently.
+                    target = if (class_opt) |cidx|
+                        self.max_pool_bytes -| CLASS_SIZES[cidx]
+                    else
+                        @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
+
+                    completed = self.refreshCompletedLocked();
+                    refreshed = true;
+                    const advanced = epochsAdvanced(prev_completed, completed);
+                    if (advanced) {
+                        self.backpressure_wait_count += 1;
+                    }
+                    if (self.pending_free.items.len > 0) {
+                        self.reapCompletedLocked(completed);
+                    }
+                    // Re-check `self.buckets[cidx]` before evicting so any newly-completed or
+                    // concurrently-released slab in our own class is reused instead of destroyed.
+                    if (class_opt) |cidx| {
+                        const bucket = &self.buckets[cidx];
+                        if (bucket.items.len > 0) {
+                            if (!same_serial_gpu_only) {
+                                var j: usize = bucket.items.len;
+                                while (j > 0) {
+                                    j -= 1;
+                                    if (allCompleted(bucket.items[j].retired_epochs, completed)) {
+                                        const ent = bucket.swapRemove(j);
+                                        self.live_pooled_bytes -= ent.capacity;
+                                        return .{
+                                            .buf = ent.buf,
+                                            .class_idx = cidx,
+                                            .capacity = ent.capacity,
+                                            .from_pool = true,
+                                        };
+                                    }
+                                }
+                            } else {
+                                const has_avoid = (avoid_a.len > 0 or avoid_b.len > 0);
+                                const multi = self.has_secondary_streams;
+                                for (bucket.items, 0..) |ent, idx| {
+                                    if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
+                                    if (!multi or otherStreamsCompleted(ent.retired_epochs, completed, stream_id)) {
+                                        const picked = bucket.orderedRemove(idx);
+                                        self.live_pooled_bytes -= picked.capacity;
+                                        return .{
+                                            .buf = picked.buf,
+                                            .class_idx = cidx,
+                                            .capacity = picked.capacity,
+                                            .from_pool = true,
+                                            .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed),
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const et2 = target -| self.pending_free_bytes;
+                    if (self.live_pooled_bytes > et2) {
+                        self.evictToLimitLocked(et2, completed);
+                    }
+                    if (!advanced) break;
                 }
             }
         }
@@ -586,10 +739,24 @@ pub const SlabPool = struct {
         const alloc_size = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
         const buf = try buffer.Buffer.alloc(self.dev, alloc_size);
         if (poolMissLogEnabled() and alloc_size >= (1024 * 1024)) {
-            std.debug.print("[qs-pool-miss] class={d} cap_mb={d:.2} req_mb={d:.2}\n", .{
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            const lp_mb = @as(f64, @floatFromInt(self.live_pooled_bytes)) / (1024.0 * 1024.0);
+            const pf_mb = @as(f64, @floatFromInt(self.pending_free_bytes)) / (1024.0 * 1024.0);
+            const pf_n = self.pending_free.items.len;
+            const bpw = self.backpressure_wait_count;
+            const sub0 = if (self.stream_submitted_epochs[0]) |p| p.load(.acquire) else 0;
+            const comp0 = self.cached_completed[0];
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            std.debug.print("[qs-pool-miss] class={d} cap_mb={d:.2} req_mb={d:.2} pool_mb={d:.1} pend_mb={d:.1} pend_n={d} bpw={d} sub0={d} comp0={d}\n", .{
                 class_opt orelse UNPOOLED_CLASS,
                 @as(f64, @floatFromInt(alloc_size)) / (1024.0 * 1024.0),
                 @as(f64, @floatFromInt(min_bytes)) / (1024.0 * 1024.0),
+                lp_mb,
+                pf_mb,
+                pf_n,
+                bpw,
+                sub0,
+                comp0,
             });
         }
         if (self.shouldRegisterResidency(buf.len)) {
@@ -629,10 +796,11 @@ pub const SlabPool = struct {
         }
 
         const target = self.max_pool_bytes - local_pb.capacity;
+        var completed = self.cached_completed;
         if (self.live_pooled_bytes > target) {
-            self.evictToLimitLocked(target, self.cached_completed);
+            self.evictToLimitLocked(target, completed);
             if (self.live_pooled_bytes > target) {
-                const completed = self.refreshCompletedLocked();
+                completed = self.refreshCompletedLocked();
                 if (self.pending_free.items.len > 0) {
                     self.reapCompletedLocked(completed);
                 }
@@ -641,7 +809,8 @@ pub const SlabPool = struct {
         }
 
         if (self.live_pooled_bytes > target) {
-            // Pool still at capacity with only in-flight slabs: free or defer this buffer.
+            // Pool still at capacity with only in-flight slabs: free immediately if completed,
+            // otherwise defer to `pending_free` so backpressure reclaims dead growth buffers cleanly.
             self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
             return;
         }
@@ -679,18 +848,27 @@ pub const SlabPool = struct {
         const completed = self.refreshCompletedLocked();
         self.reapCompletedLocked(completed);
 
+        var batch: [64]buffer.Buffer = undefined;
+        var purge_ok: [64]bool = undefined;
+        var batch_len: usize = 0;
         var evicted_residency = false;
         for (&self.buckets) |*bucket| {
             var i: usize = 0;
             while (i < bucket.items.len) {
                 if (allCompleted(bucket.items[i].retired_epochs, completed)) {
-                    var ent = bucket.swapRemove(i);
+                    const ent = bucket.swapRemove(i);
                     self.live_pooled_bytes -= ent.capacity;
                     if (self.shouldRegisterResidency(ent.buf.len)) {
                         metal.evictBufferResident(self.queue.raw, ent.buf.raw);
                         evicted_residency = true;
                     }
-                    ent.buf.deinit();
+                    batch[batch_len] = ent.buf;
+                    purge_ok[batch_len] = (self.dev.info.backend == .metal);
+                    batch_len += 1;
+                    if (batch_len == batch.len) {
+                        self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+                        batch_len = 0;
+                    }
                 } else {
                     const ent = bucket.items[i];
                     if (self.pending_free.append(self.allocator, .{
@@ -699,14 +877,15 @@ pub const SlabPool = struct {
                     })) |_| {
                         _ = bucket.swapRemove(i);
                         self.live_pooled_bytes -= ent.capacity;
+                        self.pending_free_bytes += ent.buf.len;
                     } else |_| {
                         i += 1;
                     }
                 }
             }
         }
-        if (evicted_residency) {
-            metal.commitResidency(self.queue.raw);
+        if (batch_len > 0 or evicted_residency) {
+            self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
         }
     }
 
@@ -734,37 +913,73 @@ pub const SlabPool = struct {
         return self.live_pooled_bytes;
     }
 
+    pub fn pendingFreeBytes(self: *SlabPool) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.pending_free_bytes;
+    }
+
     pub fn cacheLimit(self: *SlabPool) usize {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.max_pool_bytes;
     }
 
+    pub const WarmStats = struct {
+        bytes: usize = 0,
+        slabs: usize = 0,
+    };
+
     /// Pre-allocate, page-fault (1 byte per 16 KiB page), and register residency for `specs`
     /// up to `budget_bytes` (also bounded by `self.max_pool_bytes`). Returns total bytes added.
     /// Commits Metal residency at most once before returning (including on partial-success exits).
     pub fn warmSpecs(self: *SlabPool, specs: []const WarmSpecImpl, budget_bytes: usize) usize {
-        if (budget_bytes == 0 or specs.len == 0) return 0;
+        return self.warmSpecsImpl(specs, budget_bytes, false).bytes;
+    }
+
+    /// Top up each size class in `specs` ONLY by the deficit above slabs already cached in
+    /// `self.buckets[cidx]` (avoiding duplicate allocations when earlier boot prewarms already
+    /// populated large slabs). Returns `{ bytes, slabs }` actually added.
+    pub fn topUpSpecs(self: *SlabPool, specs: []const WarmSpecImpl, budget_bytes: usize) WarmStats {
+        return self.warmSpecsImpl(specs, budget_bytes, true);
+    }
+
+    fn warmSpecsImpl(self: *SlabPool, specs: []const WarmSpecImpl, budget_bytes: usize, deficit_only: bool) WarmStats {
+        if (budget_bytes == 0 or specs.len == 0) return .{};
 
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
         const cap = @min(budget_bytes, self.max_pool_bytes);
-        if (cap == 0 or self.live_pooled_bytes >= self.max_pool_bytes) return 0;
+        if (cap == 0 or self.live_pooled_bytes >= self.max_pool_bytes) return .{};
 
         var warmed: usize = 0;
+        var warmed_slabs: usize = 0;
         var residency_dirty = false;
         defer if (residency_dirty) {
             metal.commitResidency(self.queue.raw);
         };
 
+        // Snapshot pre-existing bucket lengths once so multiple specs mapping to the same size
+        // class debit pre-existing slabs at most once and sum to `sum(count_i)` instead of `max`.
+        var existing_avail: [NUM_CLASSES]usize = @splat(0);
+        if (deficit_only) {
+            for (0..NUM_CLASSES) |ci| {
+                existing_avail[ci] = self.buckets[ci].items.len;
+            }
+        }
+
         outer: for (specs) |spec| {
             if (spec.bytes == 0 or spec.count == 0) continue;
             const cidx = sizeClassFor(spec.bytes) orelse continue;
             const slab_bytes = CLASS_SIZES[cidx];
+            const covered = if (deficit_only) @min(spec.count, existing_avail[cidx]) else 0;
+            if (deficit_only) existing_avail[cidx] -= covered;
+            const need_count = spec.count - covered;
+            if (need_count == 0) continue;
 
             var i: usize = 0;
-            while (i < spec.count) : (i += 1) {
+            while (i < need_count) : (i += 1) {
                 if (slab_bytes > cap - warmed) break;
                 if (self.live_pooled_bytes > self.max_pool_bytes or
                     slab_bytes > self.max_pool_bytes - self.live_pooled_bytes)
@@ -802,10 +1017,11 @@ pub const SlabPool = struct {
 
                 self.live_pooled_bytes += actual_bytes;
                 warmed += actual_bytes;
+                warmed_slabs += 1;
             }
         }
 
-        return warmed;
+        return .{ .bytes = warmed, .slabs = warmed_slabs };
     }
 
     /// Pre-warm the pool with the balanced default slab ladder (`64 KiB .. 64 MiB`) up to
@@ -823,11 +1039,16 @@ pub const SlabPool = struct {
             metal.evictBufferResident(self.queue.raw, buf.raw);
             metal.commitResidency(self.queue.raw);
         }
+        if (self.dev.info.backend == .metal) metal.purgeBuffer(buf.raw);
         buf.deinit();
     }
 
     fn freeOrDeferLocked(self: *SlabPool, buf: *buffer.Buffer, retired_epochs: EpochVec) void {
         if (allCompleted(retired_epochs, self.cached_completed)) {
+            self.freeImmediateLocked(buf);
+            return;
+        }
+        if (buf.len >= 64 * 1024 * 1024 and allCompleted(retired_epochs, self.refreshCompletedLocked())) {
             self.freeImmediateLocked(buf);
             return;
         }
@@ -839,31 +1060,162 @@ pub const SlabPool = struct {
             if (allCompleted(retired_epochs, self.refreshCompletedLocked())) {
                 self.freeImmediateLocked(buf);
             }
+            return;
         };
+        self.pending_free_bytes += buf.len;
+    }
+
+    inline fn epochsAdvanced(prev: EpochVec, cur: EpochVec) bool {
+        inline for (0..MAX_STREAMS) |k| {
+            if (cur[k] > prev[k]) return true;
+        }
+        return false;
+    }
+
+    inline fn snapshotSubmittedEpochsLocked(self: *const SlabPool) EpochVec {
+        var out: EpochVec = ZERO_EPOCHS;
+        inline for (0..MAX_STREAMS) |k| {
+            if (self.stream_submitted_epochs[k]) |ptr| {
+                out[k] = ptr.load(.acquire);
+            }
+        }
+        return out;
+    }
+
+    inline fn committedUncompletedTarget(eps: EpochVec, completed: EpochVec, submitted: EpochVec) ?EpochVec {
+        var target: EpochVec = ZERO_EPOCHS;
+        var any = false;
+        inline for (0..MAX_STREAMS) |k| {
+            if (eps[k] > completed[k]) {
+                if (eps[k] > submitted[k]) return null; // Still in open uncommitted CB; never wait.
+                target[k] = eps[k];
+                any = true;
+            }
+        }
+        return if (any) target else null;
+    }
+
+    inline fn epochRank(eps: EpochVec) u64 {
+        var r: u64 = 0;
+        inline for (0..MAX_STREAMS) |k| {
+            r +|= eps[k];
+        }
+        return r;
+    }
+
+    fn findOldestCommittedReclaimEpochLocked(
+        self: *const SlabPool,
+        completed: EpochVec,
+        submitted: EpochVec,
+        target_pool_bytes: usize,
+    ) ?EpochVec {
+        // Pass 1: Prioritize `pending_free` (dead KV-growth / unpooled buffers); prefer >=1 MiB
+        // entries first so one wait reclaims meaningful memory.
+        var best_big: ?EpochVec = null;
+        var best_big_rank: u64 = std.math.maxInt(u64);
+        var best_any: ?EpochVec = null;
+        var best_any_rank: u64 = std.math.maxInt(u64);
+
+        for (self.pending_free.items) |pf| {
+            const tgt = committedUncompletedTarget(pf.retired_epochs, completed, submitted) orelse continue;
+            const rank = epochRank(tgt);
+            if (pf.buf.len >= BACKPRESSURE_MIN_RECLAIM_BYTES) {
+                if (rank < best_big_rank) {
+                    best_big_rank = rank;
+                    best_big = tgt;
+                }
+            } else if (rank < best_any_rank) {
+                best_any_rank = rank;
+                best_any = tgt;
+            }
+        }
+        if (best_big) |ep| return ep;
+        if (best_any) |ep| return ep;
+
+        // Pass 2: If `live_pooled_bytes` itself exceeds `target_pool_bytes` due to in-flight slabs
+        // in other size classes, wait on the oldest committed in-flight bucket entry so
+        // `evictToLimitLocked` can reclaim it immediately.
+        if (self.live_pooled_bytes > target_pool_bytes) {
+            var best_b_ep: ?EpochVec = null;
+            var best_b_lru: u64 = std.math.maxInt(u64);
+            var best_b_any_ep: ?EpochVec = null;
+            var best_b_any_lru: u64 = std.math.maxInt(u64);
+            for (&self.buckets) |*bucket| {
+                for (bucket.items) |ent| {
+                    const tgt = committedUncompletedTarget(ent.retired_epochs, completed, submitted) orelse continue;
+                    if (ent.capacity >= BACKPRESSURE_MIN_RECLAIM_BYTES) {
+                        if (ent.lru_seq < best_b_lru) {
+                            best_b_lru = ent.lru_seq;
+                            best_b_ep = tgt;
+                        }
+                    } else if (ent.lru_seq < best_b_any_lru) {
+                        best_b_any_lru = ent.lru_seq;
+                        best_b_any_ep = tgt;
+                    }
+                }
+            }
+            if (best_b_ep) |ep| return ep;
+            if (best_b_any_ep) |ep| return ep;
+        }
+        return null;
+    }
+
+    /// Commit any staged `MTLResidencySet` removals STRICTLY BEFORE calling `metal.purgeBuffer`
+    /// (`MTLPurgeableStateEmpty`) and `buf.deinit()`, so a buffer is never purged while still
+    /// committed in an active queue's residency set.
+    fn flushReleaseBatchLocked(
+        self: *SlabPool,
+        batch: []buffer.Buffer,
+        purge_ok: []const bool,
+        evicted_residency: *bool,
+    ) void {
+        if (evicted_residency.*) {
+            metal.commitResidency(self.queue.raw);
+            evicted_residency.* = false;
+        }
+        for (batch, 0..) |*buf, idx| {
+            if (purge_ok[idx]) {
+                metal.purgeBuffer(buf.raw);
+            }
+            buf.deinit();
+        }
     }
 
     fn reapCompletedLocked(self: *SlabPool, completed: EpochVec) void {
         if (self.pending_free.items.len == 0) return;
+        var batch: [64]buffer.Buffer = undefined;
+        var purge_ok: [64]bool = undefined;
+        var batch_len: usize = 0;
         var evicted_residency = false;
         var i: usize = 0;
         while (i < self.pending_free.items.len) {
             if (allCompleted(self.pending_free.items[i].retired_epochs, completed)) {
-                var pf = self.pending_free.swapRemove(i);
+                const pf = self.pending_free.swapRemove(i);
+                self.pending_free_bytes -= pf.buf.len;
                 if (self.shouldRegisterResidency(pf.buf.len)) {
                     metal.evictBufferResident(self.queue.raw, pf.buf.raw);
                     evicted_residency = true;
                 }
-                pf.buf.deinit();
+                batch[batch_len] = pf.buf;
+                purge_ok[batch_len] = (self.dev.info.backend == .metal);
+                batch_len += 1;
+                if (batch_len == batch.len) {
+                    self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+                    batch_len = 0;
+                }
             } else {
                 i += 1;
             }
         }
-        if (evicted_residency) {
-            metal.commitResidency(self.queue.raw);
+        if (batch_len > 0 or evicted_residency) {
+            self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
         }
     }
 
     fn evictToLimitLocked(self: *SlabPool, target_bytes: usize, completed: EpochVec) void {
+        var batch: [64]buffer.Buffer = undefined;
+        var purge_ok: [64]bool = undefined;
+        var batch_len: usize = 0;
         var evicted_residency = false;
         while (self.live_pooled_bytes > target_bytes) {
             var best_class: ?usize = null;
@@ -881,16 +1233,22 @@ pub const SlabPool = struct {
             }
 
             const cidx = best_class orelse break;
-            var ent = self.buckets[cidx].swapRemove(best_idx);
+            const ent = self.buckets[cidx].swapRemove(best_idx);
             self.live_pooled_bytes -= ent.capacity;
             if (self.shouldRegisterResidency(ent.buf.len)) {
                 metal.evictBufferResident(self.queue.raw, ent.buf.raw);
                 evicted_residency = true;
             }
-            ent.buf.deinit();
+            batch[batch_len] = ent.buf;
+            purge_ok[batch_len] = (self.dev.info.backend == .metal);
+            batch_len += 1;
+            if (batch_len == batch.len) {
+                self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
+                batch_len = 0;
+            }
         }
-        if (evicted_residency) {
-            metal.commitResidency(self.queue.raw);
+        if (batch_len > 0 or evicted_residency) {
+            self.flushReleaseBatchLocked(batch[0..batch_len], purge_ok[0..batch_len], &evicted_residency);
         }
     }
 };

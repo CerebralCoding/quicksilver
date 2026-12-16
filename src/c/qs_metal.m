@@ -431,6 +431,14 @@ QS_HIDDEN void* qs_buffer_retain(void* buf) {
     }
 }
 
+QS_HIDDEN void qs_buffer_purge(void* buf) {
+    if (buf == NULL) return;
+    @autoreleasepool {
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        [b setPurgeableState:MTLPurgeableStateEmpty];
+    }
+}
+
 QS_HIDDEN void qs_buffer_release(void* buf) {
     if (buf == NULL) return;
     @autoreleasepool {

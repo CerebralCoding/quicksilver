@@ -945,6 +945,8 @@ const ActiveStream = struct {
     barrier_tracker: ConcurrentBarrierTracker = .{},
     inflight: [INFLIGHT_RING_LEN]InflightCb = @splat(.{}),
     completed_epoch: std.atomic.Value(u64) = .init(0),
+    submitted_epoch: std.atomic.Value(u64) = .init(0),
+    reaped_epoch: u64 = 0,
     open_epoch_atomic: std.atomic.Value(u64) = .init(0),
     has_open_cb: std.atomic.Value(bool) = .init(false),
 
@@ -993,6 +995,8 @@ const ActiveStream = struct {
         self.barrier_tracker.barrier_count = 0;
         @memset(&self.inflight, .{});
         self.completed_epoch = .init(0);
+        self.submitted_epoch = .init(0);
+        self.reaped_epoch = 0;
         self.open_epoch_atomic = .init(0);
         self.has_open_cb = .init(false);
     }
@@ -1201,6 +1205,17 @@ const ActiveStream = struct {
             self.has_prev_fence = true;
         }
         self.inflight[slot_idx] = .{ .epoch = ep, .cb = cb };
+        _ = self.submitted_epoch.fetchMax(ep, .release);
+        // Reap any already-completed MTLCommandBuffers immediately on commit: retained CBs hold
+        // strong references to every MTLBuffer they touched until `[cb release]`, so leaving
+        // completed CBs unreaped across the 128-slot ring zombie-retains tens of GB of evicted
+        // KV-growth and QSA slabs during 512K/1M async prefill.
+        const hw_done = self.event.signaledValue();
+        if (hw_done > self.reaped_epoch) {
+            self.advanceCompletedEpoch(hw_done);
+            self.reapCompletedSlotsLocked(hw_done);
+            self.reaped_epoch = hw_done;
+        }
     }
 
     fn flushAsyncLocked(self: *ActiveStream) ext.Error!void {
@@ -1252,6 +1267,7 @@ const ActiveStream = struct {
                 cb.release();
                 return e;
             };
+            _ = self.submitted_epoch.fetchMax(ep, .release);
             if (self.fence != null) {
                 self.has_prev_fence = true;
             }
@@ -1262,6 +1278,7 @@ const ActiveStream = struct {
         self.prefill_early_kicked = false;
         self.advanceCompletedEpoch(ep);
         self.reapCompletedSlotsLocked(ep);
+        if (ep > self.reaped_epoch) self.reaped_epoch = ep;
         return timing;
     }
 
@@ -1346,7 +1363,9 @@ const ActiveStream = struct {
             try self.flushAsyncLocked();
         }
         if (self.isEpochCompleted(target_epoch)) {
-            self.reapCompletedSlotsLocked(self.completed_epoch.load(.acquire));
+            const done = self.completed_epoch.load(.acquire);
+            self.reapCompletedSlotsLocked(done);
+            if (done > self.reaped_epoch) self.reaped_epoch = done;
             return;
         }
         const slot_idx: usize = @intCast(target_epoch & INFLIGHT_RING_MASK);
@@ -1357,6 +1376,7 @@ const ActiveStream = struct {
             self.prefill_early_kicked = false;
             self.advanceCompletedEpoch(target_epoch);
             self.reapCompletedSlotsLocked(target_epoch);
+            if (target_epoch > self.reaped_epoch) self.reaped_epoch = target_epoch;
             return;
         }
         // Defensive fallback: wait only on the earliest inflight CB covering `target_epoch`
@@ -1376,6 +1396,65 @@ const ActiveStream = struct {
             self.prefill_early_kicked = false;
             self.advanceCompletedEpoch(best_ep);
             self.reapCompletedSlotsLocked(best_ep);
+            if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
+        }
+    }
+
+    /// Wait ONLY on an already-committed GPU epoch (`target_epoch <= submitted_epoch`), without
+    /// ever flushing `self.open_cb`. Used by `SlabPool` memory backpressure so dead KV-growth and
+    /// long-context transient buffers are reclaimed while newer chunks continue running on the GPU.
+    fn waitForCommittedEpoch(self: *ActiveStream, target_epoch: u64) void {
+        if (target_epoch == 0) return;
+        if (self.isEpochCompleted(target_epoch)) return;
+        if (target_epoch > self.submitted_epoch.load(.acquire)) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.isEpochCompleted(target_epoch)) return;
+        if (target_epoch > self.submitted_epoch.load(.acquire)) return;
+
+        const slot_idx: usize = @intCast(target_epoch & INFLIGHT_RING_MASK);
+        if (self.inflight[slot_idx].cb != null and self.inflight[slot_idx].epoch == target_epoch) {
+            var wait_cb = self.inflight[slot_idx].cb.?;
+            self.inflight[slot_idx] = .{};
+            if (wait_cb.wait()) |_| {
+                self.advanceCompletedEpoch(target_epoch);
+                self.reapCompletedSlotsLocked(target_epoch);
+                if (target_epoch > self.reaped_epoch) self.reaped_epoch = target_epoch;
+            } else |e| {
+                recordError(@errorName(e));
+                const hw = self.event.signaledValue();
+                if (hw > 0) {
+                    self.advanceCompletedEpoch(hw);
+                    self.reapCompletedSlotsLocked(hw);
+                    if (hw > self.reaped_epoch) self.reaped_epoch = hw;
+                }
+            }
+            return;
+        }
+        var best_idx: ?usize = null;
+        var best_ep: u64 = std.math.maxInt(u64);
+        for (&self.inflight, 0..) |*slot, idx| {
+            if (slot.cb != null and slot.epoch >= target_epoch and slot.epoch < best_ep) {
+                best_ep = slot.epoch;
+                best_idx = idx;
+            }
+        }
+        if (best_idx) |idx| {
+            var wait_cb = self.inflight[idx].cb.?;
+            self.inflight[idx] = .{};
+            if (wait_cb.wait()) |_| {
+                self.advanceCompletedEpoch(best_ep);
+                self.reapCompletedSlotsLocked(best_ep);
+                if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
+            } else |e| {
+                recordError(@errorName(e));
+                const hw = self.event.signaledValue();
+                if (hw > 0) {
+                    self.advanceCompletedEpoch(hw);
+                    self.reapCompletedSlotsLocked(hw);
+                    if (hw > self.reaped_epoch) self.reaped_epoch = hw;
+                }
+            }
         }
     }
 };
@@ -1449,9 +1528,29 @@ const Runtime = struct {
             false,
             self.ctx.dev.info.backend == .metal,
         );
+        self.pool.registerStreamSubmittedEpoch(0, &self.streams[0].submitted_epoch);
+        self.pool.setBackpressureWaiter(self, &Runtime.backpressureWait);
+    }
+
+    fn backpressureWait(ctx: *anyopaque, target_epochs: EpochVec) void {
+        if (tls_session != null) return;
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        if (self.shutting_down.load(.acquire)) return;
+        if (target_epochs[0] > 0) {
+            self.streams[0].waitForCommittedEpoch(target_epochs[0]);
+        }
+        if (self.any_secondary_active.load(.acquire)) {
+            inline for (1..MAX_GPU_STREAMS) |k| {
+                if (target_epochs[k] > 0 and self.stream_ready[k].load(.acquire)) {
+                    self.streams[k].waitForCommittedEpoch(target_epochs[k]);
+                }
+            }
+        }
     }
 
     fn deinitInPlace(self: *Runtime) void {
+        self.pool.setBackpressureWaiter(null, null);
+        self.pool.registerStreamSubmittedEpoch(0, null);
         // 1. Stop new deferred registrations under `deferred_mu` so no thread can increment
         //    `pending_notifies` after we observe it below, then drain all GPU work.
         {
@@ -1742,6 +1841,7 @@ const Runtime = struct {
             self.ctx.dev.info.backend == .metal,
         );
         self.pool.registerStreamEvent(sid, ev);
+        self.pool.registerStreamSubmittedEpoch(sid, &self.streams[sid].submitted_epoch);
         self.stream_ready[sid].store(true, .release);
         self.any_secondary_active.store(true, .release);
         return &self.streams[sid];
@@ -4278,10 +4378,42 @@ pub fn prewarmPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) 
     return rt.pool.warmSpecs(specs, budget_bytes);
 }
 
+/// Top up each custom `WarmSpec` class in the active runtime's `SlabPool` ONLY by the deficit
+/// above already-pooled slabs in that class, returning `{ bytes, slabs }` actually added.
+pub fn topUpPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) root.pool.SlabPool.WarmStats {
+    if (budget_bytes == 0 or specs.len == 0) return .{};
+    const rt = getRuntime() catch return .{};
+    return rt.pool.topUpSpecs(specs, budget_bytes);
+}
+
 /// C-ABI entrypoint to prewarm `quicksilver.mlx`'s `SlabPool` up to `budget_bytes`.
 /// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
 pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
     return prewarmPool(budget_bytes);
+}
+
+/// Eagerly register an array's underlying `.managed_payload` or `.owned_buf` GPU buffer into
+/// Metal's `MTLResidencySet` (respecting `WEIGHT_RESIDENCY_MAX_BYTES`), without waiting for
+/// first GPU dispatch. Follow with `commitResidency()` once after registering model weights.
+pub fn makeArrayResident(arr: mlx_array) void {
+    const box = boxFromArr(arr) orelse return;
+    if (box.storage == .empty) return;
+    box.rootBox().ensureGpuResident();
+}
+
+/// Commit any pending `MTLResidencySet` additions/evictions on the active primary GPU queue
+/// and request residency immediately (2-ns no-op when clean). Calling this once at the end of
+/// model load ensures the periodic residency refresh timer keeps all loaded weights, aligned
+/// weight slabs, and prewarmed pool slabs wired across idle/cool gaps before Request #1.
+pub fn commitResidency() void {
+    if (g_rt) |rt| {
+        rt.ctx.commitResidency();
+    }
+}
+
+/// C-ABI entrypoint to commit pending Metal residency updates on the active runtime queue.
+pub export fn qs_mlx_commit_residency() callconv(.c) void {
+    commitResidency();
 }
 
 // ── String & Version API ─────────────────────────────────────────────────────
