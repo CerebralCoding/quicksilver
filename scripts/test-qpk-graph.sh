@@ -44,6 +44,19 @@ done
 "$qpk" why chain70 > chain
 test "$(wc -l < chain)" -eq 72
 grep -q 'chain70 -> chain0' graph
+# Every offline miss needs a finite project-rooted path, including cycles
+# beyond the old 64-level reporting limit. Trap network tools on both paths.
+mkdir trap-bin
+for program in git curl wget; do
+  printf '#!/bin/sh\ntouch "$PWD/network-attempt"\nexit 97\n' > "trap-bin/$program"
+  chmod +x "trap-bin/$program"
+done
+PATH="$PWD/trap-bin:$PATH" "$qpk" install --offline
+mv .quickpack/libs/chain70 hidden
+if PATH="$PWD/trap-bin:$PATH" "$qpk" install --offline >miss 2>&1; then exit 1; fi
+test ! -f network-attempt
+grep -Eq 'sha256=[0-9a-f]{64} for app -> chain0 -> chain1 .* -> chain69 -> chain70$' miss
+mv hidden .quickpack/libs/chain70
 cp quickpack.lock before
 "$qpk" install
 cmp before quickpack.lock

@@ -38,13 +38,30 @@ pub fn prepare(m: *manifest.Manifest, env: []const u8, cli: []const []const u8) 
     return digest;
 }
 
-fn report(lf: *const manifest.Lockfile, entry: *const manifest.LockEntry, depth: usize) void {
-    if (depth < lf.entries.items.len and depth < 64 and entry.required_by.items.len != 0) {
-        const parent = entry.required_by.items[0];
-        if (lf.findEntry(parent)) |p| report(lf, p, depth + 1) else std.debug.print("{s}", .{parent});
-        std.debug.print(" -> ", .{});
+// Walk reverse edges breadth-first. The first route to the project is
+// shortest, and a visited slot cannot pull us around a cycle.
+fn report(lf: *const manifest.Lockfile, entry: *const manifest.LockEntry, project: []const u8) !void {
+    const a = lf.allocator;
+    var queue: std.StringArrayHashMapUnmanaged(usize) = .empty;
+    defer queue.deinit(a);
+    try queue.put(a, entry.name, 0);
+    var i: usize = 0;
+    while (i < queue.count()) : (i += 1) {
+        const node = lf.findEntry(queue.keys()[i]) orelse continue;
+        for (node.required_by.items) |parent| {
+            if (std.mem.eql(u8, project, parent)) {
+                std.debug.print("{s}", .{project});
+                var at = i;
+                while (true) {
+                    std.debug.print(" -> {s}", .{queue.keys()[at]});
+                    if (at == 0) return;
+                    at = queue.values()[at];
+                }
+            }
+            if (!queue.contains(parent)) try queue.put(a, parent, i);
+        }
     }
-    std.debug.print("{s}", .{entry.name});
+    std.debug.print("{s} (unreachable from {s})", .{entry.name, project});
 }
 
 pub const Replay = enum { warm, stage };
@@ -84,7 +101,7 @@ pub fn preflight(
             if (err != error.FileNotFound) return err;
             if (offline) {
                 std.debug.print("qpk: unavailable object sha256={s} for ", .{e.sha256});
-                report(lf, e, 0);
+                try report(lf, e, m.name);
                 std.debug.print("\n", .{});
                 return error.StoreMiss;
             }
