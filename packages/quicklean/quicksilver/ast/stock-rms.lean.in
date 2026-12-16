@@ -1,0 +1,12 @@
+namespace QuicksilverProofs.MathOrder
+-- Same logical lane, reduction total and width. This checks expression order,
+-- not the reduction tree, thread mapping or dispatch into these branches.
+theorem stock_rms_order {α : Type} (op : Arithmetic α) (w x inv total width eps : α) :
+    stockSingleInv op total width eps = rmsInv op total width eps ∧
+    stockLoopInv op total width eps = rmsInv op total width eps ∧
+    stockSingle op w x inv = rmsVectorScale op w x inv ∧
+    stockLoop op w x inv = rmsScale op w x inv ∧
+    stockSingle op w x inv = zigRmsScale op w x inv ∧
+    stockLoop op w x inv = zigRmsScale op w x inv := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+end QuicksilverProofs.MathOrder

@@ -28,9 +28,7 @@ requires a runner registration or a change to the manifest schema.
 
 In the [default pipeline](../pipeline.json), `source-contracts` runs
 `extract.sh --test` and publishes two Lean modules and `links.tsv`.
-`lean-audit` consumes the modules and produces `audit.log`. The
-[Quicksilver adapter](../quicksilver/ast/main.zig) owns the choice of
-functions, leaves and casts. The [RMSNorm example](../README.md#follow-the-weighted-bf16-rmsnorm-proof)
+`lean-audit` consumes the modules and produces `audit.log`. The two [Quickpack dependencies](../quickpack.yaml) own function selection, leaf bindings and cast handling. The [RMSNorm example](../README.md#follow-the-weighted-bf16-rmsnorm-proof)
 shows how one theorem compares the resulting terms. A different project can
 replace both commands and their artifacts while retaining the same runner
 and receipt format.
