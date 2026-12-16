@@ -1937,7 +1937,7 @@ pub fn recover(a: Allocator, io: std.Io) !void {
     }
 }
 
-fn checkpoint(comptime point: []const u8) !void {
+pub fn checkpoint(comptime point: []const u8) !void {
     const root = @import("root");
     if (@hasDecl(root, "inject")) try root.inject(point);
 }

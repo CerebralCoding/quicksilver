@@ -67,6 +67,7 @@ pub fn installVersion(
     defer allocator.free(root_z);
     const fd = try activation.acquire(root_z);
     defer _ = std.c.close(fd);
+    try fetcher.checkpoint("crash:runtime-locked");
     const versions = try std.fmt.allocPrint(allocator, "{s}/.history/{s}", .{ root, version });
     defer allocator.free(versions);
     try cwd.createDirPath(io, versions);
@@ -85,6 +86,7 @@ pub fn installVersion(
         }
     }
 
+    try fetcher.checkpoint("crash:runtime-fetched");
     try fetcher.runParanoidScan(allocator, dest, version);
     // Build `libquicksilver` (`-Dexport-mlx-abi=true`) and `qpk` directly via argv (zero shell interpolation!).
     const dest_cwd: std.process.Child.Cwd = .{ .path = dest };
@@ -93,6 +95,7 @@ pub fn installVersion(
     try runProc(io, &.{ "mkdir", "-p", "bin", "lib" }, dest_cwd);
     try runProc(io, &.{ "cp", "-f", "--", "zig-out/bin/qpk", "bin/qpk" }, dest_cwd);
     try runProc(io, &.{ "/bin/sh", "-c", "cp -f zig-out/lib/libquicksilver.* lib/" }, dest_cwd);
+    try fetcher.checkpoint("crash:runtime-built");
     if (cwd.statFile(io, installed, .{})) |_| {
         const digest = try fetcher.sha256Path(allocator, installed);
         const record = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ std.fs.path.basename(dest), digest });
@@ -103,12 +106,15 @@ pub fn installVersion(
             error.FileNotFound => {},
             else => return err,
         };
+        try fetcher.checkpoint("enospc:runtime-marker");
         try cwd.writeFile(io, .{ .sub_path = marker, .data = record });
+        try fetcher.checkpoint("crash:runtime-prepared");
         try activation.exchange(dest, installed);
     } else |err| {
         if (err != error.FileNotFound) return err;
         try activation.move(dest, installed);
     }
+    try fetcher.checkpoint("crash:runtime-activated");
     std.debug.print("qpk: installed Quicksilver '{s}' at {s}\n", .{ version, installed });
     return result;
 }
@@ -182,5 +188,7 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, version: []const u8) !v
     const previous = try std.fmt.allocPrintSentinel(a, "{s}/.history/{s}/{s}", .{ root, version, id }, 0);
     const digest = try fetcher.sha256Path(allocator, previous);
     if (!std.mem.eql(u8, &digest, record[split + 1 ..])) return error.HashMismatch;
+    try fetcher.checkpoint("crash:runtime-rollback-ready");
     try activation.exchange(previous, installed);
+    try fetcher.checkpoint("crash:runtime-rolled-back");
 }

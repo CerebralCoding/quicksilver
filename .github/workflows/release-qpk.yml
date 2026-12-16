@@ -63,6 +63,7 @@ jobs:
           test "$(zig version)" = 0.17.1
           zig test packages/quickpack/src/tests.zig -lc
           zig build quickdevice-test
+          bash scripts/check-qpk-recovery.sh
       - name: Rehearse binary and source installation
         run: |
           version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
