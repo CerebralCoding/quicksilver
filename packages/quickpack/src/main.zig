@@ -508,6 +508,11 @@ fn cmdInstallWithMode(
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
+    // A direct approval should resolve just that root and its dependencies.
+    // Transitive approvals still need the full graph to locate their slot.
+    if (request) |r| {
+        if (m.findDepConst(r.name) != null) try filter_names.append(allocator, r.name);
+    }
     for (filter_names.items) |name| {
         const dep = m.findDepConst(name) orelse {
             std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
@@ -521,6 +526,7 @@ fn cmdInstallWithMode(
         const expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
         switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, expected, offline)) {
             .warm => {
+                try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
                 return;
             },
@@ -871,6 +877,7 @@ fn cmdVerify(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8)
         std.debug.print(")\n", .{});
         ok += 1;
     }
+    try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
 }
 
