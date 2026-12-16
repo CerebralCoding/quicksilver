@@ -2,6 +2,7 @@
 import hashlib
 import http.server
 import os
+import random
 from pathlib import Path
 import subprocess
 import tarfile
@@ -100,6 +101,45 @@ class Inputs(unittest.TestCase):
         for args in (("--sha265", digest), ("--sha256",), ("--name",), ("--extra",)):
             self.call("add", "../math", *args, reject=True)
         self.assertFalse((self.project/"quickpack.lock").exists())
+
+    def test_project_lifecycle(self):
+        """Compare incremental state to an independent set and periodic full installs."""
+        rng = random.Random(192)
+        names = [f"lib{i}" for i in range(24)]
+        for name in names:
+            root = self.project/name
+            root.mkdir()
+            (root/"LICENSE").write_bytes((self.lib/"LICENSE").read_bytes())
+            (root/"value").write_text(name)
+
+        def snapshot():
+            return tuple((self.project/f).read_bytes() for f in ("quickpack.yaml", "quickpack.lock"))
+
+        active = set(names[:12])
+        self.call("install", *("./"+name for name in sorted(active)))
+        store = self.project/".quickpack/libs"
+        for step in range(60):
+            name = rng.choice(names)
+            with self.subTest(step=step, name=name):
+                if step % 6 == 0:
+                    before = snapshot()
+                    self.call("install", "./"+name, "./missing", reject=True)
+                    self.assertEqual(before, snapshot())
+                elif name in active and step % 2 == 0:
+                    self.call("remove", name)
+                    active.remove(name)
+                else:
+                    self.call("install", name if name in active else "./"+name)
+                    active.add(name)
+                self.assertEqual({f.name for f in store.iterdir()}, active)
+                for installed in active:
+                    self.assertEqual((store/installed/"value").read_text(), installed)
+                self.call("install", "--offline")
+                if step % 10 == 9:
+                    before = snapshot()
+                    self.call("install")
+                    self.assertEqual(before, snapshot())
+                    self.call("verify")
 
     def test_typo(self):
         self.call("install", "typo", reject=True)
