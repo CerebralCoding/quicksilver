@@ -16,3 +16,4 @@ scripts:
   plugins: ruby plugins/run.rb
   test-plugins: ruby plugins/test.rb
   coverage: bash coverage/run.sh
+  verify-receipt: ruby plugins/verify-receipt.rb

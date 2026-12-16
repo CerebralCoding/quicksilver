@@ -39,10 +39,12 @@ Dir.mktmpdir do |tmp|
   run.call(true,%w[passed passed passed passed])
   abort unless JSON.parse(File.read(File.join(dest,'verification.json')))['plugins'].size == 3
   rows = Dir[File.join(tmp,'*.json')].reject { |f| f == path }.map { |f| JSON.parse(File.read(f)) }
-  counts = rows.transpose.map { |line| line.compact.empty? ? nil : line.compact.sum }
-  total = counts.compact.size
-  missed = counts.each_index.select { |i| counts[i] == 0 }.map { |i| i+1 }
-  hit = total - missed.size
-  printf "run.rb %d/%d (%.2f%%), missed %s\n", hit,total,100.0*hit/total,missed.inspect
-  abort 'below 95% runner coverage' if total.zero? || hit*100 < total*95
+  rows.first.keys.each do |file|
+    counts = rows.map { |r| r.fetch(file) }.transpose.map { |line| line.compact.empty? ? nil : line.compact.sum }
+    total = counts.compact.size
+    missed = counts.each_index.select { |i| counts[i] == 0 }.map { |i| i+1 }
+    hit = total - missed.size
+    printf "%s %d/%d (%.2f%%), missed %s\n", file,hit,total,100.0*hit/total,missed.inspect
+    abort 'below 95% runner coverage' if total.zero? || hit*100 < total*95
+  end
 end
