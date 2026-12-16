@@ -290,7 +290,7 @@ const Node = struct {
             }
         }
         if (n.is("BinaryOperator") or n.is("CXXOperatorCallExpr")) {
-            return @import("vendor/zigmetal/root.zig").arithmetic(mem, n, Node.expr) catch n.reject();
+            return @import("vendor/metalean/root.zig").arithmetic(mem, n, Node.expr) catch n.reject();
         }
         n.reject();
     }

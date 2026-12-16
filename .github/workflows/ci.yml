@@ -124,8 +124,9 @@ jobs:
         run: |
           zig build qpk
           zig test packages/quicklean/ast/vendor/ziglean/tests.zig
-          zig test packages/quicklean/ast/vendor/zigmetal/tests.zig
+          zig test packages/quicklean/ast/vendor/metalean/tests.zig
           (cd packages/quicklean && ruby plugins/test.rb)
+          bash packages/quicklean/coverage/test.sh
           ./zig-out/bin/qpk install quicklean
           ./zig-out/bin/qpk run quicklean
           ./zig-out/bin/qpk verify

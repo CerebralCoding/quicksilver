@@ -5,75 +5,77 @@ require 'tmpdir'
 require 'fileutils'
 require 'digest'
 
-def validate(condition, reason)
-  raise ArgumentError, reason unless condition
-end
-
-def validate_pipeline(spec)
-  validate(spec.fetch('api') == 'quicklean/v1', 'unsupported API')
-  steps = spec.fetch('plugins')
-  validate(steps.is_a?(Array) && !steps.empty?, 'missing plugins')
-  names, produced = {}, {}
-  verifying = false
-  steps.each do |step|
-    name, role, cmd, inputs, outputs = %w[name role command inputs outputs].map { |k| step.fetch(k) }
-    validate(name.is_a?(String) && inputs.is_a?(Array) && outputs.is_a?(Array), 'invalid plugin')
-    validate(([name] + inputs + outputs).all? { |n| n.is_a?(String) && n.match?(/\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/) }, 'invalid name')
-    validate(!names[name], "duplicate plugin #{name}")
-    names[name] = true
-    validate(cmd.is_a?(Array) && !cmd.empty? && cmd.all? { |s| s.is_a?(String) && !s.empty? }, 'invalid command')
-    validate(%w[generator verifier].include?(role), 'unknown role')
-    validate(inputs.uniq == inputs, 'duplicate input')
-    validate(!verifying || role == 'verifier', 'generator after verifier')
-    verifying ||= role == 'verifier'
-    validate(verifying ? !inputs.empty? : !outputs.empty?, 'missing role artifacts')
-    inputs.each { |key| validate(produced[key], "missing input #{key}") }
-    outputs.each do |key|
-      validate(!produced[key], "duplicate output #{key}")
-      produced[key] = name
-    end
-  end
-  validate(verifying, 'no verifier')
-  steps
-end
+require_relative 'receipt'
 
 def run_pipeline(manifest, source, destination)
-  receipt = {'api'=>'quicklean/v1', 'status'=>'failed', 'plugins'=>[]}
-  steps = validate_pipeline(JSON.parse(File.read(manifest)))
+  bytes = File.binread(manifest)
+  receipt = QuickLean::Receipt.new(bytes)
+  passed = false
+  steps = validate_pipeline(JSON.parse(bytes))
   base = File.dirname(File.realpath(manifest))
   root = File.realpath(source)
   artifacts = {}
   Dir.mktmpdir('quicklean-') do |tmp|
-    steps.each do |step|
+    execute = lambda do |step, result|
       name = step['name']
-      entry = {'name'=>name, 'role'=>step['role'], 'status'=>'failed', 'artifacts'=>{}}
-      receipt['plugins'] << entry
+      entry = receipt.start(step)
       input, output = %w[in out].map { |dir| File.join(tmp, name, dir) }
       FileUtils.mkdir_p([input,output])
-      step['inputs'].each { |key| FileUtils.cp(artifacts.fetch(key), input) }
+      step['inputs'].each do |key|
+        next if result && !artifacts.key?(key)
+        FileUtils.cp(artifacts.fetch(key), input)
+        entry['inputs'][key] = QuickLean::Receipt.digest(File.join(input,key))
+      end
       env = {'QL_API'=>'quicklean/v1', 'QL_NAME'=>name, 'QL_ROLE'=>step['role'],
              'QL_SOURCE'=>root, 'QL_INPUT'=>input, 'QL_OUTPUT'=>output}
+      if result
+        env['QL_RECEIPT'] = File.join(tmp, name, 'verification.json')
+        File.write(env['QL_RECEIPT'], result)
+      end
       cmd = step['command']
       warn "QuickLean #{step['role']} #{name}"
       ok = system(env, [cmd.first, cmd.first], *cmd.drop(1), chdir: base, out: :err)
       entry['exit'] = $?.exitstatus
       validate(ok, "#{name} failed")
+      accepted = {}
       step['outputs'].each do |key|
         path = File.join(output, key)
-        validate(File.file?(path) && !File.symlink?(path) && File.size?(path), "missing output #{key}")
-        artifacts[key] = path
-        entry['artifacts'][key] = Digest::SHA256.file(path).hexdigest
+        accepted[key] = path
+        entry['artifacts'][key] = QuickLean::Receipt.digest(path)
       end
+      artifacts.merge!(accepted)
       entry['status'] = 'passed'
     end
+    receivers, checks = steps.partition { |step| step['role'] == 'result-receiver' }
+    errors = []
+    begin
+      checks.each { |step| execute.call(step, nil) }
+    rescue StandardError => e
+      errors << e.message
+    end
+    result = receipt.snapshot('verification', errors.empty?)
+    receivers.each do |step|
+      begin
+        execute.call(step, result)
+      rescue StandardError => e
+        errors << e.message
+      end
+    end
+    validate(errors.empty?, errors.join(', '))
     if destination
       Dir.mkdir(destination)
-      artifacts.each_value { |file| FileUtils.cp(file,destination) }
+      begin
+        artifacts.each_value { |file| FileUtils.cp(file,destination) }
+        QuickLean::Receipt.verify!(receipt.snapshot('final', true), bytes, destination)
+      rescue StandardError
+        FileUtils.remove_entry(destination)
+        raise
+      end
     end
-    receipt['status'] = 'passed'
+    passed = true
   end
 ensure
-  puts JSON.generate(receipt) if receipt
+  puts receipt.snapshot('final', passed) if receipt
 end
 
 if $PROGRAM_NAME == __FILE__
