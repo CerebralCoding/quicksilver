@@ -76,12 +76,15 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           cd "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          tar -xzf "$GITHUB_WORKSPACE/zig-out/packages/qpk-$QPK_VERSION-${{ matrix.target }}.tar.gz"
-          QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice" bash "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/qpk-evidence"
+          export QPK_ARCHIVE="$GITHUB_WORKSPACE/zig-out/packages/qpk-$QPK_VERSION-${{ matrix.target }}.tar.gz"
+          tar -xzf "$QPK_ARCHIVE"
+          QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice" bash "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: acceptance-${{ matrix.target }}
-          path: qpk-evidence
+          path: acceptance-${{ matrix.target }}
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -89,9 +92,28 @@ jobs:
           path: zig-out/packages/qpk-${{ env.QPK_VERSION }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
+  qualify:
+    needs: stage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: qpk-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: acceptance-*
+          path: evidence
+      - name: Require matched receipts from all three native hosts
+        run: python3 scripts/verify-qpk-receipts.py dist evidence > native.json
+
   publish:
     if: github.event_name == 'push' && github.repository == 'quicksilver-ai/quicksilver'
-    needs: stage
+    needs: qualify
     runs-on: ubuntu-24.04
     # Restrict this environment to protected qpk-v* tags and require reviewer approval.
     environment: qpk-release
@@ -106,6 +128,12 @@ jobs:
           pattern: qpk-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: acceptance-*
+          path: evidence
+      - name: Require matched receipts from all three native hosts
+        run: python3 scripts/verify-qpk-receipts.py dist evidence > native.json
       - name: Bind artifacts to source and native build run
         run: |
           version=${GITHUB_REF_NAME#qpk-v}
@@ -113,10 +141,10 @@ jobs:
           device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
           git archive --format=tar.gz HEAD > "dist/qpk-$version-source.tar.gz"
           cd dist
-          jq -n --arg repository "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" \
+          jq -n --slurpfile native ../native.json --arg repository "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" \
             --arg commit "$(git rev-parse HEAD)" --arg quickdevice "$device" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
-            '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1"}' > provenance.json
+            '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1",native:$native[0]}' > provenance.json
           for target in darwin-arm64 linux-arm64 linux-x86_64; do
             test -s "qpk-$version-$target.tar.gz"
           done

@@ -74,6 +74,8 @@ def snapshot(label, expected, approved):
     return record
 
 try:
+    if os.getenv("QPK_ARCHIVE"):
+        receipt["archive_sha256"] = sha(Path(os.environ["QPK_ARCHIVE"]))
     with tempfile.TemporaryDirectory(prefix="qpk local ") as tmp:
         work = Path(tmp)
         home = work / "home"
