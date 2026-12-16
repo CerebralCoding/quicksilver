@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+qpk=$PWD/zig-out/bin/qpk
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+pkg() {
+  mkdir -p "$1"
+  printf 'package:\n  name: %s\n  version: %s.0.0\n  license: MIT\n' "$2" "$3" > "$1/quickpack.yaml"
+}
+edge() {
+  printf '  %s:\n    source: path\n    path: %s\n    version: "^%s.0.0"\n' "$1" "$2" "$3"
+}
+pkg . app 1
+echo libs: >> quickpack.yaml
+for major in 1 2; do
+  pkg v$major shared "$major"
+  for parent in a b; do
+    name=$parent$major
+    pkg "$name" "$name" 1
+    echo libs: >> "$name/quickpack.yaml"
+    edge shared v$major "$major" >> "$name/quickpack.yaml"
+    edge "$name" "$name" 1 >> quickpack.yaml
+  done
+done
+edge chain0 chain0 1 >> quickpack.yaml
+for ((i=0; i<=70; i++)); do
+  pkg chain$i chain$i 1
+  echo libs: >> chain$i/quickpack.yaml
+  next=$(((i+1)%71))
+  edge chain$next chain$next 1 >> chain$i/quickpack.yaml
+done
+"$qpk" install
+"$qpk" tree > graph
+"$qpk" why shared > why
+test "$(wc -l < why)" -eq 8
+test "$(find .quickpack/libs -name 'shared*' -type d | wc -l)" -eq 2
+if "$qpk" path shared; then exit 1; fi
+for major in 1 2; do
+  slot=$("$qpk" path shared --from a$major)
+  test "$slot" = "$("$qpk" path shared --from b$major)"
+  cmp "$slot/quickpack.yaml" v$major/quickpack.yaml
+done
+"$qpk" why chain70 > chain
+test "$(wc -l < chain)" -eq 72
+grep -q 'chain70 -> chain0' graph
+cp quickpack.lock before
+"$qpk" install
+cmp before quickpack.lock
+"$qpk" verify
+echo 'Flat versions, deduplication, deep chain, cycle and lock replay passed'

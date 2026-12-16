@@ -21,6 +21,9 @@ const USAGE =
     \\qpk (Quickpack) — Package manager, script runner & runtime updater for Quicksilver
     \\
     \\Usage:
+    \\  qpk tree                                 Show locked dependency edges and local paths
+    \\  qpk why <name>                           Show all parents back to the project
+    \\  qpk path <name> [--from <parent>]        Print the selected local installation path
     \\  qpk patch edit <dep> <file>              Copy installed file into patches/<dep>/ for editing
     \\  qpk patch add <dep> <diff>               Register a project-relative unified diff
     \\  qpk patch list <dep>                     Show patches in application order
@@ -1442,6 +1445,9 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "add")) {
         try cmdAdd(gpa, io, init.environ_map, rest);
         return;
+    }
+    if (std.mem.eql(u8, cmd, "tree") or std.mem.eql(u8, cmd, "why") or std.mem.eql(u8, cmd, "path")) {
+        return @import("graph.zig").run(gpa, io, cmd, rest);
     }
     if (std.mem.eql(u8, cmd, "patch")) {
         var project = try readManifest(gpa, io);

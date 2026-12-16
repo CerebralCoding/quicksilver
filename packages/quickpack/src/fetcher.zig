@@ -50,6 +50,7 @@ pub const FetchError = error{
 
 pub const InstallOptions = struct {
     /// Existing lockfile entry for this dependency (honored on `qpk install` when still valid).
+    store_name: ?[]const u8 = null,
     pinned_lock: ?*const manifest.LockEntry = null,
     /// When true (`qpk update`), ignores `pinned_lock` and re-resolves the highest satisfying SemVer tag.
     allow_update: bool = false,
@@ -763,7 +764,7 @@ pub fn installDepWithOptions(
     const install_rel = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{
         store_root,
         dep.kind.storeSubdir(),
-        dep.name,
+        options.store_name orelse dep.name,
     });
     errdefer allocator.free(install_rel);
 
@@ -1236,7 +1237,7 @@ pub fn installDepWithOptions(
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`, including post-patch files!).
     const final_digest = if (ran_build or wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
-    const name_dup = try allocator.dupe(u8, dep.name);
+    const name_dup = try allocator.dupe(u8, options.store_name orelse dep.name);
     errdefer allocator.free(name_dup);
     const subdir_dup = if (dep.subdir) |sd| try allocator.dupe(u8, sd) else null;
     errdefer if (subdir_dup) |sd| allocator.free(sd);
@@ -1261,9 +1262,25 @@ pub fn installDepWithOptions(
     };
 }
 
-// ── Recursive Transitive Dependency Graph Resolver ───────────────────────────
+// ── Iterative Transitive Dependency Graph Resolver ───────────────────────────
 
-const MAX_TRANSITIVE_DEPTH: usize = 32;
+// Lock entries and store slots use a single name. Only ranges and endpoint
+// filters may differ once both edges have matched the active target.
+fn installIdentity(a: Allocator, dep: *const manifest.DepSpec) FetchError![32]u8 {
+    var input = dep.*;
+    input.version = null;
+    input.endpoints = .empty;
+    var buf: [1]manifest.DepSpec = undefined; var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf); deps.appendAssumeCapacity(input);
+    const view: manifest.Manifest = .{
+        .allocator = a, .name = input.name, .version = input.name,
+        .deps = deps,
+    };
+    const bytes = view.serialize(a) catch return FetchError.OutOfMemory;
+    defer a.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
 
 const DepRequirement = struct {
     requester: []u8,
@@ -1276,6 +1293,7 @@ const DepRequirement = struct {
 };
 
 const ResolvedNode = struct {
+    identity: [32]u8,
     name: []u8,
     kind: manifest.DepKind,
     source: manifest.SourceKind,
@@ -1304,17 +1322,20 @@ const ResolvedNode = struct {
 };
 
 const GraphResolver = struct {
+    const Frame = struct { project: manifest.Manifest, parent: []const u8, next: usize = 0 };
+
     allocator: Allocator,
     io: std.Io,
     active_endpoint: []const u8,
     options: InstallOptions,
     lockfile: *manifest.Lockfile,
-    in_progress: std.ArrayListUnmanaged([]const u8) = .empty,
+    frames: std.ArrayListUnmanaged(Frame) = .empty,
     resolved_nodes: std.StringArrayHashMapUnmanaged(ResolvedNode) = .empty,
     installed_count: usize = 0,
 
     fn deinit(self: *GraphResolver) void {
-        self.in_progress.deinit(self.allocator);
+        for (self.frames.items) |*frame| frame.project.deinit();
+        self.frames.deinit(self.allocator);
         var it = self.resolved_nodes.iterator();
         while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
@@ -1323,11 +1344,30 @@ const GraphResolver = struct {
         self.resolved_nodes.deinit(self.allocator);
     }
 
-    fn isInProgress(self: *const GraphResolver, key: []const u8) bool {
-        for (self.in_progress.items) |active| {
-            if (std.mem.eql(u8, active, key)) return true;
+    fn drain(self: *GraphResolver) FetchError!void {
+        while (self.frames.items.len > 0) {
+            const frame = &self.frames.items[self.frames.items.len - 1];
+            if (frame.next == frame.project.deps.items.len) {
+                frame.project.deinit();
+                _ = self.frames.pop();
+                continue;
+            }
+            const child = &frame.project.deps.items[frame.next];
+            frame.next += 1;
+            try self.visitDep(child, frame.parent, true);
         }
-        return false;
+    }
+
+    fn printChain(self: *GraphResolver, requester: []const u8) void {
+        var name = requester;
+        var remaining = self.resolved_nodes.count();
+        std.debug.print("  via {s}", .{name});
+        while (remaining > 0) : (remaining -= 1) {
+            const node = self.resolved_nodes.get(name) orelse break;
+            name = node.requirements.items[0].requester;
+            std.debug.print(" <- {s}", .{name});
+        }
+        std.debug.print("\n", .{});
     }
 
     fn printVersionConflict(
@@ -1353,81 +1393,42 @@ const GraphResolver = struct {
         std.debug.print("  - '{s}' requires '{s}'\n", .{ new_requester, new_range });
     }
 
-    fn checkAndMergeDiamond(
-        self: *GraphResolver,
-        key: []const u8,
-        dep: *const manifest.DepSpec,
-        requester_name: []const u8,
-        is_transitive: bool,
-        in_cycle: bool,
-    ) FetchError!void {
-        const existing = self.resolved_nodes.getPtr(key) orelse return;
-        if (dep.version) |new_range| {
-            var compatible = false;
-            if (existing.resolved_version) |rv| {
-                compatible = semver.satisfies(self.allocator, rv, new_range) catch return FetchError.InvalidVersion;
+    // Never replace a materialized node when a later branch needs a different
+    // version. Its outgoing edges describe the version already on disk.
+    fn slot(self: *GraphResolver, dep: *const manifest.DepSpec, identity: [32]u8, requester: []const u8, buf: *[128]u8) FetchError![]const u8 {
+        const marker = "__qpk_";
+        if (std.mem.indexOf(u8, dep.name, marker) != null) return FetchError.MissingSourceField;
+        const first = self.resolved_nodes.getPtr(dep.name) orelse return dep.name;
+        const same = std.mem.eql(u8, &identity, &first.identity);
+        const range = dep.version;
+        if (same and (range == null or (first.resolved_version != null and
+            (semver.satisfies(self.allocator, first.resolved_version.?, range.?) catch return FetchError.InvalidVersion)))) return dep.name;
+
+        if (range != null and first.kind == dep.kind and first.source == dep.source and
+            (dep.kind == .lib or dep.kind == .asset or dep.kind == .model or dep.kind == .weight) and
+            (dep.source == .git or dep.source == .github or !same))
+        {
+            // Reuse a compatible alternate before creating another flat sibling.
+            var it = self.resolved_nodes.iterator();
+            while (it.next()) |item| {
+                const n = item.value_ptr;
+                if (!std.mem.eql(u8, &identity, &n.identity)) continue;
+                const version = n.resolved_version orelse continue;
+                if (semver.satisfies(self.allocator, version, range.?) catch return FetchError.InvalidVersion)
+                    return item.key_ptr.*;
             }
-            if (!compatible) {
-                // For git/GitHub sources not currently in a cycle, attempt to find a tag satisfying
-                // ALL accumulated diamond ranges before declaring a version conflict.
-                var re_resolved = false;
-                if (!in_cycle and (dep.source == .github or dep.source == .git)) {
-                    var prev_ranges: std.ArrayListUnmanaged([]const u8) = .empty;
-                    defer prev_ranges.deinit(self.allocator);
-                    for (existing.requirements.items) |req| {
-                        if (req.version_range) |vr| {
-                            try prev_ranges.append(self.allocator, vr);
-                        }
-                    }
-                    var new_ent: ?manifest.LockEntry = installDepWithOptions(self.allocator, self.io, dep, self.active_endpoint, .{
-                        .pinned_lock = null,
-                        .allow_update = true,
-                        .store_root = self.options.store_root,
-                        .extra_version_ranges = prev_ranges.items,
-                        .run_builds = self.options.run_builds,
-                        .license_policy = self.options.license_policy,
-                        .recipe_env = self.options.recipe_env,
-                    }) catch |err| switch (err) {
-                        FetchError.VersionResolutionFailed => null,
-                        else => return err,
-                    };
-                    if (new_ent) |*ent| {
-                        var ent_owned = true;
-                        errdefer if (ent_owned) ent.deinit(self.allocator);
-
-                        // Preserve previously recorded requesters & direct/transitive classification.
-                        var combined_transitive = is_transitive;
-                        if (self.lockfile.findEntry(dep.name)) |prev_lock| {
-                            if (!prev_lock.transitive) combined_transitive = false;
-                            for (prev_lock.required_by.items) |prev_req| {
-                                try ent.addRequester(self.allocator, prev_req);
-                            }
-                        }
-                        ent.transitive = combined_transitive;
-                        try ent.addRequester(self.allocator, requester_name);
-
-                        if (ent.version) |new_ver| {
-                            const ver_dup = try self.allocator.dupe(u8, new_ver);
-                            if (existing.resolved_version) |old_v| self.allocator.free(old_v);
-                            existing.resolved_version = ver_dup;
-                        }
-                        try self.lockfile.upsert(ent.*);
-                        ent_owned = false;
-                        re_resolved = true;
-                    }
-                }
-                if (!re_resolved) {
-                    printVersionConflict(dep, existing, requester_name, new_range);
-                    return FetchError.DependencyVersionConflict;
-                }
-            }
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(&identity);
+            h.update(range.?);
+            var digest: [32]u8 = undefined;
+            h.final(&digest);
+            const key = std.fmt.bufPrint(buf, "{s}" ++ marker ++ "{x}", .{dep.name, digest[0..12]}) catch return FetchError.MissingSourceField;
+            if (!self.resolved_nodes.contains(key)) return key;
         }
-
-        try existing.appendRequirement(self.allocator, requester_name, dep.version);
-        if (self.lockfile.findEntryMut(dep.name)) |lock_ent| {
-            if (!is_transitive) lock_ent.transitive = false;
-            try lock_ent.addRequester(self.allocator, requester_name);
-        }
+        printVersionConflict(dep, first, requester, range orelse "(different install inputs)");
+        for (first.requirements.items) |req| self.printChain(req.requester);
+        self.printChain(requester);
+        return FetchError.DependencyVersionConflict;
     }
 
     fn visitDep(
@@ -1435,9 +1436,7 @@ const GraphResolver = struct {
         dep: *const manifest.DepSpec,
         requester_name: []const u8,
         is_transitive: bool,
-        depth: usize,
     ) FetchError!void {
-        if (depth > MAX_TRANSITIVE_DEPTH) return FetchError.IoFailed;
         if (!manifest.isSafeName(dep.name)) return FetchError.MissingSourceField;
         if (!dep.matchesEndpoint(self.active_endpoint)) {
             std.debug.print("qpk: skipping [{s}] {s} (endpoints filter does not match '{s}')\n", .{
@@ -1455,32 +1454,16 @@ const GraphResolver = struct {
             parsed_r.deinit(self.allocator);
         }
 
-        const key = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{
-            dep.kind.sectionPrefix(),
-            dep.name,
-        });
-        defer self.allocator.free(key);
-
-        // 1. Cycle detection: break cleanly without infinite recursion while still checking range compatibility.
-        if (self.isInProgress(key)) {
-            std.debug.print("qpk: cycle detected ({s} -> {s}/{s}); reusing active resolution\n", .{
-                requester_name,
-                dep.kind.sectionPrefix(),
-                dep.name,
-            });
-            try self.checkAndMergeDiamond(key, dep, requester_name, is_transitive, true);
+        const identity = try installIdentity(self.allocator, dep);
+        var buf: [128]u8 = undefined;
+        const key = try self.slot(dep, identity, requester_name, &buf);
+        if (self.resolved_nodes.getPtr(key)) |existing| {
+            try existing.appendRequirement(self.allocator, requester_name, dep.version);
+            const locked = self.lockfile.findEntryMut(key) orelse return FetchError.IoFailed;
+            if (!is_transitive) locked.transitive = false;
+            try locked.addRequester(self.allocator, requester_name);
             return;
         }
-
-        // 2. Diamond dependency: verify SemVer compatibility across all requesters and record `required_by`.
-        if (self.resolved_nodes.contains(key)) {
-            try self.checkAndMergeDiamond(key, dep, requester_name, is_transitive, false);
-            return;
-        }
-
-        // 3. Fresh node: push onto active stack, install, scan, record lock entry, then recurse on child manifest.
-        try self.in_progress.append(self.allocator, key);
-        defer _ = self.in_progress.pop();
 
         const verb = if (self.options.allow_update) "updating" else "installing";
         if (dep.subdir) |sd| {
@@ -1504,8 +1487,9 @@ const GraphResolver = struct {
             });
         }
 
-        const pinned = if (self.options.allow_update) null else self.lockfile.findEntry(dep.name);
+        const pinned = if (self.options.allow_update) null else self.lockfile.findEntry(key);
         var lock_ent = try installDepWithOptions(self.allocator, self.io, dep, self.active_endpoint, .{
+            .store_name = key,
             .pinned_lock = pinned,
             .allow_update = self.options.allow_update,
             .store_root = self.options.store_root,
@@ -1534,6 +1518,7 @@ const GraphResolver = struct {
             errdefer self.allocator.free(node_install_path);
             const node_resolved_ver = if (lock_ent.version) |lv| try self.allocator.dupe(u8, lv) else null;
             break :blk_node .{
+                .identity = identity,
                 .name = node_name,
                 .kind = dep.kind,
                 .source = dep.source,
@@ -1593,17 +1578,15 @@ const GraphResolver = struct {
             };
         };
         if (child_manifest_opt) |*child_m| {
-            defer child_m.deinit();
-            for (child_m.deps.items) |*child_dep| {
-                try self.visitDep(child_dep, dep.name, true, depth + 1);
-            }
+            errdefer child_m.deinit();
+            try self.frames.append(self.allocator, .{ .project = child_m.*, .parent = key_owned });
         }
     }
 };
 
-/// Recursively resolves and installs dependencies declared in `root_manifest` (optionally filtered by
+/// Iteratively resolves and installs dependencies declared in `root_manifest` (optionally filtered by
 /// `filter_names`) plus all transitive dependencies declared in each installed `<pkg>/quickpack.yaml`.
-/// Handles cycles cleanly, enforces SemVer diamond compatibility (`FetchError.DependencyVersionConflict`),
+/// Shares compatible diamond edges, splits versioned branches, and checks singleton conflicts,
 /// runs the paranoid security scanner on every package, and records `transitive` + `required_by` in `lockfile`.
 pub fn installManifestDeps(
     allocator: Allocator,
@@ -1640,8 +1623,10 @@ pub fn installManifestDeps(
             }
             if (!want) continue;
         }
-        try resolver.visitDep(d, root_manifest.name, false, 0);
+        try resolver.visitDep(d, root_manifest.name, false);
     }
+    std.mem.reverse(GraphResolver.Frame, resolver.frames.items);
+    try resolver.drain();
     return resolver.installed_count;
 }
 
