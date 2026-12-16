@@ -35,7 +35,8 @@ struct QsMlxQmmParams {
   int M;
   int k_partition_size;
   int64_t split_k_partition_stride;
-  int64_t _pad0;
+  int swizzle_log;
+  int tiles_n;
 };
 
 struct QsMlxQmmSplitKAccumParams {
@@ -2188,6 +2189,16 @@ template <int bits, bool SPLITK, typename OutT>
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
 
+  if (p.swizzle_log > 0) {
+    const uint s = uint(p.swizzle_log);
+    const uint tile = 1u << s;
+    const uint tid_n = tid.x >> s;
+    const uint tid_m = (tid.y << s) + (tid.x & (tile - 1u));
+    if (int(tid_m) * BM >= p.M || int(tid_n) >= p.tiles_n) return;
+    tid.x = tid_n;
+    tid.y = tid_m;
+  }
+
   threadgroup bfloat Ws[2 * BN * BK_padded] __attribute__((aligned(16)));
 
   if constexpr (SPLITK) {
@@ -2223,6 +2234,16 @@ template <int bits, int BM, bool aligned_N>
   constexpr int WN = 2;
   constexpr int BK_padded = (BK + 16 / sizeof(bfloat));
 
+  if (p.swizzle_log > 0) {
+    const uint s = uint(p.swizzle_log);
+    const uint tile = 1u << s;
+    const uint tid_n = tid.x >> s;
+    const uint tid_m = (tid.y << s) + (tid.x & (tile - 1u));
+    if (int(tid_m) * BM >= p.M || int(tid_n) >= p.tiles_n) return;
+    tid.x = tid_n;
+    tid.y = tid_m;
+  }
+
   threadgroup bfloat Ws[BN * BK_padded];
   qmm_t_nax_tgp_impl<bfloat, group_size, bits, aligned_N, bfloat, BM, BK, BN, WM, WN>(
       w, scales, biases, x, y, Ws, p.K, p.N, p.M, p.K, tid, simd_gid, simd_lid);
@@ -2249,6 +2270,16 @@ template <bool SPLITK, typename OutT>
   constexpr int GS = 1;
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+
+  if (p.swizzle_log > 0) {
+    const uint s = uint(p.swizzle_log);
+    const uint tile = 1u << s;
+    const uint tid_n = tid.x >> s;
+    const uint tid_m = (tid.y << s) + (tid.x & (tile - 1u));
+    if (int(tid_m) * BM >= p.M || int(tid_n) >= p.tiles_n) return;
+    tid.x = tid_n;
+    tid.y = tid_m;
+  }
 
   threadgroup int8_t Ws[2 * BN * (BK + 16)] __attribute__((aligned(16)));
   threadgroup bfloat Sb[2 * GS * BN] __attribute__((aligned(16)));
