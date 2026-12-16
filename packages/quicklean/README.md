@@ -1,5 +1,9 @@
 # QuickLean
 
+QuickLean runs a versioned [generator and verifier pipeline](plugins/README.md). The [default manifest](pipeline.json) uses the [Zig and Metal libraries](ast/vendor/README.md) with Quicksilver-specific contracts. Run `qpk run test-plugins` to check the interface.
+Run `qpk run coverage` to generate the [source linkage report](coverage/README.md).
+
+
 Run `MLX_SRC=/path/to/mlx bash packages/quicklean/check.sh` from the Quicksilver root on a queued Mac. QuickLean looks for the repository sources under `../../src`. For a separate Quickpack installation, set `QUICKSILVER_ROOT` to the absolute path of the checkout being verified.
 
 ## Quickpack

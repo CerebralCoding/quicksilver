@@ -1,0 +1,19 @@
+{
+  "api": "quicklean/v1",
+  "plugins": [
+    {
+      "name": "source-contracts",
+      "role": "generator",
+      "command": ["bash", "extract.sh", "--test"],
+      "inputs": [],
+      "outputs": ["GeneratedAlias.lean", "GeneratedMathOrder.lean", "links.tsv"]
+    },
+    {
+      "name": "lean-audit",
+      "role": "verifier",
+      "command": ["bash", "verify.sh"],
+      "inputs": ["GeneratedAlias.lean", "GeneratedMathOrder.lean"],
+      "outputs": ["audit.log"]
+    }
+  ]
+}

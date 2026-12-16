@@ -1,0 +1,7 @@
+{
+  "api": "quicklean/v1",
+  "plugins": [
+    {"name":"example","role":"generator","command":["bash","generate.sh"],"inputs":[],"outputs":["Example.lean"]},
+    {"name":"lean","role":"verifier","command":["bash","verify.sh"],"inputs":["Example.lean"],"outputs":[]}
+  ]
+}

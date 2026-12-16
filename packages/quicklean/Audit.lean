@@ -41,6 +41,10 @@ run_cmd do
                `QuicksilverProofs.Protocols.nibble_roundtrip] do
     unless (env.find? name).any (fun c => c.isTheorem) do
       throwError "missing theorem {name}"
+    if let some info := env.find? name then
+      for ref in info.type.getUsedConstants do
+        if ref.getPrefix == name.getPrefix then
+          IO.println s!"QUICKLEAN_LINK {ref} {name}"
   for (name, info) in env.constants do
     if !(`QuicksilverProofs).isPrefixOf name then continue
     if let .axiomInfo _ := info then throwError "custom axiom {name}"
