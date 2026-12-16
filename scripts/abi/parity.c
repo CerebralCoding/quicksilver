@@ -135,7 +135,7 @@ static void memory_checks(void) {
     size_t active,peak,cached,previous,restored;
     OK(mlx_get_active_memory(&active));
     OK(mlx_get_peak_memory(&peak));
-    assert(peak>=active);
+    assert(active>0 && peak>=active);
     OK(mlx_reset_peak_memory());
     OK(mlx_get_peak_memory(&peak));
     assert(peak==0);
