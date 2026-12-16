@@ -7,6 +7,12 @@ import sys
 
 source = (Path(__file__).parent / "QuicksilverProofs/Quickpack.lean").read_text()
 cases = [
+    ("unknown_rejected", "observation == some true", "observation != some false"),
+    ("first_wins", "candidate.score ≥ other.score", "candidate.score > other.score"),
+    ("winner_sound", "if eligible candidate then", "if true then"),
+    ("offline_plan", "else .refuse", "else .fetch"),
+    ("frozen_preserves", "⟨decision, disk⟩", "⟨decision, some wanted⟩"),
+    ("canonical_twice", "ids.mergeSort", "(0 :: ids).mergeSort"),
     ("release_exists", "if fits wanted v then some v", "if false then some v"),
     ("override_last", "if change.applies then change.choice else current", "current"),
     ("exact_source", "candidate.repo = wanted.repo", "True"),

@@ -12,12 +12,15 @@ lake env lean QuicksilverProofs/Quickpack.lean
 python3 qpk-mutations.py "$(command -v lake)"
 ```
 
-At the integration gate run `bash check.sh --lean-only` from the same directory. This imports the module, requires fourteen named theorems in Audit.lean, checks transitive axioms and runs the mutations. The default extraction pipeline also uses verify.sh. Expect a clean baseline and sixteen targeted rejections. A missing mutation site, unexpected success, or first error outside the intended theorem fails the gate.
+At the integration gate run `bash check.sh --lean-only` from the same directory. This imports the module, requires twenty-one named theorems in Audit.lean, checks transitive axioms and runs the mutations. The default extraction pipeline also uses verify.sh. Expect a clean baseline and twenty-two targeted rejections. A missing mutation site, unexpected success, or first error outside the intended theorem fails the gate.
 
 ## What the proofs cover
 
 | Contract | Property | Runtime validation still required |
 |---|---|---|
+| Q1 canonical_twice | Sorting name ranks twice gives the same order as sorting once. | Lock encoding and mapping names to ranks need byte-level comparisons. |
+| Q1 frozen_preserves, frozen_invalid, offline_plan | Frozen plans preserve disk state and reject invalid locks. Disconnected plans cannot fetch. | Check network access and filesystem effects separately. |
+| Q2 unknown_rejected, first_wins, winner_sound | Unknown required observations disqualify a candidate. The earlier of equal scores wins the comparison. Every selected profile satisfies each required predicate. | Test how probes populate predicates and how the implementation computes specificity scores. |
 | Q1 range_sound, release_exists, highest_compatible | A nonempty compatible subset yields the highest matching release from a descending list using half-open bounds. | The parser, prerelease rules, tag ordering and Git selection use executable fixtures. |
 | Q1 sharing_exact | A shared slot requires equal pins and equal versions. | Exercise versioned diamonds, distinct sources and flat paths. |
 | Q2 override_last, override_miss, exact_source | Later matching choices replace earlier ones, misses preserve the choice, and an exact tag matches both the source and tag. | Validate actual kernel files and lock commits with two local Git repositories. |

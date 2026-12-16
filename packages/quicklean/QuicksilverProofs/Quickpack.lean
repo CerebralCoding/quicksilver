@@ -219,4 +219,93 @@ theorem rejected_keeps_roots (r : Roots) (a : Attempt) (bad : Check)
   have allOK := List.all_eq_true.mp ok.2.2.2 bad member
   simp [reject] at allOK
 
+-- IDs represent the ordinal positions of distinct package names in byte order.
+def canonical (ids : List Nat) := ids.mergeSort
+
+theorem canonical_twice (ids : List Nat) :
+    canonical (canonical ids) = canonical ids := by
+  unfold canonical
+  apply List.mergeSort_of_pairwise
+  exact List.pairwise_mergeSort (by simp; omega) (by simp; omega) _
+
+inductive Decision where
+  | reuse | refuse | fetch
+  deriving DecidableEq
+
+def frozenPlan (wanted : Lock) (disk : Option Lock) (cache : List Pin)
+    (disconnected : Bool) : Decision × Option Lock :=
+  let decision := if offline wanted disk cache then Decision.reuse
+    else if !disconnected && decide (disk = some wanted) then .fetch else .refuse
+  ⟨decision, disk⟩
+
+theorem frozen_preserves (wanted : Lock) (disk : Option Lock) (cache : List Pin)
+    (disconnected : Bool) : (frozenPlan wanted disk cache disconnected).2 = disk := by
+  rfl
+
+theorem offline_plan (wanted : Lock) (disk : Option Lock) (cache : List Pin) :
+    (frozenPlan wanted disk cache true).1 ≠ .fetch := by
+  simp [frozenPlan]
+  split <;> simp
+
+theorem frozen_invalid (wanted : Lock) (disk : Option Lock) (cache : List Pin)
+    (disconnected : Bool) (invalid : disk ≠ some wanted) :
+    (frozenPlan wanted disk cache disconnected).1 = .refuse := by
+  simp [frozenPlan, offline, invalid]
+
+-- Each required predicate has passed, failed, or has no observation.
+structure Candidate where
+  id : Nat
+  score : Nat
+  required : List (Option Bool)
+
+def eligible (c : Candidate) : Bool :=
+  c.required.all fun observation => observation == some true
+
+theorem unknown_rejected (c : Candidate) (missing : none ∈ c.required) :
+    eligible c = false := by
+  cases h : eligible c with
+  | false => rfl
+  | true =>
+    unfold eligible at h
+    have ok := List.all_eq_true.mp h none missing
+    contradiction
+
+def prefer (candidate : Candidate) (rest : Option Candidate) : Candidate :=
+  match rest with
+  | none => candidate
+  | some other => if candidate.score ≥ other.score then candidate else other
+
+theorem first_wins (candidate other : Candidate) (tie : candidate.score = other.score) :
+    prefer candidate (some other) = candidate := by
+  simp [prefer, tie]
+
+def winner : List Candidate → Option Candidate
+  | [] => none
+  | candidate :: rest =>
+    if eligible candidate then some (prefer candidate (winner rest)) else winner rest
+
+theorem winner_sound (candidates : List Candidate) (chosen : Candidate)
+    (picked : winner candidates = some chosen) :
+    chosen ∈ candidates ∧ ∀ p ∈ chosen.required, p = some true := by
+  have valid (c : Candidate) (ok : eligible c = true) :
+      ∀ p ∈ c.required, p = some true := by
+    simpa [eligible] using ok
+  induction candidates generalizing chosen with
+  | nil => simp [winner] at picked
+  | cons c cs ih =>
+    simp only [winner] at picked
+    split at picked
+    · rename_i good
+      have fromHead : c ∈ c :: cs ∧ ∀ p ∈ c.required, p = some true :=
+        ⟨List.mem_cons_self, valid c good⟩
+      cases h : winner cs with
+      | none => simp [h, prefer] at picked; subst chosen; exact fromHead
+      | some other =>
+        simp only [h, prefer, Option.some.injEq] at picked
+        split at picked
+        · subst chosen; exact fromHead
+        · subst chosen
+          exact ⟨List.mem_cons_of_mem _ (ih other h).1, (ih other h).2⟩
+    · exact ⟨List.mem_cons_of_mem _ (ih chosen picked).1, (ih chosen picked).2⟩
+
 end QuicksilverProofs.Quickpack
