@@ -110,24 +110,6 @@ fn containsIdentifier(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Identifier-bounded search for `prefix ++ suffix` (prevents `x_shape` matching `aux_shape`).
-fn containsIdentConcat(haystack: []const u8, prefix: []const u8, suffix: []const u8) bool {
-    const total = prefix.len + suffix.len;
-    if (total == 0 or total > haystack.len) return false;
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, haystack, pos, prefix)) |idx| {
-        const before_ok = (idx == 0) or !isIdentChar(haystack[idx - 1]);
-        const after = idx + prefix.len;
-        const end = after + suffix.len;
-        if (before_ok and end <= haystack.len and std.mem.eql(u8, haystack[after..end], suffix)) {
-            const after_ok = (end == haystack.len) or !isIdentChar(haystack[end]);
-            if (after_ok) return true;
-        }
-        pos = idx + 1;
-    }
-    return false;
-}
-
 /// Generate standalone MSL source & mangled entry point for a `KernelDesc`.
 pub fn generateSource(
     allocator: std.mem.Allocator,
@@ -142,13 +124,7 @@ pub fn generateSource(
 
     const shape_infos = allocator.alloc(ShapeInfo, inputs.len) catch return Error.OutOfMemory;
     errdefer allocator.free(shape_infos);
-    for (desc.input_names, 0..) |iname, i| {
-        shape_infos[i] = .{
-            .has_shape = containsIdentConcat(desc.source, iname, "_shape"),
-            .has_strides = containsIdentConcat(desc.source, iname, "_strides"),
-            .has_ndim = containsIdentConcat(desc.source, iname, "_ndim"),
-        };
-    }
+    computeShapeInfosWithHeader(desc.header, desc.source, desc.input_names, shape_infos);
 
     // Build deterministic mangled kernel name using Zig 0.17.1 `std.Io.Writer.Allocating`.
     var name_aw: std.Io.Writer.Allocating = .init(allocator);
@@ -339,16 +315,43 @@ pub fn generateSource(
     };
 }
 
-/// Precompute `_shape`/`_strides`/`_ndim` usage flags once per kernel definition.
-pub fn computeShapeInfos(source: []const u8, input_names: []const []const u8, out: []ShapeInfo) void {
+/// Precompute `_shape`/`_strides`/`_ndim` usage flags once per kernel definition,
+/// scanning ONLY active, non-comment preprocessor branches (`#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`)
+/// seeded with macros from `header` + `source` (and conservatively scanning both branches on unknown macros).
+/// Prevents inactive `#if` branches in multi-kernel `.metal` files (e.g. `QSA_KERNEL == 37` with
+/// `#define QSA_TREE_BATCH_NO_STRIDES 1` at 29 inputs + 2 outputs = 31 Metal buffers) from adding
+/// phantom `_shape`/`_strides`/`_ndim` buffer slots that trigger `Error.BufferSlotOverflow`.
+fn seedPreludeMacros(macros: *MacroTable) void {
+    // Pre-seed macros always defined by `PRELUDE_MSL` (`metal/qs_prelude.h`).
+    macros.define("METAL_FUNC", null);
+    macros.define("MLX_MTL_PRAGMA_UNROLL", null);
+}
+
+fn isBuiltinCompilerMacro(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "__");
+}
+
+pub fn computeShapeInfosWithHeader(
+    header: []const u8,
+    source: []const u8,
+    input_names: []const []const u8,
+    out: []ShapeInfo,
+) void {
     const n = @min(input_names.len, out.len);
-    for (input_names[0..n], 0..) |iname, i| {
-        out[i] = .{
-            .has_shape = containsIdentConcat(source, iname, "_shape"),
-            .has_strides = containsIdentConcat(source, iname, "_strides"),
-            .has_ndim = containsIdentConcat(source, iname, "_ndim"),
-        };
+    for (out[0..n]) |*si| si.* = .{};
+    var macros: MacroTable = .{};
+    seedPreludeMacros(&macros);
+    if (header.len > 0) {
+        // Header runs at file scope: collect macros and scan active `#define` RHS (which may expand
+        // inside the kernel body), but do NOT match file-scope helper locals/params like `Q_strides`.
+        _ = scanSourceActive(header, input_names[0..n], &macros, true, false, out[0..n], false);
     }
+    _ = scanSourceActive(source, input_names[0..n], &macros, true, false, out[0..n], true);
+}
+
+/// Precompute `_shape`/`_strides`/`_ndim` usage flags once per kernel definition (no separate header).
+pub fn computeShapeInfos(source: []const u8, input_names: []const []const u8, out: []ShapeInfo) void {
+    computeShapeInfosWithHeader("", source, input_names, out);
 }
 
 /// Infer which input tensor slots may be mutated in place by a custom Metal kernel.
@@ -369,7 +372,7 @@ const MacroEntry = struct {
 };
 
 const MacroTable = struct {
-    const MAX_MACROS: usize = 128;
+    const MAX_MACROS: usize = 256;
     entries: [MAX_MACROS]MacroEntry = @splat(.{}),
     len: usize = 0,
     overflowed: bool = false,
@@ -707,13 +710,13 @@ const PpExprParser = struct {
                 }
                 if (nm.len == 0) return null;
                 if (self.macros.lookup(nm) != null) return 1;
-                if (self.macros.overflowed) return null;
+                if (self.macros.overflowed or isBuiltinCompilerMacro(nm)) return null;
                 return if (self.unknown_is_zero) 0 else null;
             }
             if (std.mem.eql(u8, ident, "true")) return 1;
             if (std.mem.eql(u8, ident, "false")) return 0;
             if (self.macros.lookup(ident)) |e| return e.int_val;
-            if (self.macros.overflowed) return null;
+            if (self.macros.overflowed or isBuiltinCompilerMacro(ident)) return null;
             return if (self.unknown_is_zero) 0 else null;
         }
         return null;
@@ -807,6 +810,20 @@ fn sliceContainsCodeToken(haystack: []const u8, needle: []const u8, require_lead
     return false;
 }
 
+fn skipQuotedLiteral(s: []const u8, start: usize) usize {
+    const quote = s[start];
+    var i = start + 1;
+    while (i < s.len) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 2;
+            continue;
+        }
+        if (s[i] == quote) return i + 1;
+        i += 1;
+    }
+    return s.len;
+}
+
 /// Scan `src` for non-const `(device T*)<ident>` pointer casts in active, non-comment code outside
 /// Metal 4 `tensor<...>` / typedef'd tensor view constructors and `decltype(...)`, setting bit `i`
 /// ONLY for matching `input_names[i]`. Respects `#if`/`#elif`/`#else`/`#endif` directives using
@@ -817,6 +834,8 @@ fn scanSourceActive(
     macros: *MacroTable,
     unknown_is_zero: bool,
     do_cast_scan: bool,
+    shape_infos: ?[]ShapeInfo,
+    shape_scan_code: bool,
 ) ScanResult {
     var out: ScanResult = .{};
     var stack: [64]PpFrame = @splat(.{});
@@ -825,9 +844,9 @@ fn scanSourceActive(
 
     var line_start: usize = 0;
     while (line_start < src.len) {
-        const line_nl = std.mem.indexOfScalarPos(u8, src, line_start, '\n') orelse src.len;
-        const line_end = if (line_nl < src.len) line_nl + 1 else src.len;
-        const line = src[line_start..line_nl];
+        var line_nl = std.mem.indexOfScalarPos(u8, src, line_start, '\n') orelse src.len;
+        var line_end = if (line_nl < src.len) line_nl + 1 else src.len;
+        var line = src[line_start..line_nl];
         const cur_active = (depth == 0) or stack[depth - 1].branch_active;
 
         // Check whether this line starts a preprocessor directive (outside a block comment).
@@ -837,6 +856,18 @@ fn scanSourceActive(
             while (p < line.len and (line[p] == ' ' or line[p] == '\t' or line[p] == '\r')) : (p += 1) {}
             if (p < line.len and line[p] == '#') {
                 is_directive = true;
+                // Splice backslash-continued physical lines (`\` immediately before `\n` or `\r\n`)
+                // into a single logical preprocessor directive line (C/MSL translation phase 2).
+                while (line_nl < src.len) {
+                    var last = line_nl;
+                    while (last > line_start and src[last - 1] == '\r') : (last -= 1) {}
+                    if (last > line_start and src[last - 1] == '\\') {
+                        const next_nl = std.mem.indexOfScalarPos(u8, src, line_end, '\n') orelse src.len;
+                        line_nl = next_nl;
+                        line_end = if (next_nl < src.len) next_nl + 1 else src.len;
+                    } else break;
+                }
+                line = src[line_start..line_nl];
                 // Advance block comment state across this directive line (normally unchanged unless /* ... */ opens).
                 var ci = p + 1;
                 while (ci < line.len) {
@@ -845,6 +876,8 @@ fn scanSourceActive(
                             in_blk = false;
                             ci += 2;
                         } else ci += 1;
+                    } else if (line[ci] == '"' or line[ci] == '\'') {
+                        ci = skipQuotedLiteral(line, ci);
                     } else if (ci + 1 < line.len and line[ci] == '/' and line[ci + 1] == '/') {
                         break;
                     } else if (ci + 1 < line.len and line[ci] == '/' and line[ci + 1] == '*') {
@@ -890,7 +923,7 @@ fn scanSourceActive(
                             stack[depth] = .{ .parent_active = false, .branch_active = false, .taken_known = true, .uncertain = false };
                         } else if (macros.lookup(mname) != null) {
                             stack[depth] = .{ .parent_active = true, .branch_active = is_ifdef, .taken_known = is_ifdef, .uncertain = false };
-                        } else if (unknown_is_zero and !macros.overflowed) {
+                        } else if (unknown_is_zero and !macros.overflowed and !isBuiltinCompilerMacro(mname)) {
                             const take = !is_ifdef;
                             stack[depth] = .{ .parent_active = true, .branch_active = take, .taken_known = take, .uncertain = false };
                         } else {
@@ -932,23 +965,77 @@ fn scanSourceActive(
                     while (ne < rest.len and isIdentByte(rest[ne])) : (ne += 1) {}
                     const mname = rest[0..ne];
                     const is_func_macro = (ne < rest.len and rest[ne] == '(');
-                    if (mname.len > 0 and !is_func_macro) {
-                        var any_uncertain = false;
-                        for (stack[0..depth]) |fr| {
-                            if (fr.uncertain) {
-                                any_uncertain = true;
-                                break;
+                    // Scan active `#define` RHS for `<iname>_shape`/`_strides`/`_ndim` references
+                    // (e.g. `#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)`).
+                    if (shape_infos) |sis| {
+                        var di: usize = ne;
+                        var d_blk = false;
+                        while (di < rest.len) {
+                            if (d_blk) {
+                                if (di + 1 < rest.len and rest[di] == '*' and rest[di + 1] == '/') {
+                                    d_blk = false;
+                                    di += 2;
+                                } else di += 1;
+                                continue;
                             }
+                            if (rest[di] == '"' or rest[di] == '\'') {
+                                di = skipQuotedLiteral(rest, di);
+                                continue;
+                            }
+                            if (di + 1 < rest.len and rest[di] == '/' and rest[di + 1] == '/') break;
+                            if (di + 1 < rest.len and rest[di] == '/' and rest[di + 1] == '*') {
+                                d_blk = true;
+                                di += 2;
+                                continue;
+                            }
+                            if (isIdentStart(rest[di])) {
+                                const ds = di;
+                                while (di < rest.len and isIdentByte(rest[di])) : (di += 1) {}
+                                const dtok = rest[ds..di];
+                                if (std.mem.endsWith(u8, dtok, "_shape")) {
+                                    const base = dtok[0 .. dtok.len - "_shape".len];
+                                    for (input_names, 0..) |in_nm, ii| {
+                                        if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_shape = true;
+                                    }
+                                } else if (std.mem.endsWith(u8, dtok, "_strides")) {
+                                    const base = dtok[0 .. dtok.len - "_strides".len];
+                                    for (input_names, 0..) |in_nm, ii| {
+                                        if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_strides = true;
+                                    }
+                                } else if (std.mem.endsWith(u8, dtok, "_ndim")) {
+                                    const base = dtok[0 .. dtok.len - "_ndim".len];
+                                    for (input_names, 0..) |in_nm, ii| {
+                                        if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_ndim = true;
+                                    }
+                                }
+                                continue;
+                            }
+                            di += 1;
                         }
-                        var val_slice = rest[ne..];
-                        while (val_slice.len > 0 and (val_slice[0] == ' ' or val_slice[0] == '\t')) val_slice = val_slice[1..];
-                        const val: ?i64 = if (any_uncertain)
-                            null
-                        else if (val_slice.len == 0)
-                            1
-                        else
-                            evalPpExpr(val_slice, macros, unknown_is_zero);
-                        macros.define(mname, val);
+                    }
+                    if (mname.len > 0) {
+                        if (is_func_macro) {
+                            // Record function-like macros as defined (non-integer) so `#ifdef FOO`
+                            // and `#if defined(FOO)` evaluate true instead of pruning active branches.
+                            macros.define(mname, null);
+                        } else {
+                            var any_uncertain = false;
+                            for (stack[0..depth]) |fr| {
+                                if (fr.uncertain) {
+                                    any_uncertain = true;
+                                    break;
+                                }
+                            }
+                            var val_slice = rest[ne..];
+                            while (val_slice.len > 0 and (val_slice[0] == ' ' or val_slice[0] == '\t')) val_slice = val_slice[1..];
+                            const val: ?i64 = if (any_uncertain)
+                                null
+                            else if (val_slice.len == 0)
+                                1
+                            else
+                                evalPpExpr(val_slice, macros, unknown_is_zero);
+                            macros.define(mname, val);
+                        }
                     }
                 } else if (std.mem.eql(u8, kw, "undef") and cur_active) {
                     var ne: usize = 0;
@@ -959,7 +1046,7 @@ fn scanSourceActive(
         }
 
         if (!is_directive) {
-            if (!cur_active or !do_cast_scan) {
+            if (!cur_active or (!do_cast_scan and (!shape_scan_code or shape_infos == null))) {
                 // Only maintain block-comment state across skipped lines.
                 var ci: usize = 0;
                 while (ci < line.len) {
@@ -968,6 +1055,8 @@ fn scanSourceActive(
                             in_blk = false;
                             ci += 2;
                         } else ci += 1;
+                    } else if (line[ci] == '"' or line[ci] == '\'') {
+                        ci = skipQuotedLiteral(line, ci);
                     } else if (ci + 1 < line.len and line[ci] == '/' and line[ci + 1] == '/') {
                         break;
                     } else if (ci + 1 < line.len and line[ci] == '/' and line[ci + 1] == '*') {
@@ -988,6 +1077,10 @@ fn scanSourceActive(
                         } else ci += 1;
                         continue;
                     }
+                    if (line[ci] == '"' or line[ci] == '\'') {
+                        ci = skipQuotedLiteral(line, ci);
+                        continue;
+                    }
                     if (ci + 1 < line.len and line[ci] == '/' and line[ci + 1] == '/') break;
                     if (ci + 1 < line.len and line[ci] == '/' and line[ci + 1] == '*') {
                         in_blk = true;
@@ -1000,6 +1093,25 @@ fn scanSourceActive(
                         const is_s = ci;
                         while (ci < line.len and isIdentByte(line[ci])) : (ci += 1) {}
                         const tok = line[is_s..ci];
+                        if (shape_scan_code) if (shape_infos) |sis| {
+                            if (std.mem.endsWith(u8, tok, "_shape")) {
+                                const base = tok[0 .. tok.len - "_shape".len];
+                                for (input_names, 0..) |in_nm, ii| {
+                                    if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_shape = true;
+                                }
+                            } else if (std.mem.endsWith(u8, tok, "_strides")) {
+                                const base = tok[0 .. tok.len - "_strides".len];
+                                for (input_names, 0..) |in_nm, ii| {
+                                    if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_strides = true;
+                                }
+                            } else if (std.mem.endsWith(u8, tok, "_ndim")) {
+                                const base = tok[0 .. tok.len - "_ndim".len];
+                                for (input_names, 0..) |in_nm, ii| {
+                                    if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_ndim = true;
+                                }
+                            }
+                        };
+                        if (!do_cast_scan) continue;
                         if (std.mem.eql(u8, tok, "const_cast")) {
                             out.mask = 0xFFFF_FFFF;
                             return out;
@@ -1038,7 +1150,7 @@ fn scanSourceActive(
                         continue;
                     }
 
-                    if (ch == '(') {
+                    if (do_cast_scan and ch == '(') {
                         // Match `(\s*device\s+<type>*)` pointer cast (including multi-line casts).
                         const abs_pos = line_start + ci;
                         var p = abs_pos + 1;
@@ -1182,7 +1294,8 @@ fn stateInOrAllMask(input_names: []const []const u8) u32 {
 
 pub fn computeWriteInMask(source: []const u8, input_names: []const []const u8) u32 {
     var macros: MacroTable = .{};
-    const res = scanSourceActive(source, input_names, &macros, false, true);
+    seedPreludeMacros(&macros);
+    const res = scanSourceActive(source, input_names, &macros, false, true, null, false);
     var mask = res.mask;
     if (mask == 0xFFFF_FFFF) return mask;
     const inplace_zero = if (macros.lookup("INPLACE_STATE")) |e| (e.int_val != null and e.int_val.? == 0) else false;
@@ -1196,9 +1309,10 @@ pub fn computeWriteInMask(source: []const u8, input_names: []const []const u8) u
 /// evaluation from `desc.header` macros) and `desc.name`.
 pub fn computeWriteInMaskDesc(desc: KernelDesc) u32 {
     var macros: MacroTable = .{};
-    const hdr_res = scanSourceActive(desc.header, desc.input_names, &macros, true, true);
+    seedPreludeMacros(&macros);
+    const hdr_res = scanSourceActive(desc.header, desc.input_names, &macros, true, true, null, false);
     if (hdr_res.mask == 0xFFFF_FFFF) return 0xFFFF_FFFF;
-    const src_res = scanSourceActive(desc.source, desc.input_names, &macros, true, true);
+    const src_res = scanSourceActive(desc.source, desc.input_names, &macros, true, true, null, false);
     if (src_res.mask == 0xFFFF_FFFF) return 0xFFFF_FFFF;
 
     var mask = hdr_res.mask | src_res.mask;

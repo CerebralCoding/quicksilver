@@ -3059,3 +3059,141 @@ test "gpu: Wave 20 SlabPool purge-on-evict, pendingFreeBytes, committed-epoch ba
     m.qs_mlx_commit_residency();
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(m.gpuStream()));
 }
+
+test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB dispatch tuning" {
+    const MiB: usize = 1024 * 1024;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // 1. Huge-first eviction: an older 1 MiB small slab MUST survive when a newer 64 MiB huge
+    //    slab is evicted to satisfy a 32 MiB cache limit.
+    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer pool.deinit();
+    _ = pool.setCacheLimit(96 * MiB);
+
+    const small_s = try pool.acquireForGpu(1 * MiB);
+    pool.release(small_s, 0); // older lru_seq (1 MiB)
+    const huge_s = try pool.acquireForGpu(64 * MiB);
+    pool.release(huge_s, 0); // newer lru_seq (64 MiB)
+    try std.testing.expectEqual(@as(usize, 65 * MiB), pool.pooledBytes());
+
+    _ = pool.setCacheLimit(32 * MiB);
+    // Huge 64 MiB slab must be evicted first, leaving the older 1 MiB slab intact!
+    try std.testing.expectEqual(@as(usize, 1 * MiB), pool.pooledBytes());
+    const small_reuse = try pool.acquireForGpu(1 * MiB);
+    defer pool.release(small_reuse, 0);
+    try std.testing.expectEqual(small_s.buf.raw, small_reuse.buf.raw);
+
+    // 2. `mlx_empty` + `mlx_slice_update_inplace` roundtrip (zero GPU fill dispatch).
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    var dst = m.mlx_array_new();
+    defer _ = m.mlx_array_free(dst);
+    const dst_sh = [_]c_int{ 1, 2, 8, 4 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&dst, &dst_sh, 4, .float32, gs));
+
+    var vals: [32]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) * 0.5;
+    const src_sh = [_]c_int{ 1, 2, 4, 4 };
+    const src = m.mlx_array_new_data(&vals, &src_sh, 4, .float32);
+    defer _ = m.mlx_array_free(src);
+    const st0 = [_]c_int{ 0, 0, 0, 0 };
+    const sp4 = [_]c_int{ 1, 2, 4, 4 };
+    const sr4 = [_]c_int{ 1, 1, 1, 1 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(dst, src, &st0, 4, &sp4, 4, &sr4, 4, gs));
+
+    var view = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&view, dst, &st0, 4, &sp4, 4, &sr4, 4, gs));
+    var contig = m.mlx_array_new();
+    defer _ = m.mlx_array_free(contig);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&contig, view, false, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const got = m.mlx_array_data_float32(contig).?;
+    for (vals, 0..) |exp, i| {
+        try std.testing.expectEqual(exp, got[i]);
+    }
+
+    // 2b. `mlx_empty` boundary cases: scalar (`shape_num=0`) & zero-element `[1, 0, 4]`.
+    var empty_scalar = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty_scalar);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&empty_scalar, null, 0, .float32, gs));
+    try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(empty_scalar));
+
+    var empty_zero = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty_zero);
+    const zero_sh = [_]c_int{ 1, 0, 4 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&empty_zero, &zero_sh, 3, .bfloat16, gs));
+    try std.testing.expectEqual(@as(usize, 0), m.mlx_array_size(empty_zero));
+
+    // 3. `mlx_concatenate_axis` boundary cases: B=256 contiguous fast path, B=256 strided fast path, and B=257 fallback.
+    var parts257: [257]m.mlx_array = undefined;
+    for (0..257) |i| {
+        var row: [4]f32 = .{ @floatFromInt(i), @floatFromInt(i + 1), @floatFromInt(i + 2), @floatFromInt(i + 3) };
+        const rsh = [_]c_int{ 1, 4 };
+        parts257[i] = m.mlx_array_new_data(&row, &rsh, 2, .float32);
+    }
+    defer for (parts257) |p| {
+        _ = m.mlx_array_free(p);
+    };
+    const vec256 = m.mlx_vector_array_new_data(&parts257, 256);
+    defer _ = m.mlx_vector_array_free(vec256);
+    var cat256 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cat256);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&cat256, vec256, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const cat256_ptr = m.mlx_array_data_float32(cat256).?;
+    for (0..256) |i| {
+        for (0..4) |j| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(i + j)), cat256_ptr[i * 4 + j]);
+        }
+    }
+
+    // B=256 strided fast path (non-contiguous transposed 4x1 -> 1x4 inputs).
+    var strided_src: [256]m.mlx_array = undefined;
+    var strided_t: [256]m.mlx_array = undefined;
+    const perm_t = [_]c_int{ 1, 0 };
+    for (0..256) |i| {
+        var col: [4]f32 = .{ @floatFromInt(i), @floatFromInt(i + 10), @floatFromInt(i + 20), @floatFromInt(i + 30) };
+        const csh = [_]c_int{ 4, 1 };
+        strided_src[i] = m.mlx_array_new_data(&col, &csh, 2, .float32);
+        strided_t[i] = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&strided_t[i], strided_src[i], &perm_t, 2, gs));
+    }
+    defer for (0..256) |i| {
+        _ = m.mlx_array_free(strided_t[i]);
+        _ = m.mlx_array_free(strided_src[i]);
+    };
+    const vec256_s = m.mlx_vector_array_new_data(&strided_t, 256);
+    defer _ = m.mlx_vector_array_free(vec256_s);
+    var cat256_s = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cat256_s);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&cat256_s, vec256_s, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const cat256_s_ptr = m.mlx_array_data_float32(cat256_s).?;
+    for (0..256) |i| {
+        for (0..4) |j| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(i + j * 10)), cat256_s_ptr[i * 4 + j]);
+        }
+    }
+
+    // B=257 fallback path (> CONCAT_FAST_MAX).
+    const vec257 = m.mlx_vector_array_new_data(&parts257, 257);
+    defer _ = m.mlx_vector_array_free(vec257);
+    var cat257 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cat257);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&cat257, vec257, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const cat257_ptr = m.mlx_array_data_float32(cat257).?;
+    try std.testing.expectEqual(@as(f32, 256.0), cat257_ptr[256 * 4 + 0]);
+    try std.testing.expectEqual(@as(f32, 259.0), cat257_ptr[256 * 4 + 3]);
+
+    // 4. `setStreamCbDispatches` / `qs_mlx_set_stream_cb_dispatches` tune, clamp & restore.
+    const prev0 = m.setStreamCbDispatches(512);
+    const prev1 = m.qs_mlx_set_stream_cb_dispatches(99999);
+    try std.testing.expectEqual(@as(u32, 512), prev1);
+    const prev_clamped = m.qs_mlx_set_stream_cb_dispatches(0);
+    try std.testing.expectEqual(@as(u32, 8192), prev_clamped);
+    const prev2 = m.setStreamCbDispatches(prev0);
+    try std.testing.expectEqual(prev0, prev2);
+}

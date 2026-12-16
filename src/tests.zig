@@ -680,3 +680,133 @@ test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
     // >1 GiB bypasses pooling with exact allocation.
     try std.testing.expectEqual(@as(?u8, null), qs.pool.sizeClassFor(1024 * MiB + 1));
 }
+
+test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches & comments (31-buffer QSA)" {
+    const in_names = [_][]const u8{
+        "qb", "nkb", "nvb", "blkb", "metab",
+        "tk0", "tk1", "tk2", "tk3", "tk4", "tk5", "tk6", "tk7", "tk8", "tk9", "tk10", "tk11",
+        "tv0", "tv1", "tv2", "tv3", "tv4", "tv5", "tv6", "tv7", "tv8", "tv9", "tv10", "tv11",
+    };
+    const src =
+        \\#define QSA_KERNEL 37
+        \\#define QSA_TREE_BATCH_NO_STRIDES 1
+        \\#ifndef QSA_TREE_BATCH_SOLO
+        \\#define QSA_TREE_BATCH_SOLO 0
+        \\#endif
+        \\// comment mentioning qb_shape and tk0_strides
+        \\#if QSA_KERNEL == 1
+        \\  int s = qb_shape[0] + blkb_ndim;
+        \\#elif QSA_KERNEL == 37
+        \\  #if QSA_TREE_BATCH_SOLO != 0
+        \\    long st_s = qb_strides[1];
+        \\  #elif QSA_TREE_BATCH_NO_STRIDES != 0
+        \\    float acc = float(qb[0]) + float(tk0[0]) + float(tv11[0]);
+        \\    pacc[0] = acc; pml[0] = acc;
+        \\  #else
+        \\    long st0 = tk0_strides[1] + tv0_strides[1];
+        \\  #endif
+        \\#endif
+    ;
+    var infos: [in_names.len]qs.custom_kernel.ShapeInfo = undefined;
+    qs.custom_kernel.computeShapeInfosWithHeader("", src, &in_names, &infos);
+    for (infos) |si| {
+        try std.testing.expect(!si.has_shape);
+        try std.testing.expect(!si.has_strides);
+        try std.testing.expect(!si.has_ndim);
+    }
+
+    // Without QSA_TREE_BATCH_NO_STRIDES defined, conservative scanning must detect tk0_strides/tv0_strides.
+    const src_with_strides =
+        \\#define QSA_KERNEL 37
+        \\#if QSA_KERNEL == 37
+        \\  #if !QSA_TREE_BATCH_NO_STRIDES
+        \\    long st0 = tk0_strides[1] + tv0_strides[1];
+        \\  #endif
+        \\#endif
+    ;
+    qs.custom_kernel.computeShapeInfosWithHeader("", src_with_strides, &in_names, &infos);
+    try std.testing.expect(infos[5].has_strides); // tk0
+    try std.testing.expect(infos[17].has_strides); // tv0
+    try std.testing.expect(!infos[0].has_shape); // qb
+
+    // Verify 29 inputs + 2 outputs = 31 buffers passes generateSource without BufferSlotOverflow!
+    var ins: [29]qs.Tensor = undefined;
+    for (&ins) |*t| {
+        t.* = .{ .dtype = .bfloat16, .ndim = 2, .shape = .{ 4, 16, 0, 0, 0, 0, 0, 0 }, .strides = .{ 16, 1, 0, 0, 0, 0, 0, 0 } };
+    }
+    var outs: [2]qs.Tensor = undefined;
+    for (&outs) |*t| {
+        t.* = .{ .dtype = .float32, .ndim = 2, .shape = .{ 4, 16, 0, 0, 0, 0, 0, 0 }, .strides = .{ 16, 1, 0, 0, 0, 0, 0, 0 } };
+    }
+    var gen = try qs.custom_kernel.generateSource(std.testing.allocator, .{
+        .name = "test_qsa_k37_ns",
+        .input_names = &in_names,
+        .output_names = &.{ "pacc", "pml" },
+        .source = src,
+        .header = "",
+        .atomic_outputs = false,
+    }, &ins, &outs, &.{});
+    defer gen.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "[[buffer(30)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "[[buffer(31)]]") == null);
+
+    // Active `#define` macro RHS referencing `<iname>_shape` must be detected, while inactive `#define` is ignored.
+    const macro_ins = [_][]const u8{ "ORDER", "DEAD" };
+    const macro_src =
+        \\#define MODE 2
+        \\#if MODE == 1
+        \\  #define BAD_LIM (int(DEAD_shape[0]))
+        \\#elif MODE == 2
+        \\  #define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / 8)
+        \\  int lim = TNX_M2_ROW_LIM;
+        \\#endif
+    ;
+    var minfos: [2]qs.custom_kernel.ShapeInfo = undefined;
+    qs.custom_kernel.computeShapeInfosWithHeader("", macro_src, &macro_ins, &minfos);
+    try std.testing.expect(minfos[0].has_shape);
+    try std.testing.expect(!minfos[1].has_shape);
+
+    // Audit regression checks (P0-1, P0-2, P1-1, P2-1):
+    // 1. Multi-line `\` continuations in `#if` and `#define`
+    // 2. Function-like macro `#ifdef MY_OP`, `PRELUDE_MSL` `#ifdef METAL_FUNC`, and `__METAL_VERSION__`
+    // 3. File-scope helper locals in `desc.header` (`const int64_t Q_strides[3]`) must NOT mark `has_strides`
+    // 4. String literals `"bad Q_shape"` and `"/*"` must NOT pollute shape infos or block-comment state
+    const hdr_helper =
+        \\#define MY_OP(v) ((v) + 1)
+        \\#define HDR_ROW_LIM \
+        \\  (int(A_shape[0]))
+        \\inline void helper_fn() {
+        \\  const int64_t Q_strides[3] = {1, 2, 3};
+        \\  (void)Q_strides;
+        \\}
+    ;
+    const edge_src =
+        \\#define K_SEL 2
+        \\#if K_SEL == 1 \
+        \\ || K_SEL == 2
+        \\  int n = B_shape[0];
+        \\#endif
+        \\#ifdef MY_OP
+        \\  int m = C_ndim;
+        \\#endif
+        \\#ifdef METAL_FUNC
+        \\  int p = D_shape[0];
+        \\#endif
+        \\#if __METAL_VERSION__ >= 320
+        \\  int mv = E_strides[0];
+        \\#endif
+        \\const char* s = "ignore Q_shape /* not a comment";
+        \\int after_str = F_ndim;
+    ;
+    const edge_ins = [_][]const u8{ "A", "B", "C", "D", "E", "F", "Q" };
+    var einfos: [edge_ins.len]qs.custom_kernel.ShapeInfo = undefined;
+    qs.custom_kernel.computeShapeInfosWithHeader(hdr_helper, edge_src, &edge_ins, &einfos);
+    try std.testing.expect(einfos[0].has_shape); // A from header `#define` RHS continuation
+    try std.testing.expect(einfos[1].has_shape); // B from multi-line `#if`
+    try std.testing.expect(einfos[2].has_ndim); // C from `#ifdef MY_OP` (function-like macro)
+    try std.testing.expect(einfos[3].has_shape); // D from `#ifdef METAL_FUNC` (PRELUDE_MSL)
+    try std.testing.expect(einfos[4].has_strides); // E from `__METAL_VERSION__` (unknown builtin -> conservative)
+    try std.testing.expect(einfos[5].has_ndim); // F after string containing `/*`
+    try std.testing.expect(!einfos[6].has_shape); // Q in string literal ignored
+    try std.testing.expect(!einfos[6].has_strides); // Q_strides in header helper ignored
+}
