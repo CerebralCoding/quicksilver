@@ -123,6 +123,9 @@ jobs:
           MLX_SRC: /tmp/mlx-pin
         run: |
           zig build qpk
+          zig test packages/quicklean/ast/vendor/ziglean/tests.zig
+          zig test packages/quicklean/ast/vendor/zigmetal/tests.zig
+          (cd packages/quicklean && ruby plugins/test.rb)
           ./zig-out/bin/qpk install quicklean
           ./zig-out/bin/qpk run quicklean
           ./zig-out/bin/qpk verify

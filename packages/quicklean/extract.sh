@@ -7,14 +7,14 @@ case "$mode" in --check|--write|--test) ;; *) echo 'Usage: extract.sh [--write|-
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 zig build-exe ast/main.zig -O Debug -femit-bin="$work/extract"
-src="${QUICKSILVER_ROOT:-../..}/src"
+src="${QL_SOURCE:-${QUICKSILVER_ROOT:-../..}}/src"
 host="$src/mlx_compat/mlx.zig"
 elem="$src/metal/qs_elem_ops.metal"
 ops="$src/metal/qs_ops.metal"
 dump() {
     xcrun -sdk macosx metal -std=metal3.2 -fsyntax-only \
         -Xclang -ast-dump=json -Xclang -ast-dump-filter -Xclang qs_ "$1" |
-        jq -c -f ast/metal.jq >"$2"
+        jq -L ast/vendor/zigmetal -c -f ast/metal.jq >"$2"
 }
 generate() {
     "$work/extract" "$1" "$work" "$2" "$3" "$4" "$5"
@@ -32,7 +32,10 @@ done
 echo "Zig and Metal AST extraction passed"
 [[ "$mode" == --test ]] || exit 0
 
-lake=${LAKE_BIN:-lake}
+if [[ -n ${QL_OUTPUT:-} ]]; then
+    cp "$work/GeneratedAlias.lean" "$work/GeneratedMathOrder.lean" "$work/links.tsv" "$QL_OUTPUT/"
+fi
+lake=${LAKE_BIN:-$(command -v lake || echo "$HOME/.elan/bin/lake")}
 # Combine definitions with their independent contracts in a fresh Lean unit.
 combine() {
     cat "$work/Generated$1.lean" > "$work/Fixture.lean"
