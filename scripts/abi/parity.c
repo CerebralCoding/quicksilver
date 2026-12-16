@@ -79,6 +79,7 @@ static void runtime_checks(void) {
     mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
     OK(mlx_async_eval(inputs));
     OK(mlx_eval(inputs));
+
     mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
     mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
     mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_check",in,out,
@@ -96,6 +97,20 @@ static void runtime_checks(void) {
     mlx_array result=mlx_array_new();
     OK(mlx_vector_array_get(&result,outputs,0));
     emit("custom.add",result);
+    // Check each allocator against its own live allocation and previous limit.
+    size_t active=0,peak=0,cached=(size_t)-1,original=0,previous=0;
+    OK(mlx_get_active_memory(&active));
+    OK(mlx_get_peak_memory(&peak));
+    assert(active>=sizeof(data) && peak>=active);
+    OK(mlx_reset_peak_memory());
+    OK(mlx_get_peak_memory(&peak));
+    assert(peak==0 || peak==active);
+    OK(mlx_clear_cache());
+    OK(mlx_get_cache_memory(&cached));
+    assert(cached==0);
+    OK(mlx_set_cache_limit(&original,1048576));
+    OK(mlx_set_cache_limit(&previous,original));
+    assert(previous==1048576);
     OK(mlx_array_free(result));
     mlx_fast_metal_kernel_config_free(cfg);mlx_fast_metal_kernel_free(kernel);
     OK(mlx_vector_string_free(in));OK(mlx_vector_string_free(out));
