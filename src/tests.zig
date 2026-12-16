@@ -517,3 +517,24 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     try std.testing.expect(reg.isDynamicallyLoaded(.rdna4_hsa));
     try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, qs.backend.getVTable(.rdna4_hsa).kind);
 }
+
+test "native llm: projection contracts and backend preflight" {
+    const llm = qs.llm;
+    const w = try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 64 }, .bfloat16);
+    try std.testing.expectEqual(8, try llm.outputWidth(.{ .weight = w, .format = .bf16_nt }, 64));
+    try std.testing.expectEqual(64, try llm.outputWidth(.{ .weight = w, .format = .bf16_nn }, 8));
+    try std.testing.expectError(error.InvalidShape, llm.outputWidth(.{ .weight = w, .format = .bf16_nt }, 8));
+    const codes = try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 8 }, .uint32);
+    const sb = try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 1 }, .bfloat16);
+    var q: llm.Weight = .{ .format = .q4_g64_affine, .weight = codes, .scales = sb };
+    try std.testing.expectError(error.InvalidShape, llm.outputWidth(q, 64));
+    q.biases = sb;
+    try std.testing.expectEqual(8, try llm.outputWidth(q, 64));
+    q.scales = w;
+    try std.testing.expectError(error.InvalidShape, llm.outputWidth(q, 64));
+    try std.testing.expect(llm.firstUnsupported(.metal, .fast_lossless, &.{ .{ .op = .linear }, .{ .op = .gated } }) == null);
+    const cuda_ops = [_]llm.Requirement{ .{ .op = .rms_norm }, .{ .op = .gated } };
+    try std.testing.expect(llm.firstUnsupported(.cuda, .fast_lossless, &cuda_ops) == null);
+    try std.testing.expectEqual(0, llm.firstUnsupported(.cuda, .fast_lossless, &.{.{ .op = .gated, .dtype = .float32 }}).?);
+    try std.testing.expectEqual(1, llm.firstUnsupported(.cuda, .fast_lossless, &.{ .{ .op = .rms_norm, .dtype = .float32 }, .{ .op = .linear } }).?);
+}

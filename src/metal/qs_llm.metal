@@ -734,3 +734,19 @@ kernel void qs_llm_gdn_step_bf16(
         out[bh * size_t(p.DV) + dv] = bfloat16_t(out_v);
     }
 }
+
+// One thread per output value. Accumulate experts in route order without atomics.
+kernel void qs_llm_combine_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device float* weights [[buffer(1)]],
+    device bfloat16_t* out [[buffer(2)]],
+    constant uint* dims [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dims[2] || gid.y >= dims[0]) return;
+    float sum = 0;
+    for (uint i = 0; i < dims[1]; ++i) {
+        const size_t route = size_t(gid.y) * dims[1] + i;
+        sum = metal::fma(float(x[route * dims[2] + gid.x]), weights[route], sum);
+    }
+    out[size_t(gid.y) * dims[2] + gid.x] = bfloat16_t(sum);
+}
