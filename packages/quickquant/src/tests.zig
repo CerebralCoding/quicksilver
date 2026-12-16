@@ -342,3 +342,79 @@ test "quickquant.bit_alloc: upgrades highest marginal loss/byte layer within bud
     try std.testing.expectEqual(@as(usize, 0), choices[0].option_idx);
     try std.testing.expectEqual(@as(usize, 1), choices[1].option_idx);
 }
+
+test "native decoder: every QuickQuant layout to BF16 and grouped INT8" {
+    var input: [256]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 19)) - 9;
+    var bytes: [1024]u8 = undefined;
+    var ref: [256]f32 = undefined;
+    var bf: [256]u16 = undefined;
+    var codes: [256]i8 = undefined;
+    var scales: [4]f32 = undefined;
+    var tmp: [256]f32 = undefined;
+    for (qq.QuantFormat.ALL) |fmt| {
+        const n = try qq.quantizeRow(fmt, &input, &bytes);
+        try qq.dequantizeRow(fmt, bytes[0..n], &ref);
+        const plan = try qq.WeightPlan.init(.{ .blocks = fmt }, 256, bytes[0..n]);
+        try plan.bf16(0, &bf, &tmp);
+        try plan.int8(0, &codes, 64, &scales, &tmp);
+        for (ref, 0..) |v, i| {
+            try std.testing.expectEqual(qs.f32ToBf16(v), bf[i]);
+            const scale = scales[i / 64];
+            try std.testing.expect(scale > 0);
+            try std.testing.expectApproxEqAbs(v, @as(f32, @floatFromInt(codes[i])) * scale, scale * 0.501 + 1e-6);
+        }
+        try std.testing.expectError(error.InvalidShape, qq.WeightPlan.init(.{ .blocks = fmt }, 256, bytes[0 .. n - 1]));
+    }
+}
+
+test "native decoder: ties to even, zero scale, tails and malformed rows" {
+    const values = [_]f32{ 127, 0.5, 1.5, -2.5, 0, 0, 0, 0, 3 };
+    const p = try qq.WeightPlan.init(.f32_le, 9, std.mem.sliceAsBytes(&values));
+    var codes: [9]i8 = undefined;
+    var scales: [3]f32 = undefined;
+    var tmp: [9]f32 = undefined;
+    try p.int8(0, &codes, 4, &scales, &tmp);
+    try std.testing.expectEqualSlices(i8, &.{ 127, 0, 2, -2, 0, 0, 0, 0, 127 }, &codes);
+    try std.testing.expectEqual(@as(f32, 1), scales[1]);
+    try std.testing.expectError(error.InvalidShape, p.int8(1, &codes, 4, &scales, &tmp));
+    try std.testing.expectError(error.InvalidShape, p.int8(0, &codes, 0, &scales, &tmp));
+    const nan = [_]f32{std.math.nan(f32)};
+    const bad = try qq.WeightPlan.init(.f32_le, 1, std.mem.sliceAsBytes(&nan));
+    try std.testing.expectError(error.NonFinite, bad.int8(0, codes[0..1], 1, scales[0..1], &tmp));
+}
+
+test "native decoder: detect GGUF Q4_0 and Safetensors row axes" {
+    const a = std.testing.allocator;
+    var gw = qq.GgufWriter.init(a);
+    defer gw.deinit();
+    var packed_row: [18]u8 = @splat(0xa9);
+    packed_row[0] = 0;
+    packed_row[1] = 0x3c;
+    try gw.addTensor(.{ .name = "x", .dims = &.{ 32, 1 }, .ggml_type = .q4_0, .data = &packed_row });
+    const raw = try gw.toBytes(a);
+    defer a.free(raw);
+    var gf = try qq.GgufFile.parseBuffer(a, raw);
+    defer gf.deinit();
+    const plan = try qq.WeightPlan.fromGguf(&gf, "x");
+    var scratch: [32]f32 = undefined;
+    var out: [32]u16 = undefined;
+    try plan.bf16(0, &out, &scratch);
+    for (out, 0..) |v, i| try std.testing.expectEqual(qs.f32ToBf16(if (i < 16) 1 else 2), v);
+
+    var sw = qq.SafetensorsWriter.init(a);
+    defer sw.deinit();
+    try sw.addTensor("x", "BF16", &.{ 2, 2 }, &.{ 0, 0, 0, 0, 128, 63, 0, 64 });
+    try sw.addTensor("codes", "U8", &.{2}, &.{ 1, 2 });
+    const bytes = try sw.toBytes(a);
+    defer a.free(bytes);
+    const aligned = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), bytes.len);
+    defer a.free(aligned);
+    @memcpy(aligned, bytes);
+    var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
+    defer sf.deinit(null);
+    const st = try qq.WeightPlan.fromSafetensors(&sf, "x");
+    try st.bf16(1, out[0..2], &scratch);
+    try std.testing.expectEqualSlices(u16, &.{ 0x3f80, 0x4000 }, out[0..2]);
+    try std.testing.expectError(error.AmbiguousFormat, qq.WeightPlan.fromSafetensors(&sf, "codes"));
+}

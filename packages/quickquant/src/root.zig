@@ -136,3 +136,4 @@ pub const serializePlanJson = recipes.serializePlanJson;
 pub const LayerSensitivity = bit_alloc.LayerSensitivity;
 pub const BitChoice = bit_alloc.BitChoice;
 pub const allocateBitBudget = bit_alloc.allocateBitBudget;
+pub const WeightPlan = @import("decode.zig").WeightPlan;
