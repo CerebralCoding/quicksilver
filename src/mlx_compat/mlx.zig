@@ -4256,7 +4256,8 @@ pub fn mlx_get_peak_memory(res: *usize) callconv(.c) c_int {
 }
 
 pub fn mlx_reset_peak_memory() callconv(.c) c_int {
-    g_peak_bytes.store(g_active_bytes.load(.monotonic), .monotonic);
+    // Like MLX, start a new high-water interval at zero even with live arrays.
+    g_peak_bytes.store(0, .monotonic);
     return 0;
 }
 
@@ -5222,20 +5223,7 @@ const QsMatmulGenParams = extern struct {
     _pad: u32 = 0,
 };
 
-const QsGatherMmParams = extern struct {
-    M: u32,
-    N: u32,
-    K: u32,
-    E: u32,
-    lhs_rows: u32,
-    has_lhs_idx: u32,
-    has_rhs_idx: u32,
-    transpose_w: u32,
-    group_size: u32,
-    bits: u32,
-    lhs_is_u32: u32,
-    rhs_is_u32: u32,
-};
+const QsGatherMmParams = ext.llm.QsGatherMmParams;
 
 const QsMaskedSdpaParams = extern struct {
     B: u32,

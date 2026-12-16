@@ -4,7 +4,7 @@
 //!   quickdevice probe   [--json|--yaml] [--no-overlay] [--no-metal]
 //!   quickdevice init    [--out quickdevice.yaml] [--force] [--no-metal]
 //!   quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
-//!   quickdevice check   --recipe <file> [--file <device.yaml>] [--json] [--no-metal]
+//!   quickdevice check   --recipe <file>... [--file <device.yaml>] [--json] [--no-metal]
 //!   quickdevice declare [--file quickdevice.yaml] [--tag <t>]... [--feature <f>]...
 //!                       [--endpoint <e>]... [--override <k=v>]... [--name <n>]
 //!                       [--device-id <id>] [--chip <c>] [--gpu-family <gf>]
@@ -25,8 +25,8 @@ const USAGE =
     \\                      Probe hardware and write a quickdevice.yaml profile (default: quickdevice.yaml)
     \\  quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
     \\                      Display the active device profile (from --file or probed + declared overlays)
-    \\  quickdevice check   --recipe <file> [--file <device.yaml>] [--json] [--no-metal]
-    \\                      Evaluate a recipe's target predicates against the device profile (exit 0=match, 2=mismatch)
+    \\  quickdevice check   --recipe <file>... [--file <device.yaml>] [--json] [--no-metal]
+    \\                      Report candidates in order, first wins equal scores (exit 2 if none match)
     \\  quickdevice declare [--file <path>] [--tag <t>]... [--feature <f>]... [--endpoint <e>]...
     \\                      [--override <k=v>]... [--name <n>] [--device-id <id>] [--chip <c>]
     \\                      [--gpu-family <gf>] [--vram-gb <n>] [--gpu-cores <n>] [--no-metal]
@@ -172,7 +172,8 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
 }
 
 fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    var recipe_path: ?[]const u8 = null;
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer paths.deinit(allocator);
     var device_file: ?[]const u8 = null;
     var as_json = false;
     var query_metal = true;
@@ -182,7 +183,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--recipe") and i + 1 < args.len) {
             i += 1;
-            recipe_path = args[i];
+            try paths.append(allocator, args[i]);
         } else if (std.mem.eql(u8, arg, "--file") and i + 1 < args.len) {
             i += 1;
             device_file = args[i];
@@ -196,10 +197,10 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
     }
 
-    const rpath = recipe_path orelse {
+    if (paths.items.len == 0) {
         std.debug.print("quickdevice check: missing required --recipe <file>\n", .{});
         std.process.exit(1);
-    };
+    }
 
     var prof = if (device_file) |df|
         try loadProfileFromFile(allocator, io, df)
@@ -207,19 +208,37 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = true });
     defer prof.deinit(allocator);
 
-    const recipe_text = std.Io.Dir.cwd().readFileAlloc(io, rpath, allocator, .limited(2 * 1024 * 1024)) catch {
-        std.debug.print("quickdevice check: failed to read recipe '{s}'\n", .{rpath});
-        std.process.exit(1);
-    };
-    defer allocator.free(recipe_text);
+    const specs = try allocator.alloc(qd.TargetSpec, paths.items.len);
+    defer allocator.free(specs);
+    var filled: usize = 0;
+    defer for (specs[0..filled]) |*spec| spec.deinit(allocator);
+    for (paths.items, 0..) |rpath, idx| {
+        const recipe_text = std.Io.Dir.cwd().readFileAlloc(io, rpath, allocator, .limited(2 * 1024 * 1024)) catch {
+            std.debug.print("quickdevice check: failed to read recipe '{s}'\n", .{rpath});
+            std.process.exit(1);
+        };
+        defer allocator.free(recipe_text);
 
-    var spec = qd.parseTargetSpecFromYaml(allocator, recipe_text) catch |err| {
-        std.debug.print("quickdevice check: failed to parse recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
-        std.process.exit(1);
-    };
-    defer spec.deinit(allocator);
+        const spec = qd.parseTargetSpecFromYaml(allocator, recipe_text) catch |err| {
+            std.debug.print("quickdevice check: failed to parse recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
+            std.process.exit(1);
+        };
+        specs[idx] = spec;
+        filled += 1;
+    }
+    const best = qd.selectBestTarget(&prof, specs);
+    const multiple = paths.items.len > 1;
+    if (multiple and as_json) try writeStdout(io, "[\n");
+    for (paths.items, 0..) |rpath, idx| {
+        const selected = best != null and best.? == idx;
+        if (multiple and as_json and idx != 0) try writeStdout(io, ",\n");
+        try emitDecision(allocator, io, &prof, rpath, qd.match(&prof, &specs[idx]), selected, as_json);
+    }
+    if (multiple and as_json) try writeStdout(io, "]\n");
+    if (best == null) std.process.exit(2);
+}
 
-    const res = qd.match(&prof, &spec);
+fn emitDecision(allocator: std.mem.Allocator, io: std.Io, prof: *const qd.DeviceProfile, rpath: []const u8, res: qd.MatchResult, selected: bool, as_json: bool) !void {
     if (as_json) {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(allocator);
@@ -233,6 +252,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         });
         defer allocator.free(mid);
         try out.appendSlice(allocator, mid);
+        try out.appendSlice(allocator, if (selected) ",\n  \"selected\": true" else ",\n  \"selected\": false");
         if (res.mismatch_reason) |reason| {
             try out.appendSlice(allocator, ",\n  \"mismatch_reason\": ");
             try qd.yaml.writeJsonString(&out, allocator, reason);
@@ -244,6 +264,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         try out.appendSlice(allocator, "\n}\n");
         try writeStdout(io, out.items);
     } else if (res.matched) {
+        if (selected) try writeStdout(io, "SELECTED ");
         const msg = try std.fmt.allocPrint(
             allocator,
             "MATCH device={s} recipe={s} specificity={d}\n",
@@ -268,8 +289,6 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         defer allocator.free(msg);
         try writeStdout(io, msg);
     }
-
-    if (!res.matched) std.process.exit(2);
 }
 
 fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {

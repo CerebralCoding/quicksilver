@@ -536,7 +536,7 @@ pub fn registerVTable(vt: *const VTable) void {
 /// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
 /// `qs_backend_plugin_init` and register its `QsBackendVTable` into the active registry.
 pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
-    const handle = std.c.dlopen(path_z.ptr, .{ .LAZY = true, .LOCAL = true }) orelse {
+    const handle = std.c.dlopen(path_z.ptr, if (comptime builtin.os.tag == .linux) .{ .LAZY = true } else .{ .LAZY = true, .LOCAL = true }) orelse {
         return Error.PluginLoadFailed;
     };
     const sym = std.c.dlsym(handle, "qs_backend_plugin_init") orelse {

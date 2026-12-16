@@ -65,12 +65,12 @@ mlx_bitwise_xor	stock comparison
 mlx_block_masked_mm	stock comparison, Metal checks
 mlx_broadcast_to	stock comparison
 mlx_ceil	stock comparison
-mlx_clear_cache	Metal checks
+mlx_clear_cache	stock comparison, Metal checks
 mlx_clip	stock comparison
-mlx_closure_apply	Metal checks
-mlx_closure_free	Metal checks
-mlx_closure_new_func_payload	Metal checks
-mlx_compile	Metal checks
+mlx_closure_apply	stock comparison, Metal checks
+mlx_closure_free	stock comparison, Metal checks
+mlx_closure_new_func_payload	stock comparison, Metal checks
+mlx_compile	stock comparison, Metal checks
 mlx_concatenate_axis	stock comparison
 mlx_contiguous	stock comparison
 mlx_conv1d	stock comparison
@@ -80,7 +80,7 @@ mlx_cummax_axis	stock comparison
 mlx_cumsum_axis	stock comparison
 mlx_default_cpu_stream_new	stock comparison, Metal checks
 mlx_default_gpu_stream_new	stock comparison, Metal checks
-mlx_depends	Metal checks
+mlx_depends	stock comparison, Metal checks
 mlx_dequantize	stock comparison
 mlx_detail_compile_clear_cache	Metal checks
 mlx_device_count	stock comparison, Metal checks
@@ -130,11 +130,11 @@ mlx_full	stock comparison
 mlx_gather_mm	stock comparison
 mlx_gather_qmm	stock comparison
 mlx_gather_qqmm	stock comparison, Metal checks
-mlx_get_active_memory	Metal checks
-mlx_get_cache_memory	Metal checks
+mlx_get_active_memory	stock comparison, Metal checks
+mlx_get_cache_memory	stock comparison, Metal checks
 mlx_get_default_device	stock comparison, Metal checks
 mlx_get_default_stream	stock comparison, Metal checks
-mlx_get_peak_memory	Metal checks
+mlx_get_peak_memory	stock comparison, Metal checks
 mlx_greater	stock comparison
 mlx_greater_equal	stock comparison
 mlx_isfinite	stock comparison
@@ -187,14 +187,14 @@ mlx_random_split	stock comparison
 mlx_random_uniform	stock comparison
 mlx_remainder	stock comparison
 mlx_repeat_axis	stock comparison
-mlx_reset_peak_memory	Metal checks
+mlx_reset_peak_memory	stock comparison, Metal checks
 mlx_reshape	stock comparison
 mlx_right_shift	stock comparison
 mlx_round	stock comparison
 mlx_rsqrt	stock comparison
 mlx_scatter_add_axis	stock comparison
 mlx_segmented_mm	stock comparison, Metal checks
-mlx_set_cache_limit	Metal checks
+mlx_set_cache_limit	stock comparison, Metal checks
 mlx_set_default_device	stock comparison, Metal checks
 mlx_set_error_handler	Metal checks
 mlx_set_memory_limit	Metal checks

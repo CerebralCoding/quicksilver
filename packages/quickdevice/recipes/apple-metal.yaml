@@ -1,0 +1,13 @@
+recipe:
+  name: apple-metal
+  version: 1
+target:
+  vendor: apple
+  os: macos
+  arch: arm64
+  endpoint: metal
+  required_features: [simdgroup_matrix]
+env:
+  QUICKSILVER_BACKEND: metal
+settings:
+  nax: "0"

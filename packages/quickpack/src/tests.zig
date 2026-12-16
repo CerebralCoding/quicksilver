@@ -259,7 +259,7 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     try std.testing.expectEqualStrings("zig build default-target", fetcher.selectBuildCommand(&dep_no_build, &pkg_m, "cpu").?);
 }
 
-test "quickpack.manifest: shorthand specs (backend:rdna4 + reject generic backend:rdna) and YAML lockfile round-trip" {
+test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and YAML lockfile round-trip" {
     var d1 = try manifest.parseShorthandSpec(std.testing.allocator, "hf://Qwen/Qwen3-35B@v2#sha256=deadbeef", null, null);
     defer d1.deinit(std.testing.allocator);
     try std.testing.expectEqual(manifest.DepKind.weight, d1.kind);
@@ -285,15 +285,13 @@ test "quickpack.manifest: shorthand specs (backend:rdna4 + reject generic backen
     try std.testing.expectEqual(manifest.SourceKind.github, d_metal.source);
     try std.testing.expectEqualStrings("quickmetal", d_metal.name);
     try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_metal.repo.?);
-    try std.testing.expectEqualStrings("zig build quickmetal -Doptimize=ReleaseFast", d_metal.build_cmd.?);
+    try std.testing.expect(std.mem.indexOf(u8, d_metal.build_cmd.?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", d_metal.resolveEntrypoint("metal").?.library);
+    try std.testing.expectEqualStrings("qs_backend_plugin_init", d_metal.resolveEntrypoint("metal").?.symbol);
 
-    var d_rdna4 = try manifest.parseShorthandSpec(std.testing.allocator, "backend:rdna4", null, null);
-    defer d_rdna4.deinit(std.testing.allocator);
-    try std.testing.expectEqual(manifest.DepKind.backend, d_rdna4.kind);
-    try std.testing.expectEqualStrings("quickrdna4", d_rdna4.name);
-    try std.testing.expectEqualStrings("zig build quickrdna4 -Doptimize=ReleaseFast", d_rdna4.build_cmd.?);
-
-    // Generic `backend:rdna` MUST be rejected in favor of RDNA 4 specific `backend:rdna4`!
+    for ([_][]const u8{ "backend:rdna4", "backend:hip@v1" }) |spec| {
+        try std.testing.expectError(error.InvalidSpec, manifest.parseShorthandSpec(std.testing.allocator, spec, null, null));
+    }
     try std.testing.expectError(
         error.UnsupportedBackendRdna,
         manifest.parseShorthandSpec(std.testing.allocator, "backend:rdna", null, null),

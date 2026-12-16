@@ -26,10 +26,13 @@ const KernelBundle = device.KernelBundle;
 
 pub const LLM_MSL = @embedFile("../metal/qs_llm.metal");
 
+const gate_up_entry = "qs_llm_fused_gate_up_bf16";
+
 fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = LLM_MSL,
+        .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
         .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
@@ -159,13 +162,30 @@ pub fn fusedGateUp(
     const two_i: u32 = @intCast(gate_up.shape[gate_up.ndim - 1]);
     if (two_i == 0 or (two_i & 1) != 0) return Error.InvalidShape;
     const I = two_i >> 1;
+    if (dev.vt.kind == .cuda) {
+        comptime std.debug.assert(@sizeOf(QsGateUpParams) == 16);
+        const last = gate_up.ndim - 1;
+        if (out.ndim != gate_up.ndim or out.shape[last] != I or
+            !std.mem.eql(i32, gate_up.shape[0..last], out.shape[0..last])) return Error.InvalidShape;
+        if (gate_up.elemCount() == 0) return;
+        // The shared dispatch maps flattened rows to CUDA grid.y.
+        if (gate_up.elemCount() / two_i > 65535) return Error.UnsupportedOperation;
+        for ([_]Tensor{ gate_up, out }) |t| {
+            if (t.mtl_buf == null) return Error.UnsupportedOperation;
+            if (t.byte_offset % 2 != 0) return Error.InvalidShape;
+        }
+        // Compact output can overwrite another block's unread gate or up values.
+        if (gate_up.mtl_buf == out.mtl_buf and
+            gate_up.byte_offset < out.byte_offset +| out.nbytes() and
+            out.byte_offset < gate_up.byte_offset +| gate_up.nbytes()) return Error.UnsupportedOperation;
+    }
     const M: u32 = @intCast(gate_up.elemCount() / two_i);
     if (M == 0) return;
     const expected_out = std.math.mul(usize, @as(usize, M), @as(usize, I)) catch return Error.InvalidShape;
     if (out.elemCount() < expected_out) return Error.InvalidShape;
 
-    const params: QsGateUpParams = .{ .M = M, .I = I, .mode = @intFromEnum(kind) };
-    const pso = try getLlmPso(dev, cache, "qs_llm_fused_gate_up_bf16");
+    const params: QsGateUpParams = .{ .M = M, .I = I, .mode = @backingInt(kind) };
+    const pso = try getLlmPso(dev, cache, gate_up_entry);
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(gate_up, 0);
     try enc.setTensor(out, 1);
@@ -508,4 +528,66 @@ pub fn quantLinear(
             y,
         ),
     };
+}
+
+pub const QsGatherMmParams = extern struct {
+    M: u32,
+    N: u32,
+    K: u32,
+    E: u32,
+    lhs_rows: u32,
+    has_lhs_idx: u32,
+    has_rhs_idx: u32,
+    transpose_w: u32,
+    group_size: u32,
+    bits: u32,
+    lhs_is_u32: u32,
+    rhs_is_u32: u32,
+};
+
+/// Internal encoding for prevalidated token-major assignments. Reuse the MLX gather kernel ABI.
+pub fn dispatchGrouped(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, bank: QuantWeight, ids: Tensor, out: Tensor) Error!void {
+    const q4 = bank.format == .q4_g64_affine;
+    const p: QsGatherMmParams = .{
+        .M = @intCast(ids.elemCount()),
+        .N = @intCast(out.shape[2]),
+        .K = @intCast(x.shape[x.ndim - 1]),
+        .E = @intCast(bank.weight.shape[0]),
+        .lhs_rows = @intCast(if (x.ndim == 2) @as(usize, @intCast(x.shape[0])) else ids.elemCount()),
+        .has_lhs_idx = if (x.ndim == 2) 2 else 0,
+        .has_rhs_idx = 1,
+        .transpose_w = @intFromBool(bank.format != .bf16_nn),
+        .group_size = 64,
+        .bits = 4,
+        .lhs_is_u32 = 0,
+        .rhs_is_u32 = 0,
+    };
+    const pipe = try cache.getOrCompileBundle(dev, .{
+        .msl_source = @embedFile("../metal/qs_elem_ops.metal"),
+        .fn_name_z = if (q4) "qs_gather_qmm_affine_bf16" else "qs_gather_mm_bf16",
+        .math_mode = .precise,
+    });
+    enc.setPipeline(pipe);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(bank.weight, 1);
+    if (q4) {
+        try enc.setTensorReadOnly(bank.scales orelse return error.InvalidShape, 2);
+        try enc.setTensorReadOnly(bank.biases orelse return error.InvalidShape, 3);
+    }
+    const base: u32 = if (q4) 4 else 2;
+    try enc.setTensorReadOnly(ids, base);
+    try enc.setTensorReadOnly(ids, base + 1);
+    try enc.setTensor(out, base + 2);
+    try enc.setValue(QsGatherMmParams, &p, base + 3);
+    try enc.dispatchThreadgroups(.{ p.M, (p.N + 7) / 8, 1 }, .{ 64, 1, 1 });
+}
+
+pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, weights: Tensor, out: Tensor) Error!void {
+    const dims = [_]u32{ @intCast(x.shape[0]), @intCast(x.shape[1]), @intCast(x.shape[2]) };
+    enc.setPipeline(try getLlmPso(dev, cache, "qs_llm_combine_bf16"));
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(weights, 1);
+    try enc.setTensor(out, 2);
+    try enc.setValue([3]u32, &dims, 3);
+    try enc.dispatchThreads(.{ dims[2], dims[0], 1 }, .{ @min(256, dims[2]), 1, 1 });
 }

@@ -1,0 +1,14 @@
+recipe:
+  name: apple-nax
+  version: 1
+target:
+  vendor: apple
+  os: macos
+  arch: arm64
+  endpoint: metal
+  gpu_family: apple10
+  required_features: [metal4, nax_int8, nax_bf16]
+env:
+  QUICKSILVER_BACKEND: metal
+settings:
+  nax: "1"

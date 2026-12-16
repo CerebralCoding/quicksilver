@@ -16,6 +16,7 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const approval = @import("approval.zig");
 const patcher = @import("patcher.zig");
 
 const Allocator = std.mem.Allocator;
@@ -34,6 +35,7 @@ pub const FetchError = error{
     SubdirNotFound,
     PathEscape,
     SecurityScanFailed,
+    BuildApprovalRequired,
     InvalidVersion,
     VersionResolutionFailed,
     DependencyVersionConflict,
@@ -50,15 +52,25 @@ pub const FetchError = error{
 
 pub const InstallOptions = struct {
     /// Existing lockfile entry for this dependency (honored on `qpk install` when still valid).
+    store_name: ?[]const u8 = null,
     pinned_lock: ?*const manifest.LockEntry = null,
     /// When true (`qpk update`), ignores `pinned_lock` and re-resolves the highest satisfying SemVer tag.
     allow_update: bool = false,
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
     store_root: []const u8 = manifest.STORE_DIR,
-    /// Additional SemVer range constraints (used for diamond intersection re-resolution on git sources).
+    /// Preferences for fresh resolutions only. Compatible pins still win.
+    peer_ranges: []const semver.Range = &.{},
+    /// Mandatory constraints on Git tag resolution.
     extra_version_ranges: []const []const u8 = &.{},
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
-    run_builds: bool = true,
+    run_builds: bool = false,
+    request: ?*approval.Request = null,
+    enforce_approval: bool = false,
+    defer_wiring: bool = false,
+    remove_root: ?[]const u8 = null,
+    device: ?[]const u8 = null,
+    expected_fingerprint: ?[64]u8 = null,
+    recipe_digest: [32]u8 = @splat(0),
     /// Optional license compliance policy (`licenses:` / `license_policy:` from `quickpack.yaml`).
     license_policy: ?*const license.LicensePolicy = null,
     /// Optional extra environment variables from active external device recipes (`--recipe`).
@@ -67,6 +79,15 @@ pub const InstallOptions = struct {
 
 fn formatHex32(digest: [32]u8) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8, expected: []const u8) FetchError!void {
+    try runCmd(io, &.{ "curl", "-q", "-fL", "--proto", "=http,https", "--retry", "3", "-o", path, "--", url }, .inherit);
+    const digest = try sha256File(a, path);
+    if (!std.ascii.eqlIgnoreCase(expected, &digest)) {
+        std.debug.print("qpk: SHA-256 mismatch for download: expected {s}, got {s}\n", .{ expected, digest });
+        return FetchError.HashMismatch;
+    }
 }
 
 /// Computes streaming SHA-256 of a single file using constant 64 KiB memory (safe for 50 GB weights!).
@@ -309,12 +330,27 @@ pub fn validateSubdirContained(
 
 /// Runs the paranoid static supply-chain security scanner over `target_path` and fails closed on any HIGH finding.
 pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
+    return scanPackage(allocator, target_path, dep_name, null);
+}
+
+// A native entrypoint is expected only after its approved build. All
+// pre-build scans and every other binary still use the strict policy.
+fn scanPackage(allocator: Allocator, target_path: []const u8, dep_name: []const u8, built_library: ?[]const u8) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.SecurityScanFailed,
     };
     defer rep.deinit();
 
+    if (built_library) |expected| {
+        for (rep.findings.items) |f| {
+            if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary") and
+                std.mem.eql(u8, f.path, expected)) {
+                rep.high_count -= 1;
+                break;
+            }
+        }
+    }
     if (rep.high_count > 0) {
         for (rep.findings.items) |f| {
             if (f.severity == .high) {
@@ -479,6 +515,9 @@ pub fn extractArchiveSubdirInStaging(
     defer allocator.free(stage_dir);
     defer cwd.deleteTree(io, stage_dir) catch {};
 
+    // Validate the entire archive before any extraction. A link in another
+    // package may exist, but no member may write through it.
+    try validateArchive(allocator, io, archive_path, kind == .zip);
     switch (kind) {
         .tar_gz => try runCmd(io, &.{ "tar", "-xzf", archive_path, "-C", stage_dir }, .inherit),
         .tar_xz => try runCmd(io, &.{ "tar", "-xJf", archive_path, "-C", stage_dir }, .inherit),
@@ -491,8 +530,13 @@ pub fn extractArchiveSubdirInStaging(
 }
 
 fn runCmd(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) FetchError!void {
+    return runWithEnvironment(io, argv, cwd, null);
+}
+
+fn runWithEnvironment(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd, env: ?*const std.process.Environ.Map) FetchError!void {
     var child = std.process.spawn(io, .{
         .argv = argv,
+        .environ_map = env,
         .cwd = cwd,
         .stdin = .ignore,
         .stdout = .inherit,
@@ -605,20 +649,18 @@ fn canHonorPinnedLock(
 ) bool {
     if (lock.source != dep.source) return false;
     if (!optStrEql(lock.subdir, dep.subdir)) return false;
+    const commit = lock.commit orelse return false;
+    if (commit.len != 40 and commit.len != 64) return false;
+    for (commit) |c| if (!std.ascii.isHex(c)) return false;
+    const expected = std.fmt.allocPrint(allocator, "git+{s}{s}{s}@{s}", .{
+        git_url, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
+    }) catch return false;
+    defer allocator.free(expected);
+    if (!std.mem.eql(u8, lock.resolved, expected)) return false;
+    const ver_range = dep.version orelse
+        return std.mem.eql(u8, lock.git_ref orelse return false, dep.rev orelse "HEAD");
+    if (lock.git_ref != null) return false;
     const locked_ver = lock.version orelse return false;
-    const locked_commit = lock.commit orelse return false;
-    if (locked_commit.len < 7 or locked_commit[0] == '-') return false;
-
-    // Ensure lock entry points at the same git repository URL.
-    const prefix = std.fmt.allocPrint(allocator, "git+{s}", .{git_url}) catch return false;
-    defer allocator.free(prefix);
-    if (!std.mem.startsWith(u8, lock.resolved, prefix)) return false;
-    if (lock.resolved.len > prefix.len) {
-        const next_ch = lock.resolved[prefix.len];
-        if (next_ch != '@' and next_ch != '/') return false;
-    }
-
-    const ver_range = dep.version orelse return false;
     return semver.satisfies(allocator, locked_ver, ver_range) catch false;
 }
 
@@ -731,6 +773,50 @@ fn cloneAndCheckoutGitInStaging(
     return .{ .commit_sha = commit_dup, .pre_digest = null };
 }
 
+// Local and Git manifests select literal source paths. Keep the selected paths
+// relative to the root so includes still work. No command from upstream runs.
+fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dst) catch return FetchError.IoFailed;
+    cwd.createDirPath(io, dst) catch return FetchError.IoFailed;
+    for (paths) |rel| {
+        patcher.validateTargetContained(a, src, rel) catch return FetchError.PathEscape;
+        const from = try childPath(a, src, rel);
+        defer a.free(from);
+        const kind = lstatFileTypeZ(from.ptr) orelse return FetchError.SubdirNotFound;
+        if (kind != std.c.S.IFDIR and kind != std.c.S.IFREG) return FetchError.PathEscape;
+        const to = try childPath(a, dst, rel);
+        defer a.free(to);
+        const parent = to[0..std.mem.lastIndexOfScalar(u8, to, '/').?];
+        cwd.createDirPath(io, parent) catch return FetchError.IoFailed;
+        try runCmd(io, &.{ "cp", "-R", "-P", "--", from, to }, .inherit);
+    }
+    license.preserveMonorepoAttribution(a, io, src, dst) catch return FetchError.IoFailed;
+}
+
+fn checkoutSelection(a: Allocator, io: std.Io, url: []const u8, ref: []const u8, dep: *const manifest.DepSpec, staging: []const u8, dst: []const u8) FetchError![]u8 {
+    const dir = try makeUniqueStagingDirIn(a, io, staging, "selected", dep.name);
+    defer a.free(dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try runCmd(io, &.{ "git", "init", "-q", dir }, .inherit);
+    try runCmd(io, &.{ "git", "-C", dir, "fetch", "--depth=1", "--", url, ref }, .inherit);
+    const rev = try runCmdCapture(a, io, &.{ "git", "-C", dir, "rev-parse", "FETCH_HEAD^{commit}" });
+    defer a.free(rev);
+    const names = try runCmdCapture(a, io, &.{ "git", "-C", dir, "ls-tree", "-z", "--name-only", "FETCH_HEAD" });
+    defer a.free(names);
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(a);
+    try args.appendSlice(a, &.{ "git", "-C", dir, "--literal-pathspecs", "checkout", "FETCH_HEAD", "--" });
+    for (dep.files.items) |rel| try args.append(a, rel);
+    var it = std.mem.tokenizeScalar(u8, names, 0);
+    while (it.next()) |name| {
+        if (license.isLicenseFileName(name) or license.isNoticeFileName(name)) try args.append(a, name);
+    }
+    try runCmd(io, args.items, .inherit);
+    try copySelection(a, io, dir, dst, dep.files.items);
+    return a.dupe(u8, std.mem.trim(u8, rev, " \t\r\n"));
+}
+
 /// Installs one dependency into `.quickpack/<kind>/<name>` and returns its `LockEntry`.
 pub fn installDep(
     allocator: Allocator,
@@ -756,6 +842,16 @@ pub fn installDepWithOptions(
         if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
     }
 
+    if (dep.files.items.len != 0 and (dep.source == .path or dep.source == .git or dep.source == .github)) {
+        if (dep.subdir != null) return FetchError.InvalidSubdir;
+        for (dep.files.items, 0..) |rel, i| {
+            if (!manifest.isSafeSubdir(rel)) return FetchError.PathEscape;
+            for (dep.files.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev, rel) or isStrictlyInside(prev, rel) or isStrictlyInside(rel, prev))
+                    return FetchError.InvalidSubdir;
+            }
+        }
+    }
     const cwd = std.Io.Dir.cwd();
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
     if (store_root.len == 0) return FetchError.IoFailed;
@@ -763,7 +859,7 @@ pub fn installDepWithOptions(
     const install_rel = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{
         store_root,
         dep.kind.storeSubdir(),
-        dep.name,
+        options.store_name orelse dep.name,
     });
     errdefer allocator.free(install_rel);
 
@@ -792,7 +888,6 @@ pub fn installDepWithOptions(
 
     var url_dest_file: ?[]u8 = null;
     defer if (url_dest_file) |df| allocator.free(df);
-    var archive_file_digest: ?[64]u8 = null;
     var computed_pre_digest: ?[64]u8 = null;
 
     // Clean up partially downloaded or hash-mismatched installs on any error.
@@ -802,17 +897,44 @@ pub fn installDepWithOptions(
         .path => {
             const src_p = dep.path orelse return FetchError.MissingSourceField;
             if (src_p.len == 0 or src_p[0] == '-') return FetchError.MissingSourceField;
-            if (dep.subdir) |subdir| {
+            if (dep.files.items.len > 0) {
+                try copySelection(allocator, io, src_p, install_rel, dep.files.items);
+                resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
+            } else if (dep.subdir) |subdir| {
                 computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}//{s}", .{ src_p, subdir });
             } else {
-                cwd.deleteTree(io, install_rel) catch {};
-                try runCmd(io, &.{ "cp", "-R", "-P", "--", src_p, install_rel }, .inherit);
+                const src_z = try allocator.dupeSentinel(u8, src_p, 0);
+                defer allocator.free(src_z);
+                const kind = lstatFileTypeZ(src_z.ptr) orelse {
+                    std.debug.print("qpk: local dependency '{s}' not found or inaccessible at '{s}'\n", .{dep.name, src_p});
+                    return FetchError.MissingSourceField;
+                };
+                const source_real = try realpathAlloc(allocator, src_p);
+                defer allocator.free(source_real);
+                const parent_real = try realpathAlloc(allocator, parent_dir);
+                defer allocator.free(parent_real);
+                if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
+                cwd.deleteTree(io, install_rel) catch return FetchError.IoFailed;
+                if (kind == std.c.S.IFREG) {
+                    cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
+                    const dest = try childPath(allocator, install_rel, std.fs.path.basename(src_p));
+                    defer allocator.free(dest);
+                    try runCmd(io, &.{ "cp", "-P", "--", src_p, dest }, .inherit);
+                    url_dest_file = try allocator.dupe(u8, dest);
+                } else if (kind == std.c.S.IFDIR) {
+                    try runCmd(io, &.{ "cp", "-R", "-P", "--", src_p, install_rel }, .inherit);
+                } else return FetchError.PathEscape;
                 try runParanoidScan(allocator, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
             }
         },
         .url => {
+            const expected = dep.sha256 orelse "";
+            if (!manifest.validDigest(expected)) {
+                std.debug.print("qpk: direct download '{s}' requires a 64-digit publisher SHA-256 via --sha256 or #sha256=\n", .{dep.name});
+                return FetchError.HashMismatch;
+            }
             const url = dep.url orelse return FetchError.MissingSourceField;
             if (!(std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) or !manifest.isSafeGitUrl(url)) {
                 return FetchError.MissingSourceField;
@@ -829,8 +951,7 @@ pub fn installDepWithOptions(
 
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
-                try runCmd(io, &.{ "curl", "-fL", "--retry", "3", "-o", archive_file, "--", url }, .inherit);
-                archive_file_digest = try sha256File(allocator, archive_file);
+                try downloadVerified(allocator, io, url, archive_file, expected);
                 computed_pre_digest = try extractArchiveSubdirInStaging(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent);
                 resolved = try std.fmt.allocPrint(allocator, "{s}//{s}", .{ url, subdir });
             } else {
@@ -838,7 +959,7 @@ pub fn installDepWithOptions(
                 cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                 const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
                 url_dest_file = dest_file;
-                try runCmd(io, &.{ "curl", "-fL", "--retry", "3", "-o", dest_file, "--", url }, .inherit);
+                try downloadVerified(allocator, io, url, dest_file, expected);
                 resolved = try allocator.dupe(u8, url);
             }
         },
@@ -892,11 +1013,12 @@ pub fn installDepWithOptions(
                     const ls_out = try runCmdCapture(allocator, io, &.{ "git", "ls-remote", "--tags", "--", git_url });
                     defer allocator.free(ls_out);
 
-                    var match_opt = semver.selectBestTagSatisfyingAll(
+                    var match_opt = semver.selectSharedTag(
                         allocator,
                         ls_out,
                         all_ranges.items,
                         scope_buf[0..scope_len],
+                        options.peer_ranges,
                     ) catch |err| switch (err) {
                         error.OutOfMemory => return FetchError.OutOfMemory,
                         else => return FetchError.InvalidVersion,
@@ -923,20 +1045,29 @@ pub fn installDepWithOptions(
                 }
             }
 
+            if (dep.version == null and !options.allow_update) {
+                if (options.pinned_lock) |pin| {
+                    if (canHonorPinnedLock(allocator, dep, git_url, pin)) target_ref = pin.commit.?;
+                }
+            }
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
 
-            const git_res = try cloneAndCheckoutGitInStaging(
-                allocator,
-                io,
-                git_url,
-                target_ref,
-                dep.subdir,
-                install_rel,
-                dep.name,
-                staging_parent,
-            );
-            resolved_commit = git_res.commit_sha;
-            computed_pre_digest = git_res.pre_digest;
+            if (dep.files.items.len > 0) {
+                resolved_commit = try checkoutSelection(allocator, io, git_url, target_ref, dep, staging_parent, install_rel);
+            } else {
+                const git_res = try cloneAndCheckoutGitInStaging(
+                    allocator,
+                    io,
+                    git_url,
+                    target_ref,
+                    dep.subdir,
+                    install_rel,
+                    dep.name,
+                    staging_parent,
+                );
+                resolved_commit = git_res.commit_sha;
+                computed_pre_digest = git_res.pre_digest;
+            }
 
             if (dep.subdir) |sd| {
                 resolved = try std.fmt.allocPrint(allocator, "git+{s}//{s}@{s}", .{ git_url, sd, resolved_commit.? });
@@ -1027,17 +1158,16 @@ pub fn installDepWithOptions(
         },
     }
 
+    const real_install = try realpathAlloc(allocator, install_rel);
+    defer allocator.free(real_install);
+    try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+    try runParanoidScan(allocator, install_rel, dep.name);
+
     // Verify SHA-256 BEFORE executing any `build_cmd` or wiring `.dylib`/`.so` plugins!
-    // For direct `.url` downloads/archives, accept either the downloaded file/archive's raw SHA-256
-    // or the extracted directory tree hash.
+    // URL downloads have already been checked against their raw bytes.
     const pre_digest = computed_pre_digest orelse try sha256Path(allocator, install_rel);
     if (dep.sha256) |expected| {
-        var matched = std.ascii.eqlIgnoreCase(expected, &pre_digest);
-        if (!matched) {
-            if (archive_file_digest) |ad| {
-                if (std.ascii.eqlIgnoreCase(expected, &ad)) matched = true;
-            }
-        }
+        var matched = dep.source == .url or std.ascii.eqlIgnoreCase(expected, &pre_digest);
         if (!matched) {
             if (url_dest_file) |df| {
                 const file_digest = try sha256File(allocator, df);
@@ -1180,63 +1310,81 @@ pub fn installDepWithOptions(
         }
     }
 
+    if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
+    const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
     const ran_build = effective_build != null and options.run_builds;
     if (effective_build) |bcmd| {
-        if (options.run_builds) {
-            const has_ov_env = overlay_ptr != null and overlay_ptr.?.env.count() > 0;
-            const has_rec_env = options.recipe_env != null and options.recipe_env.?.count() > 0;
-            if (has_ov_env or has_rec_env) {
-                var env_argv: std.ArrayListUnmanaged([]const u8) = .empty;
-                defer env_argv.deinit(allocator);
-                var env_pairs: std.ArrayListUnmanaged([]u8) = .empty;
-                defer {
-                    for (env_pairs.items) |p| allocator.free(p);
-                    env_pairs.deinit(allocator);
+        const slot_name = options.store_name orelse dep.name;
+        if (options.request != null or (options.enforce_approval and options.run_builds)) {
+            const project = try realpathAlloc(allocator, ".");
+            defer allocator.free(project);
+            const id = try installIdentity(allocator, dep);
+            const token = approval.digest(project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
+            if (options.request) |request| {
+                if (std.mem.eql(u8, request.name, slot_name)) {
+                    request.digest = token;
+                    std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd, &token });
                 }
-                try env_argv.append(allocator, "/usr/bin/env");
-                if (has_ov_env) {
-                    var env_it = overlay_ptr.?.env.iterator();
-                    while (env_it.next()) |kv| {
-                        const pair = try std.fmt.allocPrint(allocator, "{s}={s}", .{ kv.key_ptr.*, kv.value_ptr.* });
-                        var pair_owned = true;
-                        errdefer if (pair_owned) allocator.free(pair);
-                        try env_pairs.append(allocator, pair);
-                        pair_owned = false;
-                        try env_argv.append(allocator, pair);
-                    }
-                }
-                if (has_rec_env) {
-                    var rec_it = options.recipe_env.?.iterator();
-                    while (rec_it.next()) |kv| {
-                        const pair = try std.fmt.allocPrint(allocator, "{s}={s}", .{ kv.key_ptr.*, kv.value_ptr.* });
-                        var pair_owned = true;
-                        errdefer if (pair_owned) allocator.free(pair);
-                        try env_pairs.append(allocator, pair);
-                        pair_owned = false;
-                        try env_argv.append(allocator, pair);
-                    }
-                }
-                try env_argv.appendSlice(allocator, &.{ "/bin/sh", "-c", bcmd });
-                try runCmd(io, env_argv.items, .{ .path = install_rel });
             } else {
-                try runCmd(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel });
+                approval.check(allocator, io, token, false) catch {
+                    std.debug.print("qpk: unapproved build for {s}. Review inputs and run qpk approve {s} with the same target and recipes.\n", .{ slot_name, slot_name });
+                    return FetchError.BuildApprovalRequired;
+                };
             }
+        }
+        if (options.run_builds) {
+            const scratch = try makeUniqueStagingDirIn(allocator, io, staging_parent, "build", dep.name);
+            defer allocator.free(scratch);
+            defer cwd.deleteTree(io, scratch) catch {};
+            const home = try realpathAlloc(allocator, scratch);
+            defer allocator.free(home);
+            var env = std.process.Environ.Map.init(allocator);
+            defer env.deinit();
+            try env.put("PATH", approval.buildPath());
+            if (overlay_ptr) |ov| {
+                var it = ov.env.iterator();
+                while (it.next()) |kv| try env.put(kv.key_ptr.*, kv.value_ptr.*);
+            }
+            if (options.recipe_env) |recipe| {
+                var it = recipe.iterator();
+                while (it.next()) |kv| try env.put(kv.key_ptr.*, kv.value_ptr.*);
+            }
+            try env.put("HOME", home);
+            try env.put("TMPDIR", home);
+            try runWithEnvironment(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel }, &env);
         }
     }
 
-    // Auto-wire compiled `.dylib` / `.so` shared libraries:
-    // - `kind: kernel`  -> `<store_root>/plugins/` (`QUICKSILVER_PLUGIN_PATH`)
-    // - `kind: backend` -> `<store_root>/backends/` (`QUICKSILVER_BACKEND_PATH`)
-    if (dep.kind == .kernel) {
-        try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins");
-    } else if (dep.kind == .backend) {
-        try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends");
+    if (ran_build or wrote_adapter_files) {
+        try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+        var built_library: ?[]u8 = null;
+        defer if (built_library) |path| allocator.free(path);
+        if (ran_build and options.enforce_approval and dep.kind == .backend) {
+            const entry = dep.resolveEntrypoint(active_endpoint) orelse
+                if (effective_pkg_manifest) |pm| pm.resolveEntrypoint(active_endpoint) else null;
+            if (entry) |ep| {
+                const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+                if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
+                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, ep.library });
+                }
+            }
+        }
+        try scanPackage(allocator, install_rel, dep.name, built_library);
+    }
+    // Standalone API callers have no transaction to publish the runtime copies.
+    if (!options.defer_wiring) {
+        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins");
+        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends");
     }
 
     // Recompute final tree digest for `quickpack.lock` (matching `qpk verify`, including post-patch files!).
-    const final_digest = if (ran_build or wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
-    const name_dup = try allocator.dupe(u8, dep.name);
+    const final_digest = if (ran_build) try sha256Path(allocator, install_rel) else prepared;
+    const source_sha = try allocator.dupe(u8, &pre_digest);
+    errdefer allocator.free(source_sha);
+    const prepared_sha = try allocator.dupe(u8, &prepared);
+    errdefer allocator.free(prepared_sha);
+    const name_dup = try allocator.dupe(u8, options.store_name orelse dep.name);
     errdefer allocator.free(name_dup);
     const subdir_dup = if (dep.subdir) |sd| try allocator.dupe(u8, sd) else null;
     errdefer if (subdir_dup) |sd| allocator.free(sd);
@@ -1252,18 +1400,47 @@ pub fn installDepWithOptions(
         .subdir = subdir_dup,
         .version = resolved_version,
         .commit = resolved_commit,
+        .git_ref = if (resolved_commit != null and dep.version == null) try allocator.dupe(u8, dep.rev orelse "HEAD") else null,
         .adapter = resolved_adapter,
         .license = resolved_license,
         .recipe = recipe_dup,
         .patches = applied_patches,
         .install_path = install_rel,
         .sha256 = sha_dup,
+        .source_sha256 = source_sha,
+        .prepared_sha256 = prepared_sha,
     };
 }
 
-// ── Recursive Transitive Dependency Graph Resolver ───────────────────────────
+// ── Iterative Transitive Dependency Graph Resolver ───────────────────────────
 
-const MAX_TRANSITIVE_DEPTH: usize = 32;
+// Lock entries and store slots use a single name. Only ranges and endpoint
+// filters may differ once both edges have matched the active target.
+// Bind each root independently so a filtered install cannot certify a stale sibling.
+fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
+    var buf: [1]manifest.DepSpec = undefined;
+    var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf);
+    deps.appendAssumeCapacity(dep.*);
+    const view: manifest.Manifest = .{ .allocator = a, .name = dep.name, .version = dep.name, .deps = deps };
+    const empty: manifest.Lockfile = .{ .allocator = a };
+    return empty.fingerprint(&view, endpoint, options.device, options.run_builds, options.recipe_digest) catch return FetchError.OutOfMemory;
+}
+
+fn installIdentity(a: Allocator, dep: *const manifest.DepSpec) FetchError![32]u8 {
+    var input = dep.*;
+    input.version = null;
+    input.endpoints = .empty;
+    var buf: [1]manifest.DepSpec = undefined; var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf); deps.appendAssumeCapacity(input);
+    const view: manifest.Manifest = .{
+        .allocator = a, .name = input.name, .version = input.name,
+        .deps = deps,
+    };
+    const bytes = view.serialize(a) catch return FetchError.OutOfMemory;
+    defer a.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
 
 const DepRequirement = struct {
     requester: []u8,
@@ -1276,6 +1453,7 @@ const DepRequirement = struct {
 };
 
 const ResolvedNode = struct {
+    identity: [32]u8,
     name: []u8,
     kind: manifest.DepKind,
     source: manifest.SourceKind,
@@ -1303,18 +1481,49 @@ const ResolvedNode = struct {
     }
 };
 
+fn selected(filter: []const []const u8, name: []const u8) bool {
+    for (filter) |item| if (std.mem.eql(u8, item, name)) return true;
+    return false;
+}
+
+fn detachRoots(a: Allocator, lf: *manifest.Lockfile, project: []const u8, filter: []const []const u8) Allocator.Error!void {
+    var keep: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer keep.deinit(a);
+    try keep.put(a, project, {});
+    var at: usize = 0;
+    while (at < keep.count()) : (at += 1) {
+        const parent = keep.keys()[at];
+        for (lf.entries.items) |*e| {
+            if (at == 0 and selected(filter, e.name)) continue;
+            if (e.hasRequester(parent)) try keep.put(a, e.name, {});
+        }
+    }
+    for (lf.entries.items) |*e| {
+        var i = e.required_by.items.len;
+        while (i != 0) {
+            i -= 1;
+            const parent = e.required_by.items[i];
+            if (!keep.contains(parent) or (std.mem.eql(u8, parent, project) and selected(filter, e.name)))
+                lf.allocator.free(e.required_by.orderedRemove(i));
+        }
+    }
+}
+
 const GraphResolver = struct {
+    const Frame = struct { project: manifest.Manifest, parent: []const u8, next: usize = 0 };
+
     allocator: Allocator,
     io: std.Io,
     active_endpoint: []const u8,
     options: InstallOptions,
     lockfile: *manifest.Lockfile,
-    in_progress: std.ArrayListUnmanaged([]const u8) = .empty,
+    frames: std.ArrayListUnmanaged(Frame) = .empty,
     resolved_nodes: std.StringArrayHashMapUnmanaged(ResolvedNode) = .empty,
     installed_count: usize = 0,
 
     fn deinit(self: *GraphResolver) void {
-        self.in_progress.deinit(self.allocator);
+        for (self.frames.items) |*frame| frame.project.deinit();
+        self.frames.deinit(self.allocator);
         var it = self.resolved_nodes.iterator();
         while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
@@ -1323,11 +1532,30 @@ const GraphResolver = struct {
         self.resolved_nodes.deinit(self.allocator);
     }
 
-    fn isInProgress(self: *const GraphResolver, key: []const u8) bool {
-        for (self.in_progress.items) |active| {
-            if (std.mem.eql(u8, active, key)) return true;
+    fn drain(self: *GraphResolver) FetchError!void {
+        while (self.frames.items.len > 0) {
+            const frame = &self.frames.items[self.frames.items.len - 1];
+            if (frame.next == frame.project.deps.items.len) {
+                frame.project.deinit();
+                _ = self.frames.pop();
+                continue;
+            }
+            const child = &frame.project.deps.items[frame.next];
+            frame.next += 1;
+            try self.visitDep(child, frame.parent, true);
         }
-        return false;
+    }
+
+    fn printChain(self: *GraphResolver, requester: []const u8) void {
+        var name = requester;
+        var remaining = self.resolved_nodes.count();
+        std.debug.print("  via {s}", .{name});
+        while (remaining > 0) : (remaining -= 1) {
+            const node = self.resolved_nodes.get(name) orelse break;
+            name = node.requirements.items[0].requester;
+            std.debug.print(" <- {s}", .{name});
+        }
+        std.debug.print("\n", .{});
     }
 
     fn printVersionConflict(
@@ -1353,81 +1581,75 @@ const GraphResolver = struct {
         std.debug.print("  - '{s}' requires '{s}'\n", .{ new_requester, new_range });
     }
 
-    fn checkAndMergeDiamond(
-        self: *GraphResolver,
-        key: []const u8,
-        dep: *const manifest.DepSpec,
-        requester_name: []const u8,
-        is_transitive: bool,
-        in_cycle: bool,
-    ) FetchError!void {
-        const existing = self.resolved_nodes.getPtr(key) orelse return;
-        if (dep.version) |new_range| {
-            var compatible = false;
-            if (existing.resolved_version) |rv| {
-                compatible = semver.satisfies(self.allocator, rv, new_range) catch return FetchError.InvalidVersion;
-            }
-            if (!compatible) {
-                // For git/GitHub sources not currently in a cycle, attempt to find a tag satisfying
-                // ALL accumulated diamond ranges before declaring a version conflict.
-                var re_resolved = false;
-                if (!in_cycle and (dep.source == .github or dep.source == .git)) {
-                    var prev_ranges: std.ArrayListUnmanaged([]const u8) = .empty;
-                    defer prev_ranges.deinit(self.allocator);
-                    for (existing.requirements.items) |req| {
-                        if (req.version_range) |vr| {
-                            try prev_ranges.append(self.allocator, vr);
-                        }
-                    }
-                    var new_ent: ?manifest.LockEntry = installDepWithOptions(self.allocator, self.io, dep, self.active_endpoint, .{
-                        .pinned_lock = null,
-                        .allow_update = true,
-                        .store_root = self.options.store_root,
-                        .extra_version_ranges = prev_ranges.items,
-                        .run_builds = self.options.run_builds,
-                        .license_policy = self.options.license_policy,
-                        .recipe_env = self.options.recipe_env,
-                    }) catch |err| switch (err) {
-                        FetchError.VersionResolutionFailed => null,
-                        else => return err,
-                    };
-                    if (new_ent) |*ent| {
-                        var ent_owned = true;
-                        errdefer if (ent_owned) ent.deinit(self.allocator);
+    // Never replace a materialized node when a later branch needs a different
+    // version. Its outgoing edges describe the version already on disk.
+    // Reserve every slot still reachable from an untouched root. Discard
+    // stale requester edges but keep unreachable entries as Git pin candidates.
+    fn retainOthers(self: *GraphResolver, project: []const u8, filter: []const []const u8) FetchError!void {
+        const a = self.allocator;
+        try detachRoots(a, self.lockfile, project, filter);
+        for (self.lockfile.entries.items) |*e| {
+            if (e.required_by.items.len == 0) continue;
+            const digest = e.identity_sha256 orelse {
+                std.debug.print("qpk: run a full install to refresh legacy dependency identities\n", .{});
+                return FetchError.DependencyVersionConflict;
+            };
+            const key = try a.dupe(u8, e.name);
+            errdefer a.free(key);
+            var identity: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&identity, &digest) catch return FetchError.HashMismatch;
+            const name = try a.dupe(u8, e.name);
+            var node: ResolvedNode = .{
+                .name = name, .identity = identity, .kind = e.kind, .source = e.source,
+                .install_path = a.dupe(u8, e.install_path) catch |err| {
+                    a.free(name);
+                    return err;
+                },
+            };
+            errdefer node.deinit(a);
+            if (e.version) |v| node.resolved_version = try a.dupe(u8, v);
+            for (e.required_by.items) |parent| try node.appendRequirement(a, parent, null);
+            try self.resolved_nodes.put(a, key, node);
+        }
+    }
 
-                        // Preserve previously recorded requesters & direct/transitive classification.
-                        var combined_transitive = is_transitive;
-                        if (self.lockfile.findEntry(dep.name)) |prev_lock| {
-                            if (!prev_lock.transitive) combined_transitive = false;
-                            for (prev_lock.required_by.items) |prev_req| {
-                                try ent.addRequester(self.allocator, prev_req);
-                            }
-                        }
-                        ent.transitive = combined_transitive;
-                        try ent.addRequester(self.allocator, requester_name);
-
-                        if (ent.version) |new_ver| {
-                            const ver_dup = try self.allocator.dupe(u8, new_ver);
-                            if (existing.resolved_version) |old_v| self.allocator.free(old_v);
-                            existing.resolved_version = ver_dup;
-                        }
-                        try self.lockfile.upsert(ent.*);
-                        ent_owned = false;
-                        re_resolved = true;
-                    }
-                }
-                if (!re_resolved) {
-                    printVersionConflict(dep, existing, requester_name, new_range);
-                    return FetchError.DependencyVersionConflict;
-                }
+    fn slot(self: *GraphResolver, dep: *const manifest.DepSpec, identity: [32]u8, requester: []const u8, transitive: bool, buf: *[128]u8) FetchError![]const u8 {
+        const marker = "__qpk_";
+        if (std.mem.indexOf(u8, dep.name, marker) != null) return FetchError.MissingSourceField;
+        // After removing a major version the only compatible slot can be
+        // a suffixed one. Direct roots always own their unsuffixed name.
+        if (transitive and dep.version != null) {
+            var it = self.resolved_nodes.iterator();
+            while (it.next()) |item| {
+                const n = item.value_ptr;
+                if (!std.mem.eql(u8, &identity, &n.identity)) continue;
+                const version = n.resolved_version orelse continue;
+                if (semver.satisfies(self.allocator, version, dep.version.?) catch return FetchError.InvalidVersion)
+                    return item.key_ptr.*;
             }
         }
+        const first = self.resolved_nodes.getPtr(dep.name) orelse return dep.name;
+        const same = std.mem.eql(u8, &identity, &first.identity);
+        const range = dep.version;
+        if (same and (range == null or (first.resolved_version != null and
+            (semver.satisfies(self.allocator, first.resolved_version.?, range.?) catch return FetchError.InvalidVersion)))) return dep.name;
 
-        try existing.appendRequirement(self.allocator, requester_name, dep.version);
-        if (self.lockfile.findEntryMut(dep.name)) |lock_ent| {
-            if (!is_transitive) lock_ent.transitive = false;
-            try lock_ent.addRequester(self.allocator, requester_name);
+        if (range != null and first.kind == dep.kind and first.source == dep.source and
+            (dep.kind == .lib or dep.kind == .asset or dep.kind == .model or dep.kind == .weight) and
+            (dep.source == .git or dep.source == .github or !same))
+        {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(&identity);
+            h.update(range.?);
+            var digest: [32]u8 = undefined;
+            h.final(&digest);
+            const key = std.fmt.bufPrint(buf, "{s}" ++ marker ++ "{x}", .{dep.name, digest[0..12]}) catch return FetchError.MissingSourceField;
+            if (!self.resolved_nodes.contains(key)) return key;
         }
+        printVersionConflict(dep, first, requester, range orelse "(different install inputs)");
+        for (first.requirements.items) |req| self.printChain(req.requester);
+        self.printChain(requester);
+        return FetchError.DependencyVersionConflict;
     }
 
     fn visitDep(
@@ -1435,9 +1657,7 @@ const GraphResolver = struct {
         dep: *const manifest.DepSpec,
         requester_name: []const u8,
         is_transitive: bool,
-        depth: usize,
     ) FetchError!void {
-        if (depth > MAX_TRANSITIVE_DEPTH) return FetchError.IoFailed;
         if (!manifest.isSafeName(dep.name)) return FetchError.MissingSourceField;
         if (!dep.matchesEndpoint(self.active_endpoint)) {
             std.debug.print("qpk: skipping [{s}] {s} (endpoints filter does not match '{s}')\n", .{
@@ -1455,32 +1675,19 @@ const GraphResolver = struct {
             parsed_r.deinit(self.allocator);
         }
 
-        const key = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{
-            dep.kind.sectionPrefix(),
-            dep.name,
-        });
-        defer self.allocator.free(key);
-
-        // 1. Cycle detection: break cleanly without infinite recursion while still checking range compatibility.
-        if (self.isInProgress(key)) {
-            std.debug.print("qpk: cycle detected ({s} -> {s}/{s}); reusing active resolution\n", .{
-                requester_name,
-                dep.kind.sectionPrefix(),
-                dep.name,
-            });
-            try self.checkAndMergeDiamond(key, dep, requester_name, is_transitive, true);
+        const identity = try installIdentity(self.allocator, dep);
+        var buf: [128]u8 = undefined;
+        const key = try self.slot(dep, identity, requester_name, is_transitive, &buf);
+        if (self.resolved_nodes.getPtr(key)) |existing| {
+            try existing.appendRequirement(self.allocator, requester_name, dep.version);
+            const locked = self.lockfile.findEntryMut(key) orelse return FetchError.IoFailed;
+            if (!is_transitive) {
+                locked.transitive = false;
+                locked.request_sha256 = try requestDigest(self.allocator, dep, self.active_endpoint, self.options);
+            }
+            try locked.addRequester(self.allocator, requester_name);
             return;
         }
-
-        // 2. Diamond dependency: verify SemVer compatibility across all requesters and record `required_by`.
-        if (self.resolved_nodes.contains(key)) {
-            try self.checkAndMergeDiamond(key, dep, requester_name, is_transitive, false);
-            return;
-        }
-
-        // 3. Fresh node: push onto active stack, install, scan, record lock entry, then recurse on child manifest.
-        try self.in_progress.append(self.allocator, key);
-        defer _ = self.in_progress.pop();
 
         const verb = if (self.options.allow_update) "updating" else "installing";
         if (dep.subdir) |sd| {
@@ -1504,12 +1711,38 @@ const GraphResolver = struct {
             });
         }
 
-        const pinned = if (self.options.allow_update) null else self.lockfile.findEntry(dep.name);
+        // Parent manifests already staged in this walk expose pending
+        // diamond edges. Only identical install inputs can share a pin.
+        var peers: std.ArrayListUnmanaged(semver.Range) = .empty;
+        defer {
+            for (peers.items) |*range| range.deinit(self.allocator);
+            peers.deinit(self.allocator);
+        }
+        if (dep.version != null and (dep.source == .git or dep.source == .github)) {
+            for (self.frames.items) |frame| {
+                for (frame.project.deps.items[frame.next..]) |*other| {
+                    if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
+                    const range = other.version orelse continue;
+                    if (!std.mem.eql(u8, &identity, &try installIdentity(self.allocator, other))) continue;
+                    try peers.ensureUnusedCapacity(self.allocator, 1);
+                    peers.appendAssumeCapacity(semver.Range.parse(self.allocator, range) catch return FetchError.InvalidVersion);
+                }
+            }
+        }
+
+        const pinned = if (self.options.allow_update) null else self.lockfile.findEntry(key);
         var lock_ent = try installDepWithOptions(self.allocator, self.io, dep, self.active_endpoint, .{
+            .store_name = key,
             .pinned_lock = pinned,
+            .peer_ranges = peers.items,
             .allow_update = self.options.allow_update,
             .store_root = self.options.store_root,
             .run_builds = self.options.run_builds,
+            .enforce_approval = self.options.enforce_approval,
+            .defer_wiring = self.options.defer_wiring,
+            .request = self.options.request,
+            .device = self.options.device,
+            .recipe_digest = self.options.recipe_digest,
             .license_policy = self.options.license_policy,
             .recipe_env = self.options.recipe_env,
         });
@@ -1517,6 +1750,8 @@ const GraphResolver = struct {
         errdefer if (lock_owned) lock_ent.deinit(self.allocator);
 
         lock_ent.transitive = is_transitive;
+        lock_ent.identity_sha256 = std.fmt.bytesToHex(identity, .lower);
+        if (!is_transitive) lock_ent.request_sha256 = try requestDigest(self.allocator, dep, self.active_endpoint, self.options);
         try lock_ent.addRequester(self.allocator, requester_name);
 
         // Save node metadata before transferring `lock_ent` ownership into `lockfile`.
@@ -1534,6 +1769,7 @@ const GraphResolver = struct {
             errdefer self.allocator.free(node_install_path);
             const node_resolved_ver = if (lock_ent.version) |lv| try self.allocator.dupe(u8, lv) else null;
             break :blk_node .{
+                .identity = identity,
                 .name = node_name,
                 .kind = dep.kind,
                 .source = dep.source,
@@ -1593,17 +1829,15 @@ const GraphResolver = struct {
             };
         };
         if (child_manifest_opt) |*child_m| {
-            defer child_m.deinit();
-            for (child_m.deps.items) |*child_dep| {
-                try self.visitDep(child_dep, dep.name, true, depth + 1);
-            }
+            errdefer child_m.deinit();
+            try self.frames.append(self.allocator, .{ .project = child_m.*, .parent = key_owned });
         }
     }
 };
 
-/// Recursively resolves and installs dependencies declared in `root_manifest` (optionally filtered by
+/// Iteratively resolves and installs dependencies declared in `root_manifest` (optionally filtered by
 /// `filter_names`) plus all transitive dependencies declared in each installed `<pkg>/quickpack.yaml`.
-/// Handles cycles cleanly, enforces SemVer diamond compatibility (`FetchError.DependencyVersionConflict`),
+/// Shares compatible diamond edges, splits versioned branches, and checks singleton conflicts,
 /// runs the paranoid security scanner on every package, and records `transitive` + `required_by` in `lockfile`.
 pub fn installManifestDeps(
     allocator: Allocator,
@@ -1629,19 +1863,13 @@ pub fn installManifestDeps(
     };
     defer resolver.deinit();
 
+    if (filter_names.len > 0) try resolver.retainOthers(root_manifest.name, filter_names);
     for (root_manifest.deps.items) |*d| {
-        if (filter_names.len > 0) {
-            var want = false;
-            for (filter_names) |fnm| {
-                if (std.mem.eql(u8, fnm, d.name)) {
-                    want = true;
-                    break;
-                }
-            }
-            if (!want) continue;
-        }
-        try resolver.visitDep(d, root_manifest.name, false, 0);
+        if (filter_names.len > 0 and !selected(filter_names, d.name)) continue;
+        try resolver.visitDep(d, root_manifest.name, false);
     }
+    std.mem.reverse(GraphResolver.Frame, resolver.frames.items);
+    try resolver.drain();
     return resolver.installed_count;
 }
 
@@ -1669,4 +1897,360 @@ fn wireSharedLibsIn(
         defer allocator.free(dst);
         try runCmd(io, &.{ "cp", "-f", "--", src, dst }, .inherit);
     }
+}
+
+fn validateArchive(a: Allocator, io: std.Io, path: []const u8, zip: bool) FetchError!void {
+    if (path.len == 0 or path[0] == '-') return error.PathEscape;
+    const names = try runCmdCapture(a, io, if (zip) &.{ "unzip", "-Z1", path } else &.{ "tar", "-tf", path });
+    defer a.free(names);
+    const listing = try runCmdCapture(a, io, if (zip) &.{ "unzip", "-Z", "-l", path } else &.{ "tar", "-tvf", path });
+    defer a.free(listing);
+    try validateMembers(a, names, listing, zip);
+}
+
+fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bool) FetchError!void {
+    var entries: std.StringArrayHashMapUnmanaged(u8) = .empty;
+    defer entries.deinit(a);
+    var lines = std.mem.tokenizeScalar(u8, listing, '\n');
+    var paths = std.mem.tokenizeScalar(u8, names, '\n');
+    while (lines.next()) |line| {
+        if (zip and (std.mem.startsWith(u8, line, "Archive:") or
+            std.mem.startsWith(u8, line, "Zip file size:") or std.ascii.isDigit(line[0]))) continue;
+        const kind = line[0];
+        if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) return error.PathEscape;
+        if (zip and kind == 'l') return error.PathEscape;
+        var name = paths.next() orelse return error.PathEscape;
+        while (std.mem.startsWith(u8, name, "./")) name = name[2..];
+        name = std.mem.trimEnd(u8, name, "/");
+        if (kind == 'd' and (name.len == 0 or std.mem.eql(u8, name, "."))) continue;
+        if (!manifest.isSafeRelPath(name) or entries.contains(name)) return error.PathEscape;
+        try entries.put(a, name, kind);
+    }
+    if (paths.next() != null or entries.count() == 0) return error.PathEscape;
+    var it = entries.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        for (key, 0..) |c, i| {
+            if (c == '/' and (entries.get(key[0..i]) orelse 'd') != 'd') return error.PathEscape;
+        }
+    }
+}
+
+test "Q3 archive rejects traversal, link descendants and duplicate paths" {
+    const a = std.testing.allocator;
+    try validateMembers(a, "./\n./pkg/file\n", "d root\n- file\n", false);
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "../out\n", "- file\n", false));
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "a/x\na\n", "- x\nl a\n", false));
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "x\n./x\n", "- x\n- x\n", false));
+    try std.testing.expect(!(InstallOptions{}).run_builds);
+}
+
+const activation = @import("activation.zig");
+const history = ".qpk-history";
+const pending = history ++ "/pending";
+const live = manifest.STORE_DIR;
+
+fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
+    return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
+}
+
+fn readSmall(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 * 1024 * 1024));
+}
+
+// The lock inside the directory is authoritative during publication. The
+// project lock is a regular file so it remains portable through source control.
+pub fn recover(a: Allocator, io: std.Io) !void {
+    const next = readSmall(a, io, pending) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer a.free(next);
+    const current = readSmall(a, io, live ++ "/.qpk-lock") catch |err| switch (err) {
+        error.FileNotFound => return std.Io.Dir.cwd().deleteFile(io, pending),
+        else => return err,
+    };
+    defer a.free(current);
+    if (std.mem.eql(u8, next, current)) {
+        try activation.move(pending, manifest.LOCK_FILE);
+    } else {
+        try std.Io.Dir.cwd().deleteFile(io, pending);
+    }
+}
+
+pub fn checkpoint(comptime point: []const u8) !void {
+    const root = @import("root");
+    if (@hasDecl(root, "inject")) try root.inject(point);
+}
+
+fn publishLock() !void {
+    try checkpoint("enospc:publish");
+    try activation.move(pending, manifest.LOCK_FILE);
+}
+
+fn publish(io: std.Io, stage: [:0]const u8, lock: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (lock.len > 4 * 1024 * 1024) return error.LockTooLarge;
+    const draft = history ++ "/draft";
+    cwd.deleteFile(io, draft) catch |err| if (err != error.FileNotFound) return err;
+    defer cwd.deleteFile(io, draft) catch {};
+    try checkpoint("enospc:draft");
+    try cwd.writeFile(io, .{ .sub_path = draft, .data = lock });
+    try checkpoint("crash:draft");
+    try activation.move(draft, pending);
+    try checkpoint("crash:pending");
+    activation.exchange(stage, live) catch |err| {
+        cwd.deleteFile(io, pending) catch {};
+        return err;
+    };
+    try checkpoint("crash:exchanged");
+    publishLock() catch |err| {
+        activation.exchange(stage, live) catch return error.RecoveryRequired;
+        cwd.deleteFile(io, pending) catch {};
+        return err;
+    };
+    try checkpoint("crash:published");
+}
+
+// The loader searches a flat directory. Every name must have exactly one
+// owner, and every copy must match its locked source, including on rollback.
+pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    for ([_]manifest.DepKind{ .backend, .kernel }) |kind| {
+        const folder = try childPath(a, root, if (kind == .backend) "backends" else "plugins");
+        var expected: std.StringArrayHashMapUnmanaged([:0]const u8) = .empty;
+        for (lf.entries.items) |e| {
+            if (e.kind != kind) continue;
+            if (!manifest.isSafeName(e.name)) return error.InvalidPath;
+            const package = try childPath(a, try childPath(a, root, kind.storeSubdir()), e.name);
+            if (lstatFileTypeZ(package.ptr) != std.c.S.IFDIR) return error.HashMismatch;
+            var files: std.ArrayListUnmanaged([]u8) = .empty;
+            try collectFilesRec(a, package, "", &files, 0);
+            for (files.items) |rel| {
+                if (!std.mem.endsWith(u8, rel, suffix)) continue;
+                const name = std.fs.path.basename(rel);
+                if (!manifest.isSafeName(name)) return error.InvalidPath;
+                const slot = try expected.getOrPut(a, name);
+                if (slot.found_existing) return error.RuntimeLibraryConflict;
+                slot.value_ptr.* = try childPath(a, package, rel);
+            }
+        }
+        if (lstatFileTypeZ(folder.ptr)) |mode| {
+            if (mode != std.c.S.IFDIR) return error.PathEscape;
+        } else if (expected.count() == 0) continue;
+        if (write_io) |io| try std.Io.Dir.cwd().createDirPath(io, folder);
+        var stale: std.ArrayListUnmanaged([]const u8) = .empty;
+        const dir = std.c.opendir(folder.ptr) orelse return error.HashMismatch;
+        defer _ = std.c.closedir(dir);
+        while (std.c.readdir(dir)) |ent| {
+            const name = std.mem.sliceTo(&ent.name, 0);
+            if (!std.mem.endsWith(u8, name, suffix)) continue;
+            const path = try childPath(a, folder, name);
+            if (kind == .backend and lstatFileTypeZ(path.ptr) == std.c.S.IFDIR) continue;
+            if (write_io != null) {
+                try stale.append(a, path);
+            } else if (!expected.contains(name)) return error.HashMismatch;
+        }
+        if (write_io) |io| {
+            for (stale.items) |path| try std.Io.Dir.cwd().deleteFile(io, path);
+        }
+        for (expected.keys(), expected.values()) |name, src| {
+            const dst = try childPath(a, folder, name);
+            if (lstatFileTypeZ(src.ptr) != std.c.S.IFREG) return error.HashMismatch;
+            if (write_io) |io| {
+                if (lstatFileTypeZ(dst.ptr) != null) return error.RuntimeLibraryConflict;
+                try runCmd(io, &.{ "cp", "--", src, dst }, .inherit);
+            } else if (lstatFileTypeZ(dst.ptr) != std.c.S.IFREG or
+                !std.mem.eql(u8, &try sha256File(a, src), &try sha256File(a, dst))) {
+                std.debug.print("qpk: runtime library mismatch: {s}\n", .{dst});
+                return error.HashMismatch;
+            }
+        }
+    }
+}
+
+fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
+    for (lf.entries.items) |e| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root, e.kind.storeSubdir(), e.name });
+        defer a.free(path);
+        if (!manifest.isSafeName(e.name)) return error.PathEscape;
+        const real = try realpathAlloc(a, path);
+        defer a.free(real);
+        try checkNoEscapingSymlinksRec(a, path, real, 0);
+        const digest = try sha256Path(a, path);
+        if (!std.ascii.eqlIgnoreCase(&digest, e.sha256)) return error.HashMismatch;
+    }
+}
+
+// Compute reachability from project edges, not reference counts. An orphaned
+// cycle can still have positive inbound counts at every node.
+fn pruneStore(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const u8, removed: []const []const u8, stage: []const u8) !usize {
+    try detachRoots(a, lf, project, removed);
+    const cwd = std.Io.Dir.cwd();
+    for (lf.entries.items) |*e| {
+        if (e.required_by.items.len == 0) {
+            const path = try childPath(a, try childPath(a, stage, e.kind.storeSubdir()), e.name);
+            if (!manifest.isSafeName(e.name)) return error.InvalidPath;
+            try cwd.deleteTree(io, path);
+        } else {
+            e.transitive = !e.hasRequester(project);
+        }
+    }
+    const before = lf.entries.items.len;
+    lf.pruneUnvisited();
+    return before - lf.entries.items.len;
+}
+
+pub fn installTransactional(
+    allocator: Allocator,
+    io: std.Io,
+    m: *const manifest.Manifest,
+    lf: *manifest.Lockfile,
+    filter: []const []const u8,
+    endpoint: []const u8,
+    options: InstallOptions,
+) !usize {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const fd = try activation.acquire(".");
+    defer _ = std.c.close(fd);
+    try cwd.createDirPath(io, history);
+    try cwd.createDirPath(io, live);
+    if (lstatFileTypeZ(history) != std.c.S.IFDIR or lstatFileTypeZ(live) != std.c.S.IFDIR) return error.PathEscape;
+    try recover(a, io);
+    try checkpoint("crash:locked");
+    // The CLI reads pins before entering the project writer lock. Reject
+    // stale plans if another installer finished in that interval.
+    const old = readSmall(a, io, manifest.LOCK_FILE) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (old) |bytes| {
+        const disk = try manifest.Lockfile.parseFromYaml(a, bytes);
+        if (!std.mem.eql(u8, try disk.serialize(a), try lf.serialize(a))) return error.InstallConflict;
+    } else if (lf.entries.items.len != 0) return error.InstallConflict;
+    try checkpoint("enospc:stage");
+    const slot = try activation.temporary(a, history);
+    const stage = try childPath(a, slot, "store");
+    var retain = false;
+    defer {
+        if (!retain) cwd.deleteTree(io, slot) catch {};
+    }
+
+    // Start from pristine sources on every full install, including local
+    // dependencies whose patches have already been applied in the live tree.
+    if (filter.len != 0 or options.remove_root != null) {
+        try runCmd(io, &.{ "cp", "-R", "-P", "--", live, stage }, .inherit);
+    } else {
+        lf.clearRequesters();
+        try cwd.createDirPath(io, stage);
+        if (lstatFileTypeZ(live ++ "/runtime") == std.c.S.IFLNK)
+            try runCmd(io, &.{ "cp", "-P", "--", live ++ "/runtime", stage }, .inherit);
+    }
+    var opts = options;
+    opts.store_root = stage;
+    opts.enforce_approval = true;
+    opts.defer_wiring = true;
+    const count = if (options.remove_root) |name|
+        try pruneStore(a, io, lf, m.name, &.{name}, stage)
+    else
+        try installManifestDeps(allocator, io, m, lf, filter, endpoint, opts);
+    if (filter.len == 0) {
+        lf.pruneUnvisited();
+    } else if (options.remove_root == null) {
+        _ = try pruneStore(a, io, lf, m.name, &.{}, stage);
+    }
+    try runtimeLibraries(allocator, stage, lf, io);
+    try verifyGeneration(allocator, stage, lf);
+
+    if (options.request) |request| {
+        try approval.check(allocator, io, request.digest orelse return error.NoMatchingBuild, true);
+        return count;
+    }
+
+    // Attribute using physical paths, then serialize stable logical paths only.
+    for (lf.entries.items) |*e| {
+        const physical = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ stage, e.kind.storeSubdir(), e.name });
+        allocator.free(e.install_path);
+        e.install_path = physical;
+    }
+    const notices = try lf.generateNotices(a, io, m.name, m.version);
+    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), .data = notices });
+    for (lf.entries.items) |*e| {
+        const logical = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ live, e.kind.storeSubdir(), e.name });
+        allocator.free(e.install_path);
+        e.install_path = logical;
+    }
+    // A filtered operation can still cover the entire active project.
+    const no_extra_roots = for (lf.entries.items) |*entry| {
+        if (!entry.hasRequester(m.name)) continue;
+        const root = m.findDepConst(entry.name) orelse break false;
+        if (!root.matchesEndpoint(endpoint)) break false;
+    } else true;
+    const complete = no_extra_roots and for (m.deps.items) |*d| {
+        if (!d.matchesEndpoint(endpoint)) continue;
+        const e = lf.findEntry(d.name) orelse break false;
+        const request = e.request_sha256 orelse break false;
+        if (!std.mem.eql(u8, &request, &try requestDigest(a, d, endpoint, options))) break false;
+        if (!e.hasRequester(m.name) or e.kind != d.kind or e.source != d.source) break false;
+    } else true;
+    lf.resolution = if (complete)
+        try lf.fingerprint(m, endpoint, options.device, options.run_builds, options.recipe_digest)
+    else
+        null;
+    if (options.expected_fingerprint) |expected| {
+        if (lf.resolution == null or !std.mem.eql(u8, &expected, &lf.resolution.?))
+            return error.FrozenResolutionMismatch;
+    }
+    const lock = try lf.serialize(a);
+    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, ".qpk-lock"), .data = lock });
+    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, ".qpk-previous"), .data = std.fs.path.basename(slot) });
+    if (old) |bytes| {
+        try cwd.writeFile(io, .{ .sub_path = try childPath(a, slot, "lock"), .data = bytes });
+        const hash = try sha256Path(allocator, live);
+        try cwd.writeFile(io, .{ .sub_path = try childPath(a, slot, "digest"), .data = &hash });
+    }
+    try checkpoint("crash:staged");
+    if (options.expected_fingerprint != null) {
+        // Frozen CI only publishes the verified store. Preserve the existing
+        // lock bytes, metadata and inode, even for a cold installation.
+        if (!std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
+        try activation.exchange(stage, live);
+        retain = true;
+        return count;
+    }
+    publish(io, stage, lock) catch |err| {
+        retain = err == error.RecoveryRequired;
+        return err;
+    };
+    retain = true;
+    return count;
+}
+
+pub fn rollback(allocator: Allocator, io: std.Io) !void {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const fd = try activation.acquire(".");
+    defer _ = std.c.close(fd);
+    try recover(a, io);
+    const id = try readSmall(a, io, live ++ "/.qpk-previous");
+    if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.PathEscape;
+    const slot = try childPath(a, history, id);
+    const stage = try childPath(a, slot, "store");
+    if (lstatFileTypeZ(history) != std.c.S.IFDIR or lstatFileTypeZ(slot.ptr) != std.c.S.IFDIR or
+        lstatFileTypeZ(stage.ptr) != std.c.S.IFDIR) return error.PathEscape;
+    const bytes = readSmall(a, io, try childPath(a, slot, "lock")) catch return error.NoPreviousInstallation;
+    const digest = try readSmall(a, io, try childPath(a, slot, "digest"));
+    const actual = try sha256Path(allocator, stage);
+    if (!std.mem.eql(u8, digest, &actual)) return error.HashMismatch;
+    const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
+    try verifyGeneration(allocator, stage, &lf);
+    try runtimeLibraries(allocator, stage, &lf, null);
+    try publish(io, stage, bytes);
 }

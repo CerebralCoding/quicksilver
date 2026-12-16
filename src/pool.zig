@@ -584,7 +584,12 @@ pub const SlabPool = struct {
         }
 
         const alloc_size = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
-        const buf = try buffer.Buffer.alloc(self.dev, alloc_size);
+        // MLX array_data exposes a stable pointer after synchronization.
+        // Keep ordinary discrete buffers device-local outside the slab pool.
+        const buf = if (self.dev.info.backend == .cuda)
+            try buffer.Buffer.allocDomain(self.dev, alloc_size, .unified_shared)
+        else
+            try buffer.Buffer.alloc(self.dev, alloc_size);
         if (poolMissLogEnabled() and alloc_size >= (1024 * 1024)) {
             std.debug.print("[qs-pool-miss] class={d} cap_mb={d:.2} req_mb={d:.2}\n", .{
                 class_opt orelse UNPOOLED_CLASS,

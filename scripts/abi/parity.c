@@ -106,12 +106,55 @@ static void runtime_checks(void) {
     printf("runtime.device %d,%d %02x\n",index,type,(unsigned)available);
 }
 
+static int dependent_identity(mlx_vector_array *out, const mlx_vector_array input, void *payload) {
+    ++*(unsigned *)payload;
+    return mlx_depends(out,input,input);
+}
+
+static void closure_checks(mlx_array x) {
+    static unsigned calls;
+    mlx_closure identity=mlx_closure_new_func_payload(dependent_identity,&calls,NULL);
+    mlx_closure compiled={0};
+    OK(mlx_compile(&compiled,identity,false));
+    OK(mlx_closure_free(identity));
+    mlx_vector_array inputs=mlx_vector_array_new_value(x), outputs=mlx_vector_array_new();
+    OK(mlx_closure_apply(&outputs,compiled,inputs));
+    assert(calls && mlx_vector_array_size(outputs)==1);
+    mlx_array result=mlx_array_new();
+    OK(mlx_vector_array_get(&result,outputs,0));
+    OK(mlx_vector_array_free(inputs));
+    OK(mlx_vector_array_free(outputs));
+    OK(mlx_closure_free(compiled));
+    emit("closure.depends",result);
+    assert(mlx_array_nbytes(result)==mlx_array_nbytes(x));
+    assert(!memcmp(mlx_array_data_float32(result),mlx_array_data_float32(x),mlx_array_nbytes(x)));
+    OK(mlx_array_free(result));
+}
+
+static void memory_checks(void) {
+    size_t active,peak,cached,previous,restored;
+    OK(mlx_get_active_memory(&active));
+    OK(mlx_get_peak_memory(&peak));
+    assert(active>0 && peak>=active);
+    OK(mlx_reset_peak_memory());
+    OK(mlx_get_peak_memory(&peak));
+    assert(peak==0);
+    OK(mlx_set_cache_limit(&previous,1048576));
+    OK(mlx_set_cache_limit(&restored,previous));
+    assert(restored==1048576);
+    OK(mlx_clear_cache());
+    OK(mlx_get_cache_memory(&cached));
+    assert(cached==0);
+}
+
 int main(void) {
     setbuf(stdout,NULL);
     s=mlx_default_gpu_stream_new();
     runtime_checks();
     mlx_array y=mlx_array_new(), x=INPUT(MLX_FLOAT32,23,2,17), b=INPUT(MLX_FLOAT32,13,2,17);
     mlx_array i=INPUT(MLX_INT32,11,2,17), j=INPUT(MLX_INT32,7,2,17);
+    closure_checks(x);
+    memory_checks();
     #include "generated.inc"
     int axes[]={1}, shape[]={17,2}, lo[]={0,0}, hi[]={2,17}, step[]={1,1};
     int64_t strides[]={17,1};

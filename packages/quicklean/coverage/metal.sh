@@ -19,8 +19,8 @@ for file in src/metal/*.metal; do
             base=$(wc -c < "$unit")
             cat "$file" >> "$unit" ;;
     esac
-    xcrun -sdk macosx metal -std=metal$std -fsyntax-only -Xclang -ast-dump=json "$unit" |
-        jq -r --arg file "$file" --argjson base "$base" -f "$dir/../ast/vendor/metalean/inventory.jq" > "$tmp/rows"
+    bash "$dir/../ast/vendor/metalean/dump.sh" --inventory --std "$std" \
+        --file "$file" --base "$base" "$unit" > "$tmp/rows"
     [[ -s "$tmp/rows" ]] || { echo "No AST for $file" >&2; exit 1; }
     cat "$tmp/rows"
 done

@@ -24,3 +24,7 @@ The proposed installation record carries the target OS and architecture, endpoin
 | Upgrade during in-flight decode | Existing sessions retain the old generation. New sessions see the complete new generation after activation |
 
 Each track owns its half of these fixtures. Use saved device profiles for resolver checks and actual hardware for execution claims. A stub endpoint can pass resolution checks without qualifying for runtime support.
+
+## Engine and backend roadmap
+
+See [engine workflows and compatibility epics](ENGINE-WORKFLOWS.md).

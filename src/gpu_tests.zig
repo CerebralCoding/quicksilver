@@ -2383,6 +2383,194 @@ test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity
     }
 }
 
+test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
+    const reference = @import("rms_reference.zig");
+    qs.types.setMathOrder(.mlx);
+    defer qs.types.setMathOrder(null);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    // Exact sum of squares, mean 9 and epsilon 16 give inverse RMS 1/5.
+    // The weighted result is 0x3f67 with the intermediate cast, 0x3f66 without.
+    const expected = qs.f32ToBf16(reference.weighted(1.5, 3, 0.2));
+    try std.testing.expectEqual(@as(u16, 0x3f67), expected);
+    try std.testing.expectEqual(@as(u16, 0x3f66), qs.f32ToBf16(1.5 * 3.0 / 5.0));
+    for ([_]i32{ 127, 128, 4097 }) |width| {
+        const x = try arena.allocTensor(&.{ 1, width }, .bfloat16);
+        const w = try arena.allocTensor(&.{width}, .bfloat16);
+        @memset(x.hostSlice(u16).?, qs.f32ToBf16(3));
+        @memset(w.hostSlice(u16).?, qs.f32ToBf16(1.5));
+        var step = try qs.llm.Step.begin(&ctx, &arena);
+        defer step.deinit();
+        const out = try step.rmsNorm(x, w, 16);
+        try step.submit();
+        _ = try step.wait();
+        for (out.hostSlice(u16).?) |bits| try std.testing.expectEqual(expected, bits);
+    }
+}
+
+test "native llm: feed-forward prefill and decode match direct dispatch" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(1024 * 1024);
+    defer data.deinit();
+    var scratch = try ctx.createArena(64 * 1024);
+    defer scratch.deinit();
+    _ = try scratch.allocBytes(17);
+    const n = try data.allocTensor(&.{64}, .bfloat16);
+    const up = try data.allocTensor(&.{ 128, 64 }, .bfloat16);
+    const down = try data.allocTensor(&.{ 64, 64 }, .bfloat16);
+    var rng: u64 = 42;
+    for ([_]qs.Tensor{ n, up, down }) |t| for (t.hostSlice(u16).?) |*v| {
+        v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
+    };
+    for ([_]i32{ 4, 1 }) |rows| {
+        const x = try data.allocTensor(&.{ rows, 64 }, .bfloat16);
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2, 2));
+        const h = try data.allocTensor(x.shapeSlice(), .bfloat16);
+        const pair = try data.allocTensor(&.{ rows, 128 }, .bfloat16);
+        const act = try data.allocTensor(x.shapeSlice(), .bfloat16);
+        const projection = try data.allocTensor(x.shapeSlice(), .bfloat16);
+        const expected = try data.allocTensor(x.shapeSlice(), .bfloat16);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x, n, h, 1e-5);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, h, up, pair);
+        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, pair, act);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, act, down, projection);
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, projection, expected, .add);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        const normalized = try step.rmsNorm(x, n, 1e-5);
+        const gate_up = try step.linear(normalized, .{ .format = .bf16_nt, .weight = up });
+        const hidden = try step.gated(gate_up, .silu);
+        const result = try step.add(x, try step.linear(hidden, .{ .format = .bf16_nt, .weight = down }));
+        try std.testing.expectEqual(enc.dispatch_count, step.enc.dispatch_count);
+        try step.submit();
+        try std.testing.expectError(error.CommandBufferCommitFailed, step.submit());
+        try std.testing.expectError(error.EncoderBeginFailed, step.add(x, x));
+        _ = try step.wait();
+        try std.testing.expectEqualSlices(u16, expected.hostSlice(u16).?, result.hostSlice(u16).?);
+        try std.testing.expectError(error.CommandBufferExecutionFailed, step.wait());
+    }
+    try std.testing.expectEqual(17, scratch.used());
+    var cancelled = try qs.llm.Step.begin(&ctx, &scratch);
+    _ = try cancelled.add(n, n);
+    cancelled.deinit();
+    try std.testing.expectEqual(17, scratch.used());
+}
+
+test "native llm: append, cancel and attend over a bounded KV prefix" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var data = try ctx.createArena(65536);
+    defer data.deinit();
+    var scratch = try ctx.createArena(65536);
+    defer scratch.deinit();
+    const k = try data.allocTensor(&.{ 1, 1, 1, 64 }, .bfloat16);
+    const v = try data.allocTensor(k.shapeSlice(), .bfloat16);
+    const cache_k = try data.allocTensor(&.{ 1, 1, 3, 64 }, .bfloat16);
+    const cache_v = try data.allocTensor(cache_k.shapeSlice(), .bfloat16);
+    @memset(k.hostSlice(u16).?, 0);
+    @memset(v.hostSlice(u16).?, qs.f32ToBf16(2));
+    @memset(cache_k.hostSlice(u16).?, 0);
+    @memset(cache_v.hostSlice(u16).?, qs.f32ToBf16(100));
+    var kv: qs.llm.KV = .{ .key = cache_k, .value = cache_v };
+    {
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        _ = try step.appendKV(kv, k, v);
+    }
+    try std.testing.expectEqual(qs.f32ToBf16(100), cache_v.hostSlice(u16).?[0]);
+    for ([_]f32{ 2, 4, 6 }, 0..) |val, i| {
+        @memset(v.hostSlice(u16).?, qs.f32ToBf16(val));
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        defer step.deinit();
+        const next = try step.appendKV(kv, k, v);
+        const q = try step.rope(k, .{ .dims = 64, .offset = @intCast(i) });
+        const y = try step.attention(q, next, .{ .scale = 0.125 });
+        try step.submit();
+        _ = try step.wait();
+        kv = next;
+        for (y.hostSlice(u16).?) |b| try std.testing.expectEqual(qs.f32ToBf16((val + 2) / 2), b);
+    }
+    var step = try qs.llm.Step.begin(&ctx, &scratch);
+    defer step.deinit();
+    try std.testing.expectError(error.InvalidShape, step.appendKV(kv, k, v));
+    try std.testing.expectError(error.InvalidShape, step.appendKV(.{ .key = cache_k, .value = cache_k }, k, v));
+    try std.testing.expectEqual(0, step.enc.dispatch_count);
+}
+
+test "native llm: gather, cast, route and update caller-owned recurrent state" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var a = try ctx.createArena(65536);
+    defer a.deinit();
+    var arena = try ctx.createArena(65536);
+    defer arena.deinit();
+    const table = try a.allocTensor(&.{ 2, 4 }, .bfloat16);
+    for (table.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@floatFromInt(i));
+    const ids = try a.allocTensor(&.{1}, .int32);
+    ids.hostSlice(i32).?[0] = 1;
+    const x = try a.allocTensor(&.{ 1, 1, 1 }, .bfloat16);
+    x.hostSlice(u16).?[0] = qs.f32ToBf16(1);
+    const state = try a.allocTensor(&.{ 1, 1, 1, 1 }, .float32);
+    state.hostSlice(f32).?[0] = 0;
+    const decay = try a.allocTensor(&.{ 1, 1 }, .float32);
+    decay.hostSlice(f32).?[0] = 1;
+    var step = try qs.llm.Step.begin(&ctx, &arena);
+    defer step.deinit();
+    const row = try step.gather(table, ids);
+    const raw = try step.cast(row, .float32);
+    const routes = try step.topK(row, null, .{ .top_k = 2 });
+    const y = try step.recurrent(x, x, x, decay, decay, state);
+    try step.submit();
+    _ = try step.wait();
+    try std.testing.expectEqualSlices(f32, &.{ 4, 5, 6, 7 }, raw.hostSlice(f32).?);
+    try std.testing.expectEqualSlices(i32, &.{ 3, 2 }, routes.ids.hostSlice(i32).?);
+    const weights = routes.weights.hostSlice(f32).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 1), weights[0] + weights[1], 1e-5);
+    try std.testing.expectEqual(@as(f32, 1), state.hostSlice(f32).?[0]);
+    try std.testing.expectEqual(qs.f32ToBf16(1), y.hostSlice(u16).?[0]);
+}
+
+test "native llm: grouped projections preserve token-major route order" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var a = try ctx.createArena(65536);
+    defer a.deinit();
+    var arena = try ctx.createArena(65536);
+    defer arena.deinit();
+    const x = try a.allocTensor(&.{ 2, 64 }, .bfloat16);
+    const w = try a.allocTensor(&.{ 2, 8, 64 }, .bfloat16);
+    const codes = try a.allocTensor(&.{ 2, 8, 8 }, .uint32);
+    const scales = try a.allocTensor(&.{ 2, 8, 1 }, .bfloat16);
+    const biases = try a.allocTensor(&.{ 2, 8, 1 }, .bfloat16);
+    const ids = try a.allocTensor(&.{ 2, 2 }, .int32);
+    const weights = try a.allocTensor(&.{ 2, 2 }, .float32);
+    @memcpy(ids.hostSlice(i32).?, &[_]i32{ 1, 0, 0, 1 });
+    @memcpy(weights.hostSlice(f32).?, &[_]f32{ 0.25, 0.75, 0.25, 0.75 });
+    for (x.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(if (i < 64) 1 else 2);
+    for (w.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(if (i < 512) 1 else 3);
+    @memset(codes.hostSlice(u32).?, 0x11111111);
+    @memset(biases.hostSlice(u16).?, 0);
+    for (scales.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(if (i < 8) 1 else 3);
+    var step = try qs.llm.Step.begin(&ctx, &arena);
+    defer step.deinit();
+    const dense = try step.groupedLinear(x, .{ .format = .bf16_nt, .weight = w }, ids);
+    const q4 = try step.groupedLinear(x, .{ .format = .q4_g64_affine, .weight = codes, .scales = scales, .biases = biases }, ids);
+    const out = try step.combine(dense, weights);
+    try step.submit();
+    _ = try step.wait();
+    try std.testing.expectEqualSlices(u16, dense.hostSlice(u16).?, q4.hostSlice(u16).?);
+    for (out.hostSlice(u16).?, 0..) |value, i| try std.testing.expectEqual(qs.f32ToBf16(if (i < 8) 96 else 320), value);
+}
+
 test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

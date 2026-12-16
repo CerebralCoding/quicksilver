@@ -177,9 +177,45 @@ pub fn isSafeSubdir(p: []const u8) bool {
     return true;
 }
 
+fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        var c = path[i];
+        if (c == '%') {
+            if (i + 2 >= path.len or !std.ascii.isHex(path[i+1]) or !std.ascii.isHex(path[i+2])) return error.InvalidSpec;
+            c = std.fmt.parseInt(u8, path[i+1..i+3], 16) catch return error.InvalidSpec;
+            if (c == '/') return error.InvalidSpec;
+            i += 2;
+        }
+        if (c < 32 or c == 127) return error.InvalidSpec;
+        try buf.append(a, c);
+    }
+    return buf.toOwnedSlice(a);
+}
+
+/// Exact tags always use the tags namespace, even if a branch shares the name.
+pub fn exactTag(a: Allocator, fields: *const yaml.Map) !?[]u8 {
+    const value = fields.get("tag") orelse return null;
+    if (fields.get("rev") != null or fields.get("version") != null) return error.ConflictingRevision;
+    const tag = value.asString() orelse return error.InvalidVersion;
+    if (!isSafeSubdir(tag) or std.mem.indexOf(u8, tag, "..") != null or
+        std.mem.indexOfAny(u8, tag, " ~^?*[") != null) return error.InvalidVersion;
+    return try std.fmt.allocPrint(a, "refs/tags/{s}", .{tag});
+}
+
+fn localSpec(s: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, s, "path:")) return s[5..];
+    if (std.mem.startsWith(u8, s, "file:///")) return s[7..];
+    if (std.mem.startsWith(u8, s, "file:") and !std.mem.startsWith(u8, s, "file://")) return s[5..];
+    if (std.mem.startsWith(u8, s, "./") or std.mem.startsWith(u8, s, "../") or std.mem.startsWith(u8, s, "/")) return s;
+    return null;
+}
+
 /// Returns true if `s` looks like a quickpack shorthand dependency specifier (used by `qpk add`, `qpk install`, and YAML `source:`).
 pub fn looksLikeShorthandSpec(s: []const u8) bool {
-    return std.mem.startsWith(u8, s, "backend:") or
+    return localSpec(s) != null or std.mem.startsWith(u8, s, "backend:") or
         std.mem.startsWith(u8, s, "hf://") or
         std.mem.startsWith(u8, s, "github:") or
         std.mem.startsWith(u8, s, "git+") or
@@ -664,6 +700,9 @@ pub const Manifest = struct {
         if (doc.root.isNull()) return m;
         const root_map = doc.asMap() orelse return error.InvalidManifest;
 
+        if (root_map.get("schema") != null and (root_map.getInt("schema") orelse 0) != 1)
+            return error.InvalidManifest;
+
         // `package:` section (or optional root-level `name`/`version`/`description`).
         const pkg_map = root_map.getMap("package") orelse root_map;
         if (pkg_map.getString("name")) |n| {
@@ -763,7 +802,7 @@ pub const Manifest = struct {
         errdefer aw.deinit();
         const w = &aw.writer;
 
-        try w.writeAll("package:\n  name: ");
+        try w.writeAll("schema: 1\npackage:\n  name: ");
         try yaml.writeYamlString(w, self.name);
         try w.writeAll("\n  version: ");
         try yaml.writeYamlString(w, self.version);
@@ -1057,7 +1096,12 @@ fn parseDepFromMap(
             }
         }
     }
-    if (entries.getString("rev")) |s| try setOptDup(a, &dep.rev, s);
+    if (try exactTag(a, entries)) |tag| {
+        if (dep.rev) |prev| a.free(prev);
+        if (dep.version) |prev| a.free(prev);
+        dep.version = null;
+        dep.rev = tag;
+    } else if (entries.getString("rev")) |s| try setOptDup(a, &dep.rev, s);
     if (entries.getString("sha256")) |s| try setOptDup(a, &dep.sha256, s);
     if (entries.getString("build")) |s| try setOptDup(a, &dep.build_cmd, s);
     if (entries.get("endpoints")) |eps_val| {
@@ -1224,7 +1268,7 @@ fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_
 
 /// Parses npm/cargo/terraform-style shorthand package specs (with optional `//<subdir>` monorepo subpath
 /// and `@<ref_or_semver_range>`):
-/// - `backend:<metal|cuda|rdna4|hip>[@rev|^range]` -> Quicksilver GPU backend extension
+/// - `backend:<metal|cuda>[@rev|^range]` -> Quicksilver GPU backend extension
 /// - `hf://org/model[//subdir][@rev]` -> Hugging Face weight package
 /// - `github:owner/repo[//subdir][@ref|^range]` -> GitHub kernel/lib/backend package
 /// - `git+https://host/org/repo.git[//subdir][@rev|^range]` or `git:https://...` or `git+ssh://...` -> custom Git server
@@ -1255,17 +1299,37 @@ pub fn parseShorthandSpec(
         if (std.mem.eql(u8, bname, "rdna")) {
             return error.UnsupportedBackendRdna;
         }
-        if (!(std.mem.eql(u8, bname, "metal") or std.mem.eql(u8, bname, "cuda") or
-            std.mem.eql(u8, bname, "rdna4") or std.mem.eql(u8, bname, "hip")))
-        {
+        if (!(std.mem.eql(u8, bname, "metal") or std.mem.eql(u8, bname, "cuda"))) {
             return error.InvalidSpec;
         }
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quick{s}", .{bname});
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
-        try applyShorthandRef(a, &dep, ref_opt, "main");
-        dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+        const metal = std.mem.eql(u8, bname, "metal");
+        try applyShorthandRef(a, &dep, ref_opt, if (metal) "19ced5edd7dd655f4aa33b7bbeadd1a8863790a9" else "main");
+        if (metal) {
+            // Keep the root build layout without importing unrelated packages
+            // or the root manifest (which declares libquicksilver).
+            for ([_][]const u8{ "build.zig", "build.zig.zon", "include", "src", "packages/backends/quickmetal", "scripts/precompile_metallibs.sh", "THIRD-PARTY-MLX.txt" }) |path| {
+                const copy = try a.dupe(u8, path);
+                errdefer a.free(copy);
+                try dep.files.append(a, copy);
+            }
+            const ep = try a.dupe(u8, "metal");
+            errdefer a.free(ep);
+            const lib = try a.dupe(u8, "zig-out/lib/libquickmetal.dylib");
+            errdefer a.free(lib);
+            const symbol = try a.dupe(u8, "qs_backend_plugin_init");
+            errdefer a.free(symbol);
+            // Keep compiler caches out of the installed package and its scan.
+            dep.build_cmd = try a.dupe(u8,
+                \\zig build quickmetal -Doptimize=ReleaseFast --cache-dir "$TMPDIR/zig"
+            );
+            try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
+        } else {
+            dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+        }
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
@@ -1333,14 +1397,16 @@ pub fn parseShorthandSpec(
         return dep;
     }
 
-    if (std.mem.startsWith(u8, spec, "path:")) {
-        const p = spec["path:".len..];
-        const split = try splitSubdir(p, 0);
+    if (localSpec(spec)) |p| {
+        const decoded = if (std.mem.startsWith(u8, spec, "file:")) try decodeFilePath(a, p) else null;
+        defer if (decoded) |bytes| a.free(bytes);
+        const split = try splitSubdir(decoded orelse p, 0);
         if (split.base.len == 0 or split.base[0] == '-') return error.InvalidSpec;
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, split.subdir orelse split.base);
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .lib, .source = .path };
         errdefer dep.deinit(a);
         dep.path = try a.dupe(u8, split.base);
+        dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
         return dep;
     }
@@ -1378,6 +1444,12 @@ pub const LockEntry = struct {
     patches: std.ArrayListUnmanaged(LockedPatch) = .empty,
     install_path: []u8,
     sha256: []u8,
+    /// Independently owned hex digests. Legacy locks only record sha256.
+    source_sha256: ?[]u8 = null,
+    identity_sha256: ?[64]u8 = null,
+    request_sha256: ?[64]u8 = null,
+    git_ref: ?[]u8 = null,
+    prepared_sha256: ?[]u8 = null,
     transitive: bool = false,
     required_by: std.ArrayListUnmanaged([]u8) = .empty,
 
@@ -1394,6 +1466,9 @@ pub const LockEntry = struct {
         self.patches.deinit(a);
         a.free(self.install_path);
         a.free(self.sha256);
+        if (self.source_sha256) |digest| a.free(digest);
+        if (self.git_ref) |ref| a.free(ref);
+        if (self.prepared_sha256) |digest| a.free(digest);
         for (self.required_by.items) |r| a.free(r);
         self.required_by.deinit(a);
     }
@@ -1420,9 +1495,62 @@ pub const LockEntry = struct {
     }
 };
 
+pub fn validDigest(value: []const u8) bool {
+    if (value.len != 64) return false;
+    for (value) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+fn optionalLockDigest(a: Allocator, tbl: *const yaml.Map, key: []const u8) !?[]u8 {
+    const value = tbl.get(key) orelse return null;
+    const digest = value.asString() orelse return error.InvalidLockfile;
+    if (!validDigest(digest)) return error.InvalidLockfile;
+    return try a.dupe(u8, digest);
+}
+
 pub const Lockfile = struct {
     allocator: Allocator,
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,
+    resolution: ?[64]u8 = null,
+
+    // Frame each field so target and device boundaries cannot collide.
+    pub fn fingerprint(self: *const Lockfile, m: *const Manifest, endpoint: []const u8, device: ?[]const u8, builds: bool, recipes: [32]u8) ![64]u8 {
+        const a = self.allocator;
+        const project = try m.serialize(a);
+        defer a.free(project);
+        var graph = self.*;
+        graph.resolution = null;
+        const packages = try graph.serialize(a);
+        defer a.free(packages);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        for ([_][]const u8{ "qpk-resolution-v2", project, endpoint, device orelse "", if (builds) "build" else "no-build", &recipes, packages }) |field| {
+            var size: [8]u8 = undefined;
+            std.mem.writeInt(u64, &size, field.len, .little);
+            hash.update(&size);
+            hash.update(field);
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+
+    pub fn clearRequesters(self: *Lockfile) void {
+        for (self.entries.items) |*e| {
+            for (e.required_by.items) |name| self.allocator.free(name);
+            e.required_by.clearRetainingCapacity();
+        }
+    }
+
+    pub fn pruneUnvisited(self: *Lockfile) void {
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.entries.items[i].required_by.items.len == 0) {
+                var stale = self.entries.swapRemove(i);
+                stale.deinit(self.allocator);
+            }
+        }
+    }
 
     pub fn init(allocator: Allocator) Lockfile {
         return .{ .allocator = allocator };
@@ -1458,6 +1586,38 @@ pub const Lockfile = struct {
         try self.entries.append(self.allocator, entry);
     }
 
+    // Slot names are global across dependency kinds. Treat ASCII case aliases
+    // as collisions so a lock remains portable to case-insensitive stores.
+    fn validateSlots(self: *const Lockfile, a: Allocator) !void {
+        if (self.resolution) |digest| {
+            if (!validDigest(&digest)) return error.InvalidLockfile;
+        }
+        var slots: std.StringArrayHashMapUnmanaged(u8) = .empty;
+        defer {
+            for (slots.keys()) |key| a.free(key);
+            slots.deinit(a);
+        }
+        for (self.entries.items) |e| {
+            if (!isSafeName(e.name) or !std.mem.eql(u8, e.name, std.fs.path.basename(e.install_path)))
+                return error.InvalidLockfile;
+            if (!validDigest(e.sha256)) return error.InvalidLockfile;
+            if (e.source_sha256) |digest| {
+                if (!validDigest(digest)) return error.InvalidLockfile;
+            }
+            if (e.prepared_sha256) |digest| {
+                if (!validDigest(digest)) return error.InvalidLockfile;
+            }
+            for (e.patches.items) |patch| {
+                if (!validDigest(patch.sha256)) return error.InvalidLockfile;
+            }
+            const key = try a.dupe(u8, e.name);
+            errdefer a.free(key);
+            for (key) |*c| c.* = std.ascii.toLower(c.*);
+            if (slots.contains(key)) return error.InvalidLockfile;
+            try slots.put(a, key, 0);
+        }
+    }
+
     pub fn parseFromYaml(allocator: Allocator, text: []const u8) !Lockfile {
         var doc = try yaml.parse(allocator, text);
         defer doc.deinit();
@@ -1465,20 +1625,25 @@ pub const Lockfile = struct {
         var lf = Lockfile.init(allocator);
         errdefer lf.deinit();
 
-        if (doc.root.isNull()) return lf;
         const root_map = doc.asMap() orelse return error.InvalidLockfile;
-        const pkgs = root_map.getMap("packages") orelse return lf;
+        const version = root_map.getInt("version") orelse return error.InvalidLockfile;
+        if (version == 2) {
+            const value = root_map.getString("resolution") orelse return error.InvalidLockfile;
+            if (!validDigest(value)) return error.InvalidLockfile;
+            lf.resolution = value[0..64].*;
+        } else if (version != 1 or root_map.get("resolution") != null) return error.InvalidLockfile;
+        const pkgs = root_map.getMap("packages") orelse return error.InvalidLockfile;
 
         var it = pkgs.entries.iterator();
         while (it.next()) |kv| {
             const name = kv.key_ptr.*;
             if (!isSafeName(name)) return error.InvalidName;
             const tbl = kv.value_ptr.asMap() orelse return error.InvalidLockfile;
-            const kind = DepKind.fromString(tbl.getString("kind") orelse "asset") orelse .asset;
-            const source = SourceKind.fromString(tbl.getString("source") orelse "url") orelse .url;
+            const kind = DepKind.fromString(tbl.getString("kind") orelse return error.InvalidLockfile) orelse return error.InvalidLockfile;
+            const source = SourceKind.fromString(tbl.getString("source") orelse return error.InvalidLockfile) orelse return error.InvalidLockfile;
             const n_d = try allocator.dupe(u8, name);
             errdefer allocator.free(n_d);
-            const r_d = try allocator.dupe(u8, tbl.getString("resolved") orelse "");
+            const r_d = try allocator.dupe(u8, tbl.getString("resolved") orelse return error.InvalidLockfile);
             errdefer allocator.free(r_d);
 
             var sd_d: ?[]u8 = null;
@@ -1549,6 +1714,7 @@ pub const Lockfile = struct {
                         const pp = pm.getString("path") orelse return error.InvalidLockfile;
                         if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
                         const ps = pm.getString("sha256") orelse return error.InvalidLockfile;
+                        if (!validDigest(ps)) return error.InvalidLockfile;
                         const pp_d = try allocator.dupe(u8, pp);
                         errdefer allocator.free(pp_d);
                         const ps_d = try allocator.dupe(u8, ps);
@@ -1558,11 +1724,22 @@ pub const Lockfile = struct {
                 }
             }
 
-            const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse "");
+            const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse return error.InvalidLockfile);
             errdefer allocator.free(ip_d);
-            const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse "");
+            const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse return error.InvalidLockfile);
             errdefer allocator.free(s_d);
 
+            if (r_d.len == 0 or ip_d.len == 0 or !validDigest(s_d)) return error.InvalidLockfile;
+            const source_digest = try optionalLockDigest(allocator, tbl, "source_sha256");
+            errdefer if (source_digest) |digest| allocator.free(digest);
+            const identity = try optionalLockDigest(allocator, tbl, "identity_sha256");
+            defer if (identity) |digest| allocator.free(digest);
+            const request = try optionalLockDigest(allocator, tbl, "request_sha256");
+            defer if (request) |digest| allocator.free(digest);
+            const git_ref = if (tbl.getString("git_ref")) |ref| try allocator.dupe(u8, ref) else null;
+            errdefer if (git_ref) |ref| allocator.free(ref);
+            const prepared_digest = try optionalLockDigest(allocator, tbl, "prepared_sha256");
+            errdefer if (prepared_digest) |digest| allocator.free(digest);
             var transitive = false;
             if (tbl.get("transitive")) |tr_val| {
                 if (!tr_val.isNull()) {
@@ -1601,19 +1778,31 @@ pub const Lockfile = struct {
                 .patches = locked_patches,
                 .install_path = ip_d,
                 .sha256 = s_d,
+                .source_sha256 = source_digest,
+                .identity_sha256 = if (identity) |digest| digest[0..64].* else null,
+                .request_sha256 = if (request) |digest| digest[0..64].* else null,
+                .git_ref = git_ref,
+                .prepared_sha256 = prepared_digest,
                 .transitive = transitive,
                 .required_by = req_by,
             });
         }
+        try lf.validateSlots(allocator);
         return lf;
     }
 
     pub fn serialize(self: *const Lockfile, allocator: Allocator) ![]u8 {
+        try self.validateSlots(allocator);
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
 
-        try w.writeAll("# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 1\n");
+        try w.writeAll("# Auto-generated by quickpack (qpk). Do not edit manually.\n");
+        if (self.resolution) |digest| {
+            try w.print("version: 2\nresolution: \"{s}\"\n", .{&digest});
+        } else {
+            try w.writeAll("version: 1\n");
+        }
         if (self.entries.items.len == 0) {
             try w.writeAll("packages: {}\n");
             return aw.toOwnedSlice();
@@ -1647,6 +1836,18 @@ pub const Lockfile = struct {
                 try w.writeAll("\n    version: ");
                 try yaml.writeYamlString(w, ver);
             }
+            if (e.identity_sha256) |digest| {
+                try w.writeAll("\n    identity_sha256: ");
+                try yaml.writeYamlString(w, &digest);
+            }
+            if (e.request_sha256) |digest| {
+                try w.writeAll("\n    request_sha256: ");
+                try yaml.writeYamlString(w, &digest);
+            }
+            if (e.git_ref) |ref| {
+                try w.writeAll("\n    git_ref: ");
+                try yaml.writeYamlString(w, ref);
+            }
             if (e.commit) |com| {
                 try w.writeAll("\n    commit: ");
                 try yaml.writeYamlString(w, com);
@@ -1676,6 +1877,14 @@ pub const Lockfile = struct {
             try yaml.writeYamlString(w, e.install_path);
             try w.writeAll("\n    sha256: ");
             try yaml.writeYamlString(w, e.sha256);
+            if (e.source_sha256) |digest| {
+                try w.writeAll("\n    source_sha256: ");
+                try yaml.writeYamlString(w, digest);
+            }
+            if (e.prepared_sha256) |digest| {
+                try w.writeAll("\n    prepared_sha256: ");
+                try yaml.writeYamlString(w, digest);
+            }
             if (e.transitive) {
                 try w.writeAll("\n    transitive: true");
             }
@@ -1727,3 +1936,73 @@ pub const Lockfile = struct {
         return license.generateNotices(allocator, io, project_name, project_version, inputs);
     }
 };
+
+test "Q1 rejects unsupported schemas and incomplete locks" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "", "version: 1\n", "version: 9\npackages: {}\n", "version: 1\npackages:\n  foo: {}\n" }) |bad| {
+        try std.testing.expectError(error.InvalidLockfile, Lockfile.parseFromYaml(a, bad));
+    }
+    try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(a, "schema: 9\n"));
+}
+
+test "Q1 migrate v1, bind target and build mode, canonical round trip" {
+    const a = std.testing.allocator;
+    var lf = try Lockfile.parseFromYaml(a, "version: 1\npackages: {}\n");
+    defer lf.deinit();
+    try std.testing.expect(lf.resolution == null);
+    var m = try Manifest.parseFromYaml(a, "package:\n  name: demo\n");
+    defer m.deinit();
+    const recipes: [32]u8 = @splat(0);
+    lf.resolution = try lf.fingerprint(&m, "metal", null, true, recipes);
+    const bytes = try lf.serialize(a);
+    defer a.free(bytes);
+    var parsed = try Lockfile.parseFromYaml(a, bytes);
+    defer parsed.deinit();
+    const again = try parsed.serialize(a);
+    defer a.free(again);
+    try std.testing.expectEqualStrings(bytes, again);
+    const same = try parsed.fingerprint(&m, "metal", null, true, recipes);
+    const other = try parsed.fingerprint(&m, "cpu", null, true, recipes);
+    const skipped = try parsed.fingerprint(&m, "metal", null, false, recipes);
+    try std.testing.expectEqualStrings(&parsed.resolution.?, &same);
+    try std.testing.expect(!std.mem.eql(u8, &same, &other));
+    try std.testing.expect(!std.mem.eql(u8, &same, &skipped));
+}
+
+test "Q1 optional source and prepared digests round trip and reject malformed values" {
+    const a = std.testing.allocator;
+    const source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const prepared = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const base = "version: 1\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: upstream\n    install_path: .quickpack/libs/demo\n    sha256: " ++ prepared ++ "\n";
+    const with_source = base ++ "    source_sha256: " ++ source ++ "\n";
+    const with_both = with_source ++ "    prepared_sha256: " ++ prepared ++ "\n";
+    const prepared_only = base ++ "    prepared_sha256: " ++ prepared ++ "\n";
+    for ([_][]const u8{ base, with_source, prepared_only, with_both }, 0..) |fixture, i| {
+        var lf = try Lockfile.parseFromYaml(a, fixture);
+        defer lf.deinit();
+        const bytes = try lf.serialize(a);
+        defer a.free(bytes);
+        var parsed = try Lockfile.parseFromYaml(a, bytes);
+        defer parsed.deinit();
+        const entry = parsed.findEntry("demo").?;
+        try std.testing.expectEqualStrings(if (i == 1 or i == 3) source else "", entry.source_sha256 orelse "");
+        try std.testing.expectEqualStrings(if (i > 1) prepared else "", entry.prepared_sha256 orelse "");
+        const again = try parsed.serialize(a);
+        defer a.free(again);
+        try std.testing.expectEqualStrings(bytes, again);
+        if (entry.prepared_sha256) |digest| {
+            digest[0] = 'x';
+            try std.testing.expectError(error.InvalidLockfile, parsed.serialize(a));
+        }
+    }
+    for ([_][]const u8{
+        base ++ "    source_sha256: null\n",
+        base ++ "    source_sha256: short\n",
+        with_source ++ "    prepared_sha256: " ++ source ++ "a\n",
+        with_source ++ "    prepared_sha256: z" ++ source[1..] ++ "\n",
+        base ++ "  other:\n    kind: libs\n    source: path\n    resolved: other\n    install_path: .quickpack/libs/demo\n    sha256: " ++ source ++ "\n",
+        base ++ "  Demo:\n    kind: libs\n    source: path\n    resolved: other\n    install_path: .quickpack/libs/Demo\n    sha256: " ++ source ++ "\n",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidLockfile, Lockfile.parseFromYaml(a, bad));
+    }
+}

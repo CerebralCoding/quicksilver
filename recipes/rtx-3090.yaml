@@ -1,0 +1,12 @@
+recipe:
+  name: rtx-3090
+  version: 1
+  description: "Candidate FP32 and BF16 RMSNorm launch formula for NVIDIA GeForce RTX 3090"
+target:
+  endpoint: cuda
+  vendor: nvidia
+  chip: "NVIDIA GeForce RTX 3090"
+  gpu_family: sm86
+settings:
+  # Inclusive row-width ceiling and threads per block. Last entry covers larger rows.
+  cuda_rms_threads: "128:32,512:64,2048:128,max:256"

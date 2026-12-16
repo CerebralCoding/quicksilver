@@ -514,6 +514,7 @@ const LICENSE_FILENAMES = [_][]const u8{
     "LICENSE.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",
+    "LICENSE-APACHE-2.0",
     "COPYING",
     "COPYING.txt",
     "COPYING.md",
@@ -528,14 +529,14 @@ const NOTICE_FILENAMES = [_][]const u8{
     "NOTICE.md",
 };
 
-fn isLicenseFileName(name: []const u8) bool {
+pub fn isLicenseFileName(name: []const u8) bool {
     for (LICENSE_FILENAMES) |cand| {
         if (std.ascii.eqlIgnoreCase(name, cand)) return true;
     }
     return false;
 }
 
-fn isNoticeFileName(name: []const u8) bool {
+pub fn isNoticeFileName(name: []const u8) bool {
     for (NOTICE_FILENAMES) |cand| {
         if (std.ascii.eqlIgnoreCase(name, cand)) return true;
     }
@@ -546,7 +547,7 @@ fn isSourceFileForSpdxScan(name: []const u8) bool {
     const exts = [_][]const u8{
         ".zig", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx",
         ".m", ".mm", ".metal", ".rs", ".py", ".js", ".ts", ".mjs", ".cjs",
-        ".sh", ".bash", ".cu", ".cuh", ".hip", ".swift", ".cmake", ".mk",
+        ".sh", ".bash", ".cu", ".cuh", ".hip", ".swift", ".cmake", ".mk", ".txt",
     };
     if (std.ascii.eqlIgnoreCase(name, "CMakeLists.txt") or std.ascii.eqlIgnoreCase(name, "Makefile")) return true;
     for (exts) |ext| {

@@ -21,12 +21,19 @@ const USAGE =
     \\qpk (Quickpack) — Package manager, script runner & runtime updater for Quicksilver
     \\
     \\Usage:
+    \\  qpk tree                                 Show locked dependency edges and local paths
+    \\  qpk why <name>                           Show all parents back to the project
+    \\  qpk path <name> [--from <parent>]        Print the selected local installation path
+    \\  qpk patch edit <dep> <file>              Copy installed file into patches/<dep>/ for editing
+    \\  qpk patch add <dep> <diff>               Register a project-relative unified diff
+    \\  qpk patch list <dep>                     Show patches in application order
+    \\  qpk patch remove <dep> <path>            Unregister patch, keep file. Reinstall to apply changes
     \\  qpk init [name]                          Create quickpack.yaml + .quickpack/
     \\  qpk add <spec> [--name <n>] [--kind <k>] [--subdir <p>] [--version <range>] [--sha256 <hex>] [--build <cmd>] [--endpoint <ep>] [--no-install]
     \\                                           Add backend/weight/kernel/model/lib/asset & install
     \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
-    \\      backend:<metal|cuda|rdna4|hip>[@ref|^range]
-    \\                                           Quicksilver GPU engine backend extension (quickmetal/quickcuda/quickrdna4/quickhip)
+    \\      backend:<metal|cuda>[@ref|^range]
+    \\                                           Quicksilver GPU engine backend extension (quickmetal/quickcuda)
     \\      hf://org/model[//subdir][@rev]       Hugging Face repo (weights)
     \\      github:owner/repo[//subdir][@ref|^range]
     \\                                           GitHub repo, monorepo subdir & SemVer range/tag (kernels/libs/backends)
@@ -35,11 +42,12 @@ const USAGE =
     \\                                           Custom Git server (HTTPS or SSH)
     \\      https://host/file.tar.gz[//subdir][#sha256=...]
     \\                                           Direct URL asset or archive subdir
-    \\      path:../local-pkg[//subdir]          Local directory or monorepo subdir package
+    \\      ../local-pkg | /absolute/path | file:///path | path:../local-pkg[//subdir]          Local directory or monorepo subdir package
     \\  qpk remove <name>                        Remove dependency from quickpack.yaml
-    \\  qpk install | i [name|spec...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--no-build]
+    \\  qpk approve <name> [--endpoint <ep>] [--recipe <path>]   Grant a local permit for these exact build inputs
+    \\  qpk install | i [name|spec...] [--frozen] [--offline] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
     \\                                           Install dependencies into .quickpack/ (honoring quickpack.lock & recipes) & write quickpack.lock
-    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--no-build]
+    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
     \\                                           Re-resolve highest satisfying SemVer tags (or `qpk update quicksilver`) & refresh quickpack.lock
     \\  qpk recipe inspect <file> [--endpoint <ep>] [--device <dev>]
     \\                                           Inspect an external device recipe, its target predicates, overrides, patches & host match
@@ -47,7 +55,7 @@ const USAGE =
     \\                                           Install dependencies with an external device recipe applied (alias for `qpk install --recipe <file>`)
     \\  qpk adapt <dir> [--name <n>] [--kind <k>] [--overlay <file>] [--write]
     \\                                           Inspect a non-Quicksilver repo (Cargo/CMake/Zig/Make/HF) & print/write its synthesized quickpack.yaml
-    \\  qpk resolve [dep] [--endpoint <metal|cuda|rdna4|hip|cpu>] [--device <dev>] [--recipe <file>...]
+    \\  qpk resolve [dep] [--endpoint <metal|cuda|cpu>] [--device <dev>] [--recipe <file>...]
     \\                                           Resolve per-endpoint module entrypoint (library, symbol, build)
     \\  qpk verify [--recipe <file>...] [--device <dev>]
     \\                                           Verify every installed file & locked patch in .quickpack/ against quickpack.lock
@@ -62,8 +70,10 @@ const USAGE =
     \\                                           List configured entrypoints, dependencies (subdir + SemVer + recipe + locked state), and scripts
     \\  qpk run [--recipe <file>...] [--device <dev>] [--endpoint <ep>] <script> [-- args...]
     \\                                           Run a `scripts:` entry with .quickpack, endpoint & recipe env/settings injected
-    \\  qpk runtime <install|use|update|list|which> [ver] [--repo <url>]
+    \\  qpk runtime <install|use|update|list|which|rollback> [ver] [--repo <url>] [--allow-builds]
     \\                                           Manage Quicksilver runtime versions (like nvm/volta)
+    \\  qpk rollback                             Restore the previous project installation offline
+    \\  qpk gc [--dry-run]                       Collect unreachable unpinned history
     \\  qpk clean                                Remove .quickpack/ local store
     \\  qpk <script> [-- args...]                Shorthand for `qpk run <script>`
     \\
@@ -71,7 +81,7 @@ const USAGE =
 
 const INIT_ENTRYPOINTS_COMMENT =
     \\
-    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|rdna4|hip|cpu>]`):
+    \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
     \\# entrypoints:
     \\#   default:
     \\#     library: zig-out/lib/libmyplugin.dylib
@@ -81,9 +91,6 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\#     library: zig-out/lib/libmyplugin.dylib
     \\#     symbol: qs_plugin_init_metal
     \\#     build: zig build -Doptimize=ReleaseFast
-    \\#   rdna4:
-    \\#     library: zig-out/lib/libmyplugin_rdna4.so
-    \\#     symbol: qs_plugin_init_rdna4
     \\
 ;
 
@@ -95,7 +102,7 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     defer allocator.free(text);
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk: generic 'backend:rdna' is not supported; use RDNA 4 specific 'backend:rdna4' (quickrdna4)\n", .{});
+            std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidVersion) {
@@ -135,6 +142,7 @@ fn collectAndApplyRecipes(
 
     var applied = recipe.AppliedRecipes.init(allocator);
     errdefer applied.deinit();
+    try applied.applyProfile(probe.asProbe());
 
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
@@ -221,7 +229,7 @@ fn cmdAdd(
     args: []const []const u8,
 ) !void {
     if (args.len == 0) {
-        std.debug.print("qpk add: missing package spec (e.g. backend:rdna4, hf://org/model@main, or github:owner/repo@v1)\n", .{});
+        std.debug.print("qpk add: missing package spec (e.g. backend:metal, hf://org/model@main, or github:owner/repo@v1)\n", .{});
         return error.InvalidArgs;
     }
     const spec_str = args[0];
@@ -273,7 +281,7 @@ fn cmdAdd(
             explicit_ep = args[i]["--endpoint=".len..];
         } else if (std.mem.eql(u8, args[i], "--no-install")) {
             no_install = true;
-        }
+        } else return error.InvalidArgs;
     }
 
     var m = try readManifest(allocator, io);
@@ -281,7 +289,7 @@ fn cmdAdd(
 
     var dep = manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
-            std.debug.print("qpk add: generic 'backend:rdna' is not supported; use RDNA 4 specific 'backend:rdna4' (quickrdna4)\n", .{});
+            std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
         } else if (err == error.InvalidVersion) {
@@ -331,19 +339,38 @@ fn cmdAdd(
     _ = m.removeDep(dep.name);
     try m.deps.append(allocator, dep);
     dep_owned = false;
-    try writeManifest(allocator, io, &m);
+    const install_args: []const []const u8 = if (explicit_ep) |ep| &.{ "--endpoint", ep, dep_name } else &.{dep_name};
+    try saveAndInstall(allocator, io, env_map, &m, if (no_install) null else install_args);
     std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 
-    if (!no_install) {
-        if (explicit_ep) |ep| {
-            try cmdInstallWithMode(allocator, io, env_map, &.{ "--endpoint", ep, dep_name }, false);
-        } else {
-            try cmdInstallWithMode(allocator, io, env_map, &.{dep_name}, false);
-        }
-    }
 }
 
-fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+fn saveAndInstall(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    m: *const manifest.Manifest,
+    args: ?[]const []const u8,
+) !void {
+    const before = try std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(before);
+    const proposed = try m.serialize(allocator);
+    defer allocator.free(proposed);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = proposed });
+    errdefer {
+        // Never overwrite edits made while a fetch was in progress.
+        if (std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024))) |now| {
+            defer allocator.free(now);
+            if (std.mem.eql(u8, now, proposed)) {
+                std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = before }) catch
+                    std.debug.print("qpk: failed to restore quickpack.yaml\n", .{});
+            }
+        } else |_| {}
+    }
+    if (args) |install_args| try cmdInstallWithMode(allocator, io, env_map, install_args, false);
+}
+
+fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
     if (args.len == 0) return error.InvalidArgs;
     var m = try readManifest(allocator, io);
     defer m.deinit();
@@ -351,7 +378,24 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8)
         std.debug.print("qpk: dependency '{s}' not found\n", .{args[0]});
         return error.NotFound;
     }
+    const resolution = @import("resolution.zig");
+    var lock = try resolution.load(allocator, io, false);
+    defer lock.deinit();
+    const cwd = std.Io.Dir.cwd();
+    const before = try cwd.readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(before);
     try writeManifest(allocator, io, &m);
+    errdefer cwd.writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = before }) catch {};
+    if (lock.findEntry(args[0]) != null) {
+        var rc = try collectAndApplyRecipes(allocator, io, env, &m, &.{}, null, null);
+        defer rc.deinit(allocator);
+        const inputs = try resolution.prepare(&m, env.get("QPK_RECIPES") orelse "", &.{});
+        _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
+            .remove_root = args[0],
+            .device = rc.probe.device,
+            .recipe_digest = inputs,
+        });
+    }
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ args[0], manifest.MANIFEST_FILE });
 }
 
@@ -373,7 +417,12 @@ fn cmdInstallWithMode(
 ) anyerror!void {
     var explicit_ep: ?[]const u8 = null;
     var explicit_dev: ?[]const u8 = null;
+    const resolution = @import("resolution.zig");
+    var frozen = false;
+    var offline = false;
     var no_build = false;
+    var allow_builds = false;
+    var request: ?@import("approval.zig").Request = null;
     var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
     defer cli_recipes.deinit(allocator);
     var filter_names: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -404,6 +453,18 @@ fn cmdInstallWithMode(
             try cli_recipes.append(allocator, arg["--recipe=".len..]);
         } else if (std.mem.eql(u8, arg, "--no-build")) {
             no_build = true;
+        } else if (std.mem.eql(u8, arg, "--approve-build")) {
+            ai += 1;
+            if (request != null or ai >= raw_args.len or !manifest.isSafeName(raw_args[ai])) return error.InvalidArgs;
+            request = .{ .name = raw_args[ai] };
+        } else if (std.mem.eql(u8, arg, "--allow-builds")) {
+            allow_builds = true;
+        } else if (std.mem.eql(u8, arg, "--frozen")) {
+            frozen = true;
+        } else if (std.mem.eql(u8, arg, "--offline")) {
+            offline = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.InvalidArgs;
         } else if (!allow_update and manifest.looksLikeShorthandSpec(arg)) {
             try inline_specs.append(allocator, arg);
         } else {
@@ -411,35 +472,69 @@ fn cmdInstallWithMode(
         }
     }
 
-    // Support `qpk install github:owner/repo//sub/dir@^0.2.0` (npm-style shorthand install).
-    if (inline_specs.items.len > 0) {
-        for (inline_specs.items) |spec_arg| {
-            if (explicit_ep) |ep| {
-                try cmdAdd(allocator, io, env_map, &.{ spec_arg, "--endpoint", ep });
-            } else {
-                try cmdAdd(allocator, io, env_map, &.{spec_arg});
-            }
-        }
-        if (filter_names.items.len == 0) return;
-    }
+    if (allow_builds and no_build) return error.InvalidArgs;
+    if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
+    const locked_mode = frozen or offline;
+    if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
+    var lf = try resolution.load(allocator, io, locked_mode or allow_update);
+    defer lf.deinit();
 
     var m = try readManifest(allocator, io);
     defer m.deinit();
 
+    // Resolve the whole batch against one manifest and publish one generation.
+    if (inline_specs.items.len > 0) {
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        defer names.deinit(allocator);
+        for (inline_specs.items) |spec| {
+            var dep = try manifest.parseShorthandSpec(allocator, spec, null, null);
+            errdefer dep.deinit(allocator);
+            if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
+            try filter_names.append(allocator, dep.name);
+            _ = m.removeDep(dep.name);
+            try m.deps.append(allocator, dep);
+        }
+        if (explicit_ep) |ep| try filter_names.appendSlice(allocator, &.{ "--endpoint", ep });
+        if (explicit_dev) |dev| try filter_names.appendSlice(allocator, &.{ "--device", dev });
+        for (cli_recipes.items) |recipe_path| try filter_names.appendSlice(allocator, &.{ "--recipe", recipe_path });
+        if (allow_builds) try filter_names.append(allocator, "--allow-builds");
+        if (no_build) try filter_names.append(allocator, "--no-build");
+        return saveAndInstall(allocator, io, env_map, &m, filter_names.items);
+    }
+
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
-    var lf = blk_lf: {
-        const prev = std.Io.Dir.cwd().readFileAlloc(io, manifest.LOCK_FILE, allocator, .limited(4 * 1024 * 1024)) catch null;
-        if (prev) |txt| {
-            defer allocator.free(txt);
-            break :blk_lf manifest.Lockfile.parseFromYaml(allocator, txt) catch manifest.Lockfile.init(allocator);
+    // A direct approval should resolve just that root and its dependencies.
+    // Transitive approvals still need the full graph to locate their slot.
+    if (request) |r| {
+        if (m.findDepConst(r.name) != null) try filter_names.append(allocator, r.name);
+    }
+    for (filter_names.items) |name| {
+        const dep = m.findDepConst(name) orelse {
+            std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
+            return error.UnknownDependency;
+        };
+        if (!dep.matchesEndpoint(rc.probe.endpoint)) return error.UnsupportedEndpoint;
+    }
+    const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
+    var expected_fingerprint: ?[64]u8 = null;
+    if (locked_mode) {
+        const expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
+        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, expected, offline)) {
+            .warm => {
+                try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
+                std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
+                return;
+            },
+            .stage => {
+                if (offline) return error.StoreMiss;
+                expected_fingerprint = expected;
+            },
         }
-        break :blk_lf manifest.Lockfile.init(allocator);
-    };
-    defer lf.deinit();
+    }
 
-    const installed = try fetcher.installManifestDeps(
+    const installed = try fetcher.installTransactional(
         allocator,
         io,
         &m,
@@ -448,12 +543,23 @@ fn cmdInstallWithMode(
         rc.probe.endpoint,
         .{
             .allow_update = allow_update,
-            .run_builds = !no_build,
+            .run_builds = allow_builds,
+            .request = if (request) |*r| r else null,
+            .device = rc.probe.device,
+            .recipe_digest = inputs,
+            .expected_fingerprint = expected_fingerprint,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
         },
     );
 
-    try writeLockfile(allocator, io, &lf);
+    if (frozen) {
+        std.debug.print("qpk: installed {d} packages matching the frozen lock\n", .{installed});
+        return;
+    }
+    if (request != null) {
+        std.debug.print("qpk: approved {s}. No builds executed or packages activated.\n", .{request.?.name});
+        return;
+    }
     std.debug.print("qpk: done ({d} package(s) {s}, wrote {s})\n", .{
         installed,
         if (allow_update) "updated" else "installed",
@@ -768,6 +874,7 @@ fn cmdVerify(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8)
         std.debug.print(")\n", .{});
         ok += 1;
     }
+    try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
 }
 
@@ -851,6 +958,7 @@ fn cmdRecipe(
     var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);
     defer probe.deinit(allocator);
     const matched = r.target.matches(probe.asProbe());
+    if (r.target.mismatchReason(probe.asProbe())) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
 
     std.debug.print("Recipe: {s}@{s} ({s})\n", .{ r.name, r.version, recipe_path });
     if (r.description) |desc| std.debug.print("Description: {s}\n", .{desc});
@@ -901,6 +1009,9 @@ fn cmdRecipe(
         std.debug.print("Overrides ({d}):\n", .{r.overrides.items.len});
         for (r.overrides.items) |*ov| {
             std.debug.print("  [{s}] {s}", .{ ov.kind.sectionPrefix(), ov.name });
+            if (ov.source) |src| std.debug.print(" source={s}", .{src.asString()});
+            if (ov.repo) |repo| std.debug.print(" repo={s}", .{repo});
+            if (ov.path) |path| std.debug.print(" path={s}", .{path});
             if (ov.version) |v| std.debug.print(" version={s}", .{v});
             if (ov.rev) |rv| std.debug.print(" rev={s}", .{rv});
             if (ov.subdir) |sd| std.debug.print(" subdir={s}", .{sd});
@@ -1363,6 +1474,10 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         return;
     }
     const sub = args[0];
+    if (std.mem.eql(u8, sub, "rollback")) {
+        if (args.len != 2) return error.InvalidArgs;
+        return runtime_mod.rollbackVersion(allocator, io, args[1]);
+    }
     if (std.mem.eql(u8, sub, "which")) {
         const cur = try runtime_mod.activeRuntimeDir(allocator);
         defer allocator.free(cur);
@@ -1375,6 +1490,7 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         return;
     }
     if (std.mem.eql(u8, sub, "install") or std.mem.eql(u8, sub, "update")) {
+        var approved = false;
         var ver: []const u8 = "main";
         var repo: []const u8 = manifest.DEFAULT_QS_REPO;
         var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
@@ -1390,16 +1506,22 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
             if (std.mem.eql(u8, args[i], "--repo") and i + 1 < args.len) {
                 i += 1;
                 repo = args[i];
+            } else if (std.mem.eql(u8, args[i], "--allow-builds")) {
+                approved = true;
             } else {
                 ver = args[i];
             }
+        }
+        if (!approved) {
+            std.debug.print("Runtime compilation requires --allow-builds after source review.\n", .{});
+            return error.BuildApprovalRequired;
         }
         const installed_dir = try runtime_mod.installVersion(allocator, io, ver, repo);
         allocator.free(installed_dir);
         try runtime_mod.useVersion(allocator, io, ver);
         return;
     }
-    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected install|use|update|list|which)\n", .{sub});
+    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected install|use|update|list|which|rollback)\n", .{sub});
     return error.InvalidArgs;
 }
 
@@ -1439,9 +1561,40 @@ pub fn main(init: std.process.Init) !void {
         try cmdAdd(gpa, io, init.environ_map, rest);
         return;
     }
-    if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "rm")) {
-        try cmdRemove(gpa, io, rest);
+    if (std.mem.eql(u8, cmd, "gc")) {
+        const dry = rest.len == 1 and std.mem.eql(u8, rest[0], "--dry-run");
+        if (!dry and rest.len != 0) return error.InvalidArgs;
+        const report = try @import("gc.zig").collect(gpa, io, dry);
+        std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
         return;
+    }
+    if (std.mem.eql(u8, cmd, "rollback")) {
+        if (rest.len != 0) return error.InvalidArgs;
+        return fetcher.rollback(gpa, io);
+    }
+    if (std.mem.eql(u8, cmd, "tree") or std.mem.eql(u8, cmd, "why") or std.mem.eql(u8, cmd, "path")) {
+        return @import("graph.zig").run(gpa, io, cmd, rest);
+    }
+    if (std.mem.eql(u8, cmd, "patch")) {
+        var project = try readManifest(gpa, io);
+        defer project.deinit();
+        if (try @import("patch_command.zig").run(gpa, io, &project, rest)) {
+            try writeManifest(gpa, io, &project);
+            std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{rest[1]});
+        }
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "rm")) {
+        try cmdRemove(gpa, io, init.environ_map, rest);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "approve")) {
+        if (rest.len == 0) return error.InvalidArgs;
+        const forwarded = try gpa.alloc([]const u8, rest.len + 1);
+        defer gpa.free(forwarded);
+        forwarded[0] = "--approve-build";
+        @memcpy(forwarded[1..], rest);
+        return cmdInstallWithMode(gpa, io, init.environ_map, forwarded, false);
     }
     if (std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "i")) {
         try cmdInstall(gpa, io, init.environ_map, rest);
@@ -1449,7 +1602,8 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "update")) {
         if (rest.len > 0 and std.mem.eql(u8, rest[0], "quicksilver")) {
-            try cmdRuntime(gpa, io, &.{"update"});
+            if (rest.len != 2 or !std.mem.eql(u8, rest[1], "--allow-builds")) return error.BuildApprovalRequired;
+            try cmdRuntime(gpa, io, &.{"update", "--allow-builds"});
             return;
         }
         try cmdInstallWithMode(gpa, io, init.environ_map, rest, true);
@@ -1606,7 +1760,10 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "clean")) {
-        std.Io.Dir.cwd().deleteTree(io, manifest.STORE_DIR) catch {};
+        const fd = try @import("activation.zig").acquire(".");
+        defer _ = std.c.close(fd);
+        try fetcher.recover(gpa, io);
+        try std.Io.Dir.cwd().deleteTree(io, manifest.STORE_DIR);
         std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
         return;
     }

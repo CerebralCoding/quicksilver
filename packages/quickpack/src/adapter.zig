@@ -534,9 +534,13 @@ pub const AdapterOverlay = struct {
         defer doc.deinit();
         if (doc.root.isNull()) return error.InvalidAdapter;
         const root_map = doc.asMap() orelse return error.InvalidAdapter;
-        if (root_map.getMap("adapter")) |nested| {
+        if (root_map.get("adapter") != null) {
+            const nested = root_map.getMap("adapter") orelse return error.InvalidAdapter;
             return parseFromMap(a, nested);
         }
+        // A device recipe in the adapter slot must not silently opt into auto-build.
+        if (root_map.get("target") != null or root_map.get("overrides") != null or
+            root_map.get("recipe") != null) return error.InvalidAdapter;
         return parseFromMap(a, root_map);
     }
 
@@ -938,7 +942,9 @@ pub fn detectAndSynthesize(
 
     const lib_ext = defaultSharedLibExt();
 
-    if (fileInDirIsReg(allocator, clean_dir, "Cargo.toml")) {
+    if (acceptsMarker(overlay_opt, .cargo) and
+        fileInDirIsReg(allocator, clean_dir, "Cargo.toml")
+    ) {
         detected_kind = .cargo;
         const cargo_path = try std.fmt.allocPrint(allocator, "{s}/Cargo.toml", .{clean_dir});
         defer allocator.free(cargo_path);
@@ -965,7 +971,9 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "cargo build --release");
         lib_owned = try std.fmt.allocPrint(allocator, "target/release/lib{s}{s}", .{ crate_snake, ext });
         sym_owned = try allocator.dupe(u8, "qs_plugin_init");
-    } else if (fileInDirIsReg(allocator, clean_dir, "CMakeLists.txt")) {
+    } else if (acceptsMarker(overlay_opt, .cmake) and
+        fileInDirIsReg(allocator, clean_dir, "CMakeLists.txt")
+    ) {
         detected_kind = .cmake;
         const cm_path = try std.fmt.allocPrint(allocator, "{s}/CMakeLists.txt", .{clean_dir});
         defer allocator.free(cm_path);
@@ -984,7 +992,9 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build");
         lib_owned = try std.fmt.allocPrint(allocator, "build/lib{s}{s}", .{ snake, lib_ext });
         sym_owned = try allocator.dupe(u8, "qs_plugin_init");
-    } else if (fileInDirIsReg(allocator, clean_dir, "build.zig") or fileInDirIsReg(allocator, clean_dir, "build.zig.zon")) {
+    } else if (acceptsMarker(overlay_opt, .zig_pkg) and
+        (fileInDirIsReg(allocator, clean_dir, "build.zig") or fileInDirIsReg(allocator, clean_dir, "build.zig.zon"))
+    ) {
         detected_kind = .zig_pkg;
         const zon_path = try std.fmt.allocPrint(allocator, "{s}/build.zig.zon", .{clean_dir});
         defer allocator.free(zon_path);
@@ -1003,7 +1013,9 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "zig build -Doptimize=ReleaseFast");
         lib_owned = try std.fmt.allocPrint(allocator, "zig-out/lib/lib{s}{s}", .{ snake, lib_ext });
         sym_owned = try allocator.dupe(u8, "qs_plugin_init");
-    } else if (fileInDirIsReg(allocator, clean_dir, "Makefile") or fileInDirIsReg(allocator, clean_dir, "GNUmakefile")) {
+    } else if (acceptsMarker(overlay_opt, .make) and
+        (fileInDirIsReg(allocator, clean_dir, "Makefile") or fileInDirIsReg(allocator, clean_dir, "GNUmakefile"))
+    ) {
         detected_kind = .make;
         const snake = try toSnakeLibNameAlloc(allocator, fallback_base);
         defer allocator.free(snake);
@@ -1011,9 +1023,10 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "make");
         lib_owned = try std.fmt.allocPrint(allocator, "lib{s}{s}", .{ snake, lib_ext });
         sym_owned = try allocator.dupe(u8, "qs_plugin_init");
-    } else if (fileInDirIsReg(allocator, clean_dir, "config.json") and
-        (fileInDirIsReg(allocator, clean_dir, "tokenizer.json") or dirHasWeightFile(allocator, clean_dir)))
-    {
+    } else if (acceptsMarker(overlay_opt, .hf_model) and
+        fileInDirIsReg(allocator, clean_dir, "config.json") and
+        (fileInDirIsReg(allocator, clean_dir, "tokenizer.json") or dirHasWeightFile(allocator, clean_dir))
+    ) {
         detected_kind = .hf_model;
     }
 
@@ -1197,4 +1210,31 @@ pub fn writeStandaloneManifest(allocator: Allocator, io: std.Io, pkg_dir: []cons
     const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest.MANIFEST_FILE });
     defer allocator.free(out_path);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = data });
+}
+
+test "external adapter rejects device recipes and malformed wrappers" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidAdapter, AdapterOverlay.parseFromYaml(a, "adapter: invalid\n"));
+    try std.testing.expectError(error.InvalidAdapter, AdapterOverlay.parseFromYaml(a, "recipe:\n  name: device\ntarget:\n  endpoint: metal\n"));
+}
+
+test "explicit source overlays suppress unrelated build markers" {
+    var raw = try AdapterOverlay.parseFromYaml(std.testing.allocator, "adapter:\n  kind: raw_asset\n  include: src\n");
+    defer raw.deinit(std.testing.allocator);
+    try std.testing.expect(!acceptsMarker(&raw, .make));
+    try std.testing.expect(!acceptsMarker(&raw, .zig_pkg));
+    var cmake = try AdapterOverlay.parseFromYaml(std.testing.allocator, "kind: cmake\n");
+    defer cmake.deinit(std.testing.allocator);
+    try std.testing.expect(!acceptsMarker(&cmake, .cargo));
+    try std.testing.expect(acceptsMarker(&cmake, .cmake));
+    try std.testing.expect(acceptsMarker(null, .cargo));
+}
+
+// Generic overlays augment detection. Specific adapters select their own ecosystem,
+// including raw assets in trees that also contain developer build scripts.
+fn acceptsMarker(overlay: ?*const AdapterOverlay, marker: AdapterKind) bool {
+    const ov = overlay orelse return true;
+    const name = ov.kind orelse return true;
+    const kind = AdapterKind.fromString(name) orelse return false;
+    return kind == .overlay or kind == marker;
 }
