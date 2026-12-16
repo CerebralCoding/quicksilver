@@ -231,6 +231,83 @@ pub const Tensor = struct {
         return next;
     }
 
+    /// Zero-copy strided reshape matching MLX/NumPy semantics: coalesces adjacent
+    /// contiguous non-unit axes of `self` and splits them along `new_dims` without
+    /// materializing a copy whenever every output axis fits inside a single coalesced
+    /// block (`b_stride[k-1] == strides[i] * shape[i]`). Returns `null` if a copy is
+    /// required (e.g. an output axis spans a non-contiguous stride boundary) or if
+    /// `new_dims` is invalid.
+    pub fn tryReshapeView(self: Tensor, new_dims: []const i32) ?Tensor {
+        if (new_dims.len > MAX_DIMS) return null;
+        var new_total: usize = 1;
+        for (new_dims) |d| {
+            if (d < 0) return null;
+            new_total = std.math.mul(usize, new_total, @intCast(d)) catch return null;
+        }
+        if (new_total != self.elemCount()) return null;
+
+        if (self.isRowContiguous() or new_total == 0) {
+            var next = initContiguous(self.mtl_buf, self.byte_offset, self.host_ptr, new_dims, self.dtype) catch return null;
+            next.inline_ptr = self.inline_ptr;
+            next.patch_id = self.patch_id;
+            next.patch_rel_offset = self.patch_rel_offset;
+            return next;
+        }
+
+        // Coalesce contiguous non-unit dimensions into maximal linear blocks.
+        var b_shape: [MAX_DIMS]i64 = @splat(0);
+        var b_stride: [MAX_DIMS]i64 = @splat(0);
+        var nb: usize = 0;
+        for (0..self.ndim) |i| {
+            const dim: i64 = self.shape[i];
+            if (dim == 1) continue;
+            const st: i64 = self.strides[i];
+            if (nb > 0) {
+                const expected = std.math.mul(i64, st, dim) catch return null;
+                if (b_stride[nb - 1] == expected) {
+                    b_shape[nb - 1] = std.math.mul(i64, b_shape[nb - 1], dim) catch return null;
+                    b_stride[nb - 1] = st;
+                    continue;
+                }
+            }
+            b_shape[nb] = dim;
+            b_stride[nb] = st;
+            nb += 1;
+        }
+        if (nb == 0) return null;
+
+        var out_shape: [MAX_DIMS]i32 = @splat(0);
+        var out_strides: [MAX_DIMS]i64 = @splat(0);
+        var bi: usize = 0;
+        var rem: i64 = b_shape[0];
+        for (new_dims, 0..) |nd_i32, j| {
+            out_shape[j] = nd_i32;
+            const nd: i64 = nd_i32;
+            if (nd == 1) {
+                out_strides[j] = if (bi < nb)
+                    (std.math.mul(i64, b_stride[bi], rem) catch b_stride[bi])
+                else
+                    b_stride[nb - 1];
+                continue;
+            }
+            if (bi >= nb) return null;
+            if (@rem(rem, nd) != 0) return null;
+            rem = @divExact(rem, nd);
+            out_strides[j] = std.math.mul(i64, b_stride[bi], rem) catch return null;
+            if (rem == 1) {
+                bi += 1;
+                if (bi < nb) rem = b_shape[bi];
+            }
+        }
+        if (bi != nb) return null;
+
+        var next = self;
+        next.ndim = @intCast(new_dims.len);
+        next.shape = out_shape;
+        next.strides = out_strides;
+        return next;
+    }
+
     /// Zero-copy slice along the leading dimension (`[start .. start + count, ...]`).
     pub fn sliceDim0(self: Tensor, start: usize, count: usize) Error!Tensor {
         if (self.ndim == 0 or self.strides[0] < 0) return Error.InvalidShape;
