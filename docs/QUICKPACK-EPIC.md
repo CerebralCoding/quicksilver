@@ -4,15 +4,15 @@
 
 **Outcome** A developer can bootstrap qpk, resolve a project for a named target, inspect the selection, reproduce the install offline and undo a failed upgrade. This track ships independently of Qwen4 throughput and Metal kernel development.
 
-The 0.6.0 handoff describes existing CLI, resolver, adapter, scanner, license and recipe functionality. The gates below are proposed acceptance criteria. Start with Q1 and Q2 in parallel. Q3 consumes both. Q4 and Q5 can then proceed independently before Q6.
-
 ## Implementation and verification
 
 [Parent issue #22](https://github.com/quicksilver-ai/quicksilver/issues/22) tracks six epics with 17 implementation issues. Each epic links to its acceptance tests.
 
-On eigen-mac512-1 the integrated changes passed 38 Quickpack tests and 11 Quickdevice tests. Fixture runs covered cold frozen installation, offline lock replay, rollback, two versioned diamonds, a 71-node cycle, dependency patch refresh, non-package adapters and cross-target selection. The Darwin installer passed a staged rehearsal with temporary signing keys including installation from source. Both Linux archives passed cross-compilation and extraction checks. See the [support matrix](QUICKPACK-SUPPORT.md) for remaining release gates.
+The integrated PR stack passed 39 Quickpack unit tests and 11 source tests on eigen-mac512-1. A repeatable 60-operation fixture compares incremental installs with a reference set and six full reinstalls. The graph fixture includes two major versions, a 71-node cycle and a missing-object diagnostic from the project root. Rollback, GC, direct and transitive approval, patch refresh and kernel overrides have dedicated fixtures.
 
-The [Lean models](QUICKPACK-VERIFICATION.md) passed the audit and eight mutation tests. They do not establish that every filesystem operation implements the model.
+The [native qualification run](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) passed all three hosts and matched each downloaded archive to its receipt. The [support matrix](QUICKPACK-SUPPORT.md) records the rehearsal identifiers. The release signing key and public tag are separate publication steps.
+
+The [Lean models](QUICKPACK-VERIFICATION.md) passed 21 Quickpack theorem checks and 22 mutation tests. Native filesystem, Git and subprocess behavior remains covered separately. The [external adapter guide](QUICKPACK-ADAPTERS.md) distinguishes installation evidence from GPU execution.
 
 ## [Q1](https://github.com/quicksilver-ai/quicksilver/issues/40) · Define reproducibility
 
@@ -48,10 +48,8 @@ Deliver `scripts/install-qpk.sh` and `.github/workflows/release-qpk.yml` for `qp
 
 Ship a compatibility matrix, upgrade and rollback guide, adapter author guide and a transcript from a clean host through the [shared fixtures](EPIC.md#shared-boundary). Record CLI versions, target, artifact IDs, trust decisions and CI evidence. Keep repository extraction optional. Publication and pushing to main require separate authorization.
 
-## Research behind the first gates
+## Verification boundaries
 
-- [Lock loading](../packages/quickpack/src/main.zig#L433) currently falls back to an empty lock after parse errors. Distinguish missing, unreadable and malformed files. Only an intentional initial resolution may create a missing lock. Compare [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/).
-- [Runtime replacement](../packages/quickpack/src/runtime.zig#L61) and [package replacement](../packages/quickpack/src/fetcher.zig#L408) both need the same recovery protocol. Exercise rollback for both, following the generation model in [Nix profiles](https://nix.dev/manual/nix/2.24/package-management/profiles).
-- [Build execution](../packages/quickpack/src/fetcher.zig#L1182) needs permissions for transitive inputs too. Change a patch after approval and confirm CI refuses execution. Compare [pnpm build approvals](https://pnpm.io/cli/approve-builds).
+The flat installation layout and cycle handling are described in the [graph guide](QUICKPACK-GRAPH.md). Run a full install when migrating legacy locks. An offline install verifies the current project store. Keep the manifest, recipe files and patch sources under version control to reproduce an older generation.
 
 See the [Lean verification plan and pilot results](LEAN-VERIFICATION.md).

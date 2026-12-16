@@ -16,11 +16,15 @@ Flatness applies to package roots. Preserve upstream layouts within each package
 
 ## Support matrix
 
-| Target | Evidence | Remaining release gate |
+[Native rehearsal 49725827029](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) tested qpk 0.6.0 and Quickdevice 0.1.0 at CI merge commit `c0796f59068691d12b0af5940b1d2c2f9d710303`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. The qualification job matched all three archives to their native receipts. These digests identify that rehearsal only. Obtain release trust information independently.
+
+| Target | Acceptance artifact ID | Rehearsal archive SHA-256 |
 | --- | --- | --- |
-| darwin-arm64 | Local source fixtures, graph replay, install and rollback, Quickdevice CLI and profile replay | Protected publisher credentials and tagged release |
-| linux-x86_64 | Cross-build, archive extraction and binary comparison | Native CLI, profile, installer and recovery tests |
-| linux-arm64 | Cross-build, archive extraction and binary comparison | Native CLI, profile, installer and recovery tests |
+| darwin-arm64 | 16965991820 | `db878822aa8be9653721d9713e0d3303b747ceedad3f66c6bf0ab6d2f3e1c8d8` |
+| linux-x86_64 | 16965952114 | `5122928bee5dc076479df568d9d040bd775da584b7bc94b854b687f5ea902ded` |
+| linux-arm64 | 16965439011 | `4645ac39dfcd05f8ccd271a710a3beab5af483540d4dd2c062f10bbe27c95b37` |
+
+A release requires matching receipts from the same run, attempt and commit. Rerun all jobs together when repeating qualification. The signing job checks the archives again and records the evidence digests in provenance. CI artifacts expire according to repository retention settings.
 
 The release workflow builds qpk 0.6.0 and Quickdevice 0.1.0 with Zig 0.17.1. The release workflow pins the three distribution hashes. If configured, QPK_ZIG_MAC_ARM64_SHA256, QPK_ZIG_LINUX_X64_SHA256 and QPK_ZIG_LINUX_ARM64_SHA256 must match them. Configure the protected qpk-release environment with QPK_SIGNING_KEY_PEM and QPK_RELEASE_PUBLIC_PEM. Dispatch a staging rehearsal first. Public publishing is a separate tag operation.
 
