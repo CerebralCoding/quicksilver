@@ -1,0 +1,8 @@
+{
+  "api": "quicklean/v1",
+  "plugins": [
+    {"name":"read","role":"input-receiver","command":["bash","read.sh"],"inputs":[],"outputs":["Source.lean"]},
+    {"name":"lean","role":"verifier","command":["bash","verify.sh"],"inputs":["Source.lean"],"outputs":[]},
+    {"name":"report","role":"result-receiver","command":["bash","report.sh"],"inputs":[],"outputs":["verification.json"]}
+  ]
+}
