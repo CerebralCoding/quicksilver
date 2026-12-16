@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const types = @import("types.zig");
+const hal = @import("backend/backend.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const arena_mod = @import("arena.zig");
@@ -86,6 +87,11 @@ pub const ReplayGraph = struct {
     cmds: std.ArrayListUnmanaged(DispatchCmd) = .empty,
     bindings: std.ArrayListUnmanaged(SlotBinding) = .empty,
     bytes_pool: std.ArrayListUnmanaged(u8) = .empty,
+    baked_cmds: std.ArrayListUnmanaged(hal.ReplayCmd) = .empty,
+    baked_binds: std.ArrayListUnmanaged(hal.ReplayBind) = .empty,
+    baked_vt: ?*const hal.VTable = null,
+    baked_last_max_tg: u32 = 1024,
+    baked_valid: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) ReplayGraph {
         return .{ .allocator = allocator };
@@ -95,12 +101,78 @@ pub const ReplayGraph = struct {
         self.cmds.deinit(self.allocator);
         self.bindings.deinit(self.allocator);
         self.bytes_pool.deinit(self.allocator);
+        self.baked_cmds.deinit(self.allocator);
+        self.baked_binds.deinit(self.allocator);
     }
 
     pub fn clear(self: *ReplayGraph) void {
         self.cmds.clearRetainingCapacity();
         self.bindings.clearRetainingCapacity();
         self.bytes_pool.clearRetainingCapacity();
+        self.baked_cmds.clearRetainingCapacity();
+        self.baked_binds.clearRetainingCapacity();
+        self.baked_vt = null;
+        self.baked_valid = false;
+    }
+
+    /// Pre-bake flat C-ABI command & binding tables for single-call `VTable.encReplayBatch`
+    /// replay (zero per-dispatch FFI crossings and cached Objective-C IMP calls on Metal).
+    pub fn bakeReplayBatch(self: *ReplayGraph) Error!void {
+        self.baked_valid = false;
+        self.baked_cmds.clearRetainingCapacity();
+        self.baked_binds.clearRetainingCapacity();
+        self.baked_vt = null;
+        if (self.cmds.items.len == 0) return;
+        if (self.cmds.items.len > std.math.maxInt(u32) or self.bindings.items.len > std.math.maxInt(u32)) return;
+
+        const vt = self.cmds.items[0].pso.vt;
+        if (vt.encReplayBatch == null) return;
+
+        self.baked_cmds.ensureTotalCapacity(self.allocator, self.cmds.items.len) catch return Error.OutOfMemory;
+        self.baked_binds.ensureTotalCapacity(self.allocator, self.bindings.items.len) catch return Error.OutOfMemory;
+
+        for (self.cmds.items) |cmd| {
+            if (cmd.pso.vt != vt) return;
+            if (@as(u64, cmd.binding_start) + @as(u64, cmd.binding_count) > self.bindings.items.len) return;
+            if (cmd.grid[0] == 0 or cmd.grid[1] == 0 or cmd.grid[2] == 0) return;
+            const tg: [3]u32 = if (cmd.use_threadgroups)
+                cmd.tg
+            else
+                .{ @min(cmd.tg[0], cmd.grid[0]), @min(cmd.tg[1], cmd.grid[1]), @min(cmd.tg[2], cmd.grid[2]) };
+            const tg_total: u64 = @as(u64, tg[0]) *| @as(u64, tg[1]) *| @as(u64, tg[2]);
+            if (tg_total == 0 or tg_total > cmd.pso.max_tg_threads) return;
+            self.baked_cmds.appendAssumeCapacity(.{
+                .pso = cmd.pso.raw,
+                .binding_start = cmd.binding_start,
+                .binding_count = cmd.binding_count,
+                .barrier_before = if (cmd.barrier_before) 1 else 0,
+                .use_threadgroups = if (cmd.use_threadgroups) 1 else 0,
+                .grid = cmd.grid,
+                .tg = tg,
+                .tgmem_len = cmd.tgmem_len,
+                .tgmem_idx = cmd.tgmem_idx,
+            });
+        }
+        for (self.bindings.items) |b| {
+            if (b.slot >= types.MAX_METAL_BUFFERS) return;
+            if (b.kind == .buffer and b.mtl_buf == null) return;
+            if (b.kind == .inline_bytes) {
+                if (b.offset_or_len == 0 or b.offset_or_len > types.MAX_INLINE_BYTES) return;
+                if (@as(usize, b.bytes_pool_off) > self.bytes_pool.items.len or
+                    b.offset_or_len > self.bytes_pool.items.len - @as(usize, b.bytes_pool_off)) return;
+            }
+            self.baked_binds.appendAssumeCapacity(.{
+                .mtl_buf = b.mtl_buf,
+                .offset_or_len = b.offset_or_len,
+                .bytes_pool_off = b.bytes_pool_off,
+                .patch_id = b.patch_id,
+                .slot = b.slot,
+                .kind = @intFromEnum(b.kind),
+            });
+        }
+        self.baked_vt = vt;
+        self.baked_last_max_tg = self.cmds.items[self.cmds.items.len - 1].pso.max_tg_threads;
+        self.baked_valid = true;
     }
 
     pub fn cmdCount(self: ReplayGraph) usize {
@@ -197,6 +269,7 @@ pub const ReplayGraph = struct {
     };
 
     pub fn beginCmd(self: *ReplayGraph) CmdBuilder {
+        self.baked_valid = false;
         return .{
             .graph = self,
             .binding_start = @intCast(self.bindings.items.len),
@@ -224,6 +297,49 @@ pub const ReplayGraph = struct {
         patch_tensors: []const Tensor,
         barrier_mode: BarrierMode,
     ) Error!void {
+        if (self.baked_valid and
+            enc.raw != null and
+            enc.recorder == null and
+            enc.vt.encReplayBatch != null and
+            self.baked_vt == enc.vt and
+            self.baked_cmds.items.len == self.cmds.items.len and
+            self.baked_binds.items.len == self.bindings.items.len and
+            patch_tensors.len <= 128)
+        {
+            var c_patches: [128]hal.ReplayPatchTensor = undefined;
+            var all_buf_patches = true;
+            for (patch_tensors, 0..) |pt, i| {
+                if (pt.mtl_buf == null) {
+                    all_buf_patches = false;
+                    break;
+                }
+                c_patches[i] = .{ .mtl_buf = pt.mtl_buf, .byte_offset = pt.byte_offset };
+            }
+            if (all_buf_patches) {
+                const replay_batch_fn = enc.vt.encReplayBatch.?;
+                const mode_u8: u8 = switch (barrier_mode) {
+                    .scheduled => 0,
+                    .none => 1,
+                    .every_cmd => 2,
+                };
+                try replay_batch_fn(
+                    enc.raw.?,
+                    self.baked_cmds.items.ptr,
+                    @intCast(self.baked_cmds.items.len),
+                    self.baked_binds.items.ptr,
+                    @intCast(self.baked_binds.items.len),
+                    if (self.bytes_pool.items.len > 0) self.bytes_pool.items.ptr else null,
+                    self.bytes_pool.items.len,
+                    if (patch_tensors.len > 0) &c_patches else null,
+                    @intCast(patch_tensors.len),
+                    mode_u8,
+                );
+                enc.current_max_tg = self.baked_last_max_tg;
+                enc.dispatch_count += @intCast(self.baked_cmds.items.len);
+                return;
+            }
+        }
+
         var last_pso_raw: ?*anyopaque = null;
         for (self.cmds.items, 0..) |cmd, ci| {
             if (cmd.pso.vt != enc.vt) return Error.UnsupportedOperation;
@@ -369,6 +485,7 @@ pub const ReplayGraph = struct {
         enable_concurrent: bool,
     ) Error!ScheduleResult {
         const a_mem = self.allocator;
+        self.baked_valid = false;
         const n_cmds = self.cmds.items.len;
         const cmd_waves = a_mem.alloc(u32, n_cmds) catch return Error.OutOfMemory;
         errdefer a_mem.free(cmd_waves);
@@ -665,6 +782,7 @@ pub const ReplayGraph = struct {
         }
 
         // 3. Remap every ReplayGraph binding + out_spec from `cap_raw` -> `target_arena.buf.raw`.
+        self.baked_valid = false;
         const dst_raw = target_arena.buf.raw;
         const dst_ptr = target_arena.buf.ptr;
         for (self.bindings.items) |*b| {

@@ -578,11 +578,15 @@ pub const ConcurrentBarrierTracker = struct {
     dirty_len: u16 = 0,
     recent_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined,
     reads_len: u16 = 0,
+    dirty_has_managed: bool = false,
+    read_any_managed: bool = false,
     barrier_count: u32 = 0,
 
     pub fn reset(self: *ConcurrentBarrierTracker) void {
         self.dirty_len = 0;
         self.reads_len = 0;
+        self.dirty_has_managed = false;
+        self.read_any_managed = false;
     }
 
     inline fn containsPtr(slice: []const *anyopaque, ptr: *anyopaque) bool {
@@ -617,20 +621,30 @@ pub const ConcurrentBarrierTracker = struct {
         const reads_slice = self.recent_reads[0..self.reads_len];
 
         // Conservative barrier for custom kernels with unknown/all-inputs writable mask (`0xFFFF_FFFF`).
-        if (write_in_mask == 0xFFFF_FFFF and inputs.len > 0 and (self.dirty_len > 0 or self.reads_len > 0)) {
+        if (write_in_mask == 0xFFFF_FFFF and inputs.len > 0 and (self.dirty_len > 0 or self.reads_len > 0 or self.read_any_managed or self.dirty_has_managed)) {
             need_barrier = true;
         }
 
         if (!need_barrier) {
             // Inputs: RAW against `dirty_writes`; writable inputs also check WAR against `recent_reads`.
+            // Read-only `.managed_payload` weight reads skip O(N) `dirty_writes` scans whenever no
+            // `.managed_payload` buffer has been written since the last barrier (`!dirty_has_managed`).
             for (inputs, 0..) |ib, idx| {
                 const mb = ib.tensor.mtl_buf orelse continue;
+                const is_managed = (ib.rootBox().storage == .managed_payload);
                 const is_in_write = (idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0);
+                if (is_managed and !is_in_write) {
+                    if (self.dirty_has_managed and containsPtr(dirty_slice, mb)) {
+                        need_barrier = true;
+                        break;
+                    }
+                    continue;
+                }
                 if (containsPtr(dirty_slice, mb)) {
                     need_barrier = true;
                     break;
                 }
-                if (is_in_write and containsPtr(reads_slice, mb)) {
+                if (is_in_write and ((is_managed and self.read_any_managed) or containsPtr(reads_slice, mb))) {
                     need_barrier = true;
                     break;
                 }
@@ -638,10 +652,11 @@ pub const ConcurrentBarrierTracker = struct {
         }
 
         if (!need_barrier) {
-            // Outputs: WAW against `dirty_writes` and WAR against `recent_reads`.
+            // Outputs: WAW against `dirty_writes` and WAR against `recent_reads` (or prior managed reads).
             for (outputs) |ob| {
                 const mb = ob.tensor.mtl_buf orelse continue;
-                if (containsPtr(dirty_slice, mb) or containsPtr(reads_slice, mb)) {
+                const is_managed = (ob.rootBox().storage == .managed_payload);
+                if ((is_managed and self.read_any_managed) or containsPtr(dirty_slice, mb) or containsPtr(reads_slice, mb)) {
                     need_barrier = true;
                     break;
                 }
@@ -654,16 +669,24 @@ pub const ConcurrentBarrierTracker = struct {
             self.reset();
         }
 
-        // Record this op's reads and writes; on set overflow, conservatively barrier & reset first.
+        // Record this op's reads and writes; read-only `.managed_payload` weights set the 1-bit
+        // `read_any_managed` flag instead of consuming `recent_reads[256]` slots.
         var overflow = false;
         for (inputs, 0..) |ib, idx| {
             const mb = ib.tensor.mtl_buf orelse continue;
+            const is_managed = (ib.rootBox().storage == .managed_payload);
             const is_in_write = (idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0);
+            if (is_managed and !is_in_write) {
+                self.read_any_managed = true;
+                continue;
+            }
+            if (is_managed) self.read_any_managed = true;
             if (!addUnique(&self.recent_reads, &self.reads_len, mb)) {
                 overflow = true;
                 break;
             }
             if (is_in_write) {
+                if (is_managed) self.dirty_has_managed = true;
                 if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
                     overflow = true;
                     break;
@@ -673,6 +696,7 @@ pub const ConcurrentBarrierTracker = struct {
         if (!overflow) {
             for (outputs) |ob| {
                 const mb = ob.tensor.mtl_buf orelse continue;
+                if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
                 if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
                     overflow = true;
                     break;
@@ -688,12 +712,22 @@ pub const ConcurrentBarrierTracker = struct {
             self.reset();
             for (inputs, 0..) |ib, idx| {
                 const mb = ib.tensor.mtl_buf orelse continue;
+                const is_managed = (ib.rootBox().storage == .managed_payload);
                 const is_in_write = (idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0);
+                if (is_managed and !is_in_write) {
+                    self.read_any_managed = true;
+                    continue;
+                }
+                if (is_managed) self.read_any_managed = true;
                 _ = addUnique(&self.recent_reads, &self.reads_len, mb);
-                if (is_in_write) _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
+                if (is_in_write) {
+                    if (is_managed) self.dirty_has_managed = true;
+                    _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
+                }
             }
             for (outputs) |ob| {
                 const mb = ob.tensor.mtl_buf orelse continue;
+                if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
                 _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
             }
         }
@@ -712,28 +746,39 @@ pub const ConcurrentBarrierTracker = struct {
         fresh_outs: []const ?*ArrayBox,
         exec_arena_raw: ?*anyopaque,
         ext_write_bufs: []const *anyopaque,
-        retained_boxes: []const *ArrayBox,
+        mutable_retained_bufs: []const *anyopaque,
+        has_managed_retained: bool,
+        ext_write_has_managed: bool,
     ) void {
         if (!self.enabled) return;
-        if (self.dirty_len == 0 and self.reads_len == 0) return;
+        if (self.dirty_len == 0 and self.reads_len == 0 and !self.dirty_has_managed and !self.read_any_managed) return;
 
         var need_barrier = false;
         const dirty_slice = self.dirty_writes[0..self.dirty_len];
         const reads_slice = self.recent_reads[0..self.reads_len];
 
-        if (exec_arena_raw) |er| {
-            if (containsPtr(dirty_slice, er) or containsPtr(reads_slice, er)) {
-                need_barrier = true;
+        if ((has_managed_retained and self.dirty_has_managed) or
+            (ext_write_has_managed and self.read_any_managed))
+        {
+            need_barrier = true;
+        }
+        if (!need_barrier) {
+            if (exec_arena_raw) |er| {
+                if (containsPtr(dirty_slice, er) or containsPtr(reads_slice, er)) {
+                    need_barrier = true;
+                }
             }
         }
         if (!need_barrier) {
             for (in_boxes, 0..) |ib, idx| {
                 const mb = ib.tensor.mtl_buf orelse continue;
+                const is_managed = (ib.rootBox().storage == .managed_payload);
+                const is_w = idx < in_is_write.len and in_is_write[idx];
                 if (containsPtr(dirty_slice, mb)) {
                     need_barrier = true;
                     break;
                 }
-                if (idx < in_is_write.len and in_is_write[idx] and containsPtr(reads_slice, mb)) {
+                if (is_w and ((is_managed and self.read_any_managed) or containsPtr(reads_slice, mb))) {
                     need_barrier = true;
                     break;
                 }
@@ -743,7 +788,9 @@ pub const ConcurrentBarrierTracker = struct {
             for (fresh_outs) |opt_ob| {
                 const ob = opt_ob orelse continue;
                 const mb = ob.tensor.mtl_buf orelse continue;
-                if (containsPtr(dirty_slice, mb) or containsPtr(reads_slice, mb)) {
+                if ((ob.rootBox().storage == .managed_payload and self.read_any_managed) or
+                    containsPtr(dirty_slice, mb) or containsPtr(reads_slice, mb))
+                {
                     need_barrier = true;
                     break;
                 }
@@ -758,8 +805,7 @@ pub const ConcurrentBarrierTracker = struct {
             }
         }
         if (!need_barrier) {
-            for (retained_boxes) |rb| {
-                const mb = rb.tensor.mtl_buf orelse continue;
+            for (mutable_retained_bufs) |mb| {
                 if (containsPtr(dirty_slice, mb)) {
                     need_barrier = true;
                     break;
@@ -787,12 +833,20 @@ pub const ConcurrentBarrierTracker = struct {
         fresh_outs: []const ?*ArrayBox,
         exec_arena_raw: ?*anyopaque,
         ext_write_bufs: []const *anyopaque,
-        retained_boxes: []const *ArrayBox,
+        mutable_retained_bufs: []const *anyopaque,
+        has_managed_retained: bool,
+        ext_write_has_managed: bool,
     ) void {
         if (!self.enabled) return;
         if (internal_barriers > 0) {
             self.barrier_count += internal_barriers;
             self.reset();
+        }
+
+        if (has_managed_retained) self.read_any_managed = true;
+        if (ext_write_has_managed) {
+            self.read_any_managed = true;
+            self.dirty_has_managed = true;
         }
 
         var overflow = false;
@@ -806,11 +860,15 @@ pub const ConcurrentBarrierTracker = struct {
         if (!overflow) {
             for (in_boxes, 0..) |ib, idx| {
                 const mb = ib.tensor.mtl_buf orelse continue;
+                const is_managed = (ib.rootBox().storage == .managed_payload);
+                const is_w = idx < in_is_write.len and in_is_write[idx];
+                if (is_managed) self.read_any_managed = true;
                 if (!addUnique(&self.recent_reads, &self.reads_len, mb)) {
                     overflow = true;
                     break;
                 }
-                if (idx < in_is_write.len and in_is_write[idx]) {
+                if (is_w) {
+                    if (is_managed) self.dirty_has_managed = true;
                     if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
                         overflow = true;
                         break;
@@ -822,6 +880,7 @@ pub const ConcurrentBarrierTracker = struct {
             for (fresh_outs) |opt_ob| {
                 const ob = opt_ob orelse continue;
                 const mb = ob.tensor.mtl_buf orelse continue;
+                if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
                 if (!addUnique(&self.dirty_writes, &self.dirty_len, mb) or
                     !addUnique(&self.recent_reads, &self.reads_len, mb))
                 {
@@ -841,8 +900,7 @@ pub const ConcurrentBarrierTracker = struct {
             }
         }
         if (!overflow) {
-            for (retained_boxes) |rb| {
-                const mb = rb.tensor.mtl_buf orelse continue;
+            for (mutable_retained_bufs) |mb| {
                 if (!addUnique(&self.recent_reads, &self.reads_len, mb)) {
                     overflow = true;
                     break;
@@ -1367,6 +1425,7 @@ const Runtime = struct {
         errdefer self.ctx.deinit();
         self.pool = try root.pool.SlabPool.init(std.heap.c_allocator, self.ctx.dev, self.ctx.queue);
         errdefer self.pool.deinit();
+        _ = self.pool.warmBufferPool(root.pool.resolveDefaultWarmPoolBytes());
         self.tiny_ring.initInPlace(&self.ctx);
         errdefer self.tiny_ring.deinit();
         self.stream_init_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -1815,6 +1874,8 @@ pub const ActiveSession = struct {
     direct_session: ?*NativeDirectSession = null,
     capture_allocs: ?*std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = null,
     capture_retained: ?*std.ArrayListUnmanaged(*ArrayBox) = null,
+    capture_saw_managed_read: bool = false,
+    capture_saw_managed_write: bool = false,
     capture_allocator: std.mem.Allocator = std.heap.c_allocator,
 };
 
@@ -2280,9 +2341,9 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
     return allocFreshPooledBox(rt, dims, dt, gpu_only);
 }
 
-fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox) void {
+fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, write_mask: u32) void {
     const ret_list = sess.capture_retained orelse return;
-    for (boxes) |b| {
+    for (boxes, 0..) |b, idx| {
         if (b.tensor.patch_id != null) continue;
         const rb = b.rootBox();
         rb.ensureGpuResident();
@@ -2304,7 +2365,13 @@ fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox) v
                     };
                 }
             },
-            .empty, .arena_ref, .view_of, .managed_payload => {},
+            .managed_payload => {
+                sess.capture_saw_managed_read = true;
+                if ((idx >= 31) or (((write_mask >> @as(u5, @intCast(idx))) & 1) != 0)) {
+                    sess.capture_saw_managed_write = true;
+                }
+            },
+            .empty, .arena_ref, .view_of => {},
         }
     }
 }
@@ -2416,8 +2483,8 @@ fn encodeOpImpl(
 ) ext.Error!void {
     if (tls_session) |sess| {
         if (sess.record_only) {
-            recordCapturedExternalBoxes(sess, inputs);
-            recordCapturedExternalBoxes(sess, outputs);
+            recordCapturedExternalBoxes(sess, inputs, 0);
+            recordCapturedExternalBoxes(sess, outputs, 0xFFFF_FFFF);
         } else if (sess.barrier_tracker) |bt| {
             bt.prepareOp(sess.enc, inputs, outputs, 0);
         }
@@ -2476,8 +2543,8 @@ fn encodeCustomOp(
 ) ext.Error!void {
     if (tls_session) |sess| {
         if (sess.record_only) {
-            recordCapturedExternalBoxes(sess, inputs);
-            recordCapturedExternalBoxes(sess, outputs);
+            recordCapturedExternalBoxes(sess, inputs, write_in_mask);
+            recordCapturedExternalBoxes(sess, outputs, 0xFFFF_FFFF);
         } else if (sess.barrier_tracker) |bt| {
             bt.prepareOp(sess.enc, inputs, outputs, write_in_mask);
         }
@@ -2765,6 +2832,9 @@ pub const NativeGraph = struct {
     out_patch_ids: std.ArrayListUnmanaged(?u16) = .empty,
     out_direct_patch_ids: std.ArrayListUnmanaged(?u16) = .empty,
     ext_write_bufs: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    mutable_retained_bufs: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    has_managed_retained: bool = false,
+    ext_write_has_managed: bool = false,
     retained_boxes: std.ArrayListUnmanaged(*ArrayBox) = .empty,
     retained_is_write: std.ArrayListUnmanaged(bool) = .empty,
     cap_state: ?*CaptureState = null,
@@ -2812,6 +2882,7 @@ pub const NativeGraph = struct {
         self.releaseRetainedBoxes(last_ep);
         self.retained_boxes.deinit(self.allocator);
         self.retained_is_write.deinit(self.allocator);
+        self.mutable_retained_bufs.deinit(self.allocator);
         var evicted = false;
         if (self.exec_arena) |*ea| {
             if (self.rt) |rt| {
@@ -2978,6 +3049,9 @@ pub const NativeGraph = struct {
         self.in_cap_ext_buf.clearRetainingCapacity();
         self.out_direct_patch_ids.clearRetainingCapacity();
         self.ext_write_bufs.clearRetainingCapacity();
+        self.mutable_retained_bufs.clearRetainingCapacity();
+        self.has_managed_retained = false;
+        self.ext_write_has_managed = false;
         self.retained_is_write.clearRetainingCapacity();
         if (self.const_arena) |*ca| {
             if (self.rt) |rt| {
@@ -3014,6 +3088,9 @@ pub const NativeGraph = struct {
             self.out_patch_ids.clearRetainingCapacity();
             self.out_direct_patch_ids.clearRetainingCapacity();
             self.ext_write_bufs.clearRetainingCapacity();
+            self.mutable_retained_bufs.clearRetainingCapacity();
+            self.has_managed_retained = false;
+            self.ext_write_has_managed = false;
             self.input_is_write.clearRetainingCapacity();
             self.in_alias_id.clearRetainingCapacity();
             self.in_cap_ext_buf.clearRetainingCapacity();
@@ -3211,17 +3288,37 @@ pub const NativeGraph = struct {
             }
         }
 
-        // Precompute `retained_is_write` aligned with `cs.retained` and record capture-time
-        // input-vs-external aliases so replay stamps exact write epochs and rejects unmodeled aliases.
+        // Precompute `retained_is_write` aligned with `cs.retained` and deduplicated
+        // `mutable_retained_bufs` (excluding strictly immutable `.managed_payload` weights)
+        // so `ConcurrentBarrierTracker` skips O(N^2) weight scans and false 256-cap overflows.
         self.retained_is_write.clearRetainingCapacity();
         self.retained_is_write.ensureTotalCapacity(self.allocator, cs.retained.items.len) catch return ext.Error.OutOfMemory;
+        self.mutable_retained_bufs.clearRetainingCapacity();
+        self.has_managed_retained = cs.session.capture_saw_managed_read or cs.session.capture_saw_managed_write;
+        self.ext_write_has_managed = cs.session.capture_saw_managed_write;
         for (cs.retained.items) |rb| {
             var is_w = false;
+            const is_managed = (rb.rootBox().storage == .managed_payload);
             if (rb.tensor.mtl_buf) |mb| {
                 for (self.ext_write_bufs.items) |eb| {
                     if (eb == mb) {
                         is_w = true;
                         break;
+                    }
+                }
+                if (is_managed) {
+                    self.has_managed_retained = true;
+                    if (is_w) self.ext_write_has_managed = true;
+                } else {
+                    var seen = false;
+                    for (self.mutable_retained_bufs.items) |mrb| {
+                        if (mrb == mb) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        self.mutable_retained_bufs.append(self.allocator, mb) catch return ext.Error.OutOfMemory;
                     }
                 }
             }
@@ -3252,6 +3349,9 @@ pub const NativeGraph = struct {
             }
             self.in_cap_ext_buf.appendAssumeCapacity(matched_ext);
         }
+
+        // Pre-bake flat C-ABI replay tables for single-call cached-IMP Metal encoding.
+        try self.graph.bakeReplayBatch();
 
         // Transfer retained external constant/pool boxes to live graph ownership.
         self.retained_boxes = cs.retained;
@@ -3504,7 +3604,9 @@ pub const NativeGraph = struct {
                 fresh_outs,
                 exec_raw,
                 self.ext_write_bufs.items,
-                self.retained_boxes.items,
+                self.mutable_retained_bufs.items,
+                self.has_managed_retained,
+                self.ext_write_has_managed,
             );
 
             const barrier_mode: ext.ReplayGraph.BarrierMode = if (!bt_enabled)
@@ -3558,7 +3660,9 @@ pub const NativeGraph = struct {
                 fresh_outs,
                 exec_raw,
                 self.ext_write_bufs.items,
-                self.retained_boxes.items,
+                self.mutable_retained_bufs.items,
+                self.has_managed_retained,
+                self.ext_write_has_managed,
             );
             _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
 
@@ -4155,6 +4259,30 @@ pub fn mlx_reset_peak_memory() callconv(.c) c_int {
     // Like MLX, start a new high-water interval at zero even with live arrays.
     g_peak_bytes.store(0, .monotonic);
     return 0;
+}
+
+/// Pre-allocate, page-fault, and register residency for the default balanced slab ladder
+/// (`64 KiB .. 64 MiB`) in the active `quicksilver.mlx` runtime's `SlabPool`.
+/// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
+pub fn prewarmPool(budget_bytes: usize) usize {
+    if (budget_bytes == 0) return 0;
+    const rt = getRuntime() catch return 0;
+    return rt.pool.warmBufferPool(budget_bytes);
+}
+
+/// Pre-allocate, page-fault, and register residency for custom `WarmSpec` slab classes in
+/// the active `quicksilver.mlx` runtime's `SlabPool`.
+/// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
+pub fn prewarmPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) usize {
+    if (budget_bytes == 0 or specs.len == 0) return 0;
+    const rt = getRuntime() catch return 0;
+    return rt.pool.warmSpecs(specs, budget_bytes);
+}
+
+/// C-ABI entrypoint to prewarm `quicksilver.mlx`'s `SlabPool` up to `budget_bytes`.
+/// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
+pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
+    return prewarmPool(budget_bytes);
 }
 
 // ── String & Version API ─────────────────────────────────────────────────────
