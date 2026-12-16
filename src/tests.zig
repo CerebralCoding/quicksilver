@@ -592,3 +592,15 @@ test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
     const e2 = empty_strided.tryReshapeView(&.{ 0, 2, 2 }) orelse return error.ExpectedZeroCopyView;
     try std.testing.expectEqualSlices(i32, &.{ 0, 2, 2 }, e2.shapeSlice());
 }
+
+test "mlx_compat: parseBoolEnvDefaultTrue defaults ON and honors 0/false/off" {
+    try std.testing.expect(qs.mlx.parseBoolEnvDefaultTrue(null));
+    try std.testing.expect(qs.mlx.parseBoolEnvDefaultTrue(""));
+    try std.testing.expect(qs.mlx.parseBoolEnvDefaultTrue("1"));
+    try std.testing.expect(qs.mlx.parseBoolEnvDefaultTrue("true"));
+    try std.testing.expect(qs.mlx.parseBoolEnvDefaultTrue("on"));
+    try std.testing.expect(!qs.mlx.parseBoolEnvDefaultTrue("0"));
+    try std.testing.expect(!qs.mlx.parseBoolEnvDefaultTrue(" 0 \n"));
+    try std.testing.expect(!qs.mlx.parseBoolEnvDefaultTrue("false"));
+    try std.testing.expect(!qs.mlx.parseBoolEnvDefaultTrue("\toff\r\n"));
+}

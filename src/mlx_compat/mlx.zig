@@ -505,16 +505,24 @@ fn isMultiStreamEnabled() bool {
     return enabled;
 }
 
-fn isWeightResidencyEnabled() bool {
+/// Parses a default-ON boolean environment variable (`"0"`, `"false"`, `"off"` disable).
+pub fn parseBoolEnvDefaultTrue(raw: ?[]const u8) bool {
+    const p = raw orelse return true;
+    const s = std.mem.trim(u8, p, " \t\r\n");
+    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off")) {
+        return false;
+    }
+    return true;
+}
+
+/// Returns whether lazy GPU residency wiring for `.managed_payload` (mmap weights) and `.owned_buf`
+/// buffers (`<= WEIGHT_RESIDENCY_MAX_BYTES`) is enabled (default ON; opt-out via
+/// `QUICKSILVER_WEIGHT_RESIDENCY=0`/`false`/`off`).
+pub fn isWeightResidencyEnabled() bool {
     const cached = g_weight_residency_env.load(.acquire);
     if (cached >= 0) return cached != 0;
-    var enabled: bool = false;
-    if (std.c.getenv("QUICKSILVER_WEIGHT_RESIDENCY")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on")) {
-            enabled = true;
-        }
-    }
+    const raw: ?[]const u8 = if (std.c.getenv("QUICKSILVER_WEIGHT_RESIDENCY")) |p| std.mem.span(p) else null;
+    const enabled = parseBoolEnvDefaultTrue(raw);
     g_weight_residency_env.store(if (enabled) 1 else 0, .release);
     return enabled;
 }
