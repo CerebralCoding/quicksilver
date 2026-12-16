@@ -70,6 +70,7 @@ pub const InstallOptions = struct {
     remove_root: ?[]const u8 = null,
     device: ?[]const u8 = null,
     expected_fingerprint: ?[64]u8 = null,
+    expected_epoch: ?u64 = null,
     /// False only for locked replay of a lock written before unordered manifest
     /// lists were sorted, so derived request and identity digests stay valid.
     sort_lists: bool = true,
@@ -1951,8 +1952,14 @@ test "Q3 archive rejects traversal, link descendants and duplicate paths" {
 
 const activation = @import("activation.zig");
 const history = ".qpk-history";
-const pending = history ++ "/pending";
 const live = manifest.STORE_DIR;
+
+const pkg_journal_cfg: activation.JournalConfig = .{
+    .history_dir = history,
+    .live_dir = live,
+    .marker_name = ".qpk-lock",
+    .external_target = manifest.LOCK_FILE,
+};
 
 fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
@@ -1962,24 +1969,20 @@ fn readSmall(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 * 1024 * 1024));
 }
 
+fn verifyPackagePayload(ctx: *anyopaque, live_dir: []const u8, payload: []const u8) anyerror!void {
+    const alloc_ptr: *const Allocator = @ptrCast(@alignCast(ctx));
+    const a = alloc_ptr.*;
+    var lf = try manifest.Lockfile.parseFromYaml(a, payload);
+    defer lf.deinit();
+    try verifyGeneration(a, live_dir, &lf);
+    try runtimeLibraries(a, live_dir, &lf, null);
+}
+
 // The lock inside the directory is authoritative during publication. The
 // project lock is a regular file so it remains portable through source control.
 pub fn recover(a: Allocator, io: std.Io) !void {
-    const next = readSmall(a, io, pending) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    defer a.free(next);
-    const current = readSmall(a, io, live ++ "/.qpk-lock") catch |err| switch (err) {
-        error.FileNotFound => return std.Io.Dir.cwd().deleteFile(io, pending),
-        else => return err,
-    };
-    defer a.free(current);
-    if (std.mem.eql(u8, next, current)) {
-        try activation.move(pending, manifest.LOCK_FILE);
-    } else {
-        try std.Io.Dir.cwd().deleteFile(io, pending);
-    }
+    var alloc = a;
+    try activation.recoverTransaction(a, io, pkg_journal_cfg, @ptrCast(&alloc), verifyPackagePayload);
 }
 
 pub fn checkpoint(comptime point: []const u8) !void {
@@ -1987,33 +1990,46 @@ pub fn checkpoint(comptime point: []const u8) !void {
     if (@hasDecl(root, "inject")) try root.inject(point);
 }
 
-fn publishLock() !void {
-    try checkpoint("enospc:publish");
-    try activation.move(pending, manifest.LOCK_FILE);
+fn hookEnospcDraft() anyerror!void {
+    try checkpoint("enospc:draft");
 }
 
-fn publish(io: std.Io, stage: [:0]const u8, lock: []const u8) !void {
-    const cwd = std.Io.Dir.cwd();
-    if (lock.len > 4 * 1024 * 1024) return error.LockTooLarge;
-    const draft = history ++ "/draft";
-    cwd.deleteFile(io, draft) catch |err| if (err != error.FileNotFound) return err;
-    defer cwd.deleteFile(io, draft) catch {};
-    try checkpoint("enospc:draft");
-    try cwd.writeFile(io, .{ .sub_path = draft, .data = lock });
+fn hookCrashDraft() anyerror!void {
     try checkpoint("crash:draft");
-    try activation.move(draft, pending);
+}
+
+fn hookCrashPending() anyerror!void {
     try checkpoint("crash:pending");
-    activation.exchange(stage, live) catch |err| {
-        cwd.deleteFile(io, pending) catch {};
-        return err;
-    };
+}
+
+fn hookCrashExchanged() anyerror!void {
     try checkpoint("crash:exchanged");
-    publishLock() catch |err| {
-        activation.exchange(stage, live) catch return error.RecoveryRequired;
-        cwd.deleteFile(io, pending) catch {};
-        return err;
-    };
+}
+
+fn hookEnospcPublish() anyerror!void {
+    try checkpoint("enospc:publish");
+}
+
+fn hookCrashPublished() anyerror!void {
     try checkpoint("crash:published");
+}
+
+fn publish(
+    a: Allocator,
+    io: std.Io,
+    stage: [:0]const u8,
+    lock: []const u8,
+    prior_lock_path: ?[]const u8,
+    target_epoch: u64,
+) !void {
+    try activation.publishTransaction(a, io, pkg_journal_cfg, stage, lock, prior_lock_path, target_epoch, .{
+        .on_enospc_draft = hookEnospcDraft,
+        .on_crash_draft = hookCrashDraft,
+        .on_crash_pending = hookCrashPending,
+        .on_crash_exchanged = hookCrashExchanged,
+        .on_enospc_publish = hookEnospcPublish,
+        .on_crash_published = hookCrashPublished,
+    });
 }
 
 // The loader searches a flat directory. Every name must have exactly one
@@ -2128,8 +2144,12 @@ pub fn installTransactional(
     if (lstatFileTypeZ(history) != std.c.S.IFDIR or lstatFileTypeZ(live) != std.c.S.IFDIR) return error.PathEscape;
     try recover(a, io);
     try checkpoint("crash:locked");
-    // The CLI reads pins before entering the project writer lock. Reject
-    // stale plans if another installer finished in that interval.
+    // The CLI reads pins and epoch before entering the project writer lock.
+    // Reject stale plans if another installer or rollback finished in that interval.
+    const current_epoch = try activation.readEpoch(a, io, history);
+    if (options.expected_epoch) |expected| {
+        if (expected != current_epoch) return error.InstallConflict;
+    }
     const old = readSmall(a, io, manifest.LOCK_FILE) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -2184,7 +2204,7 @@ pub fn installTransactional(
         e.install_path = physical;
     }
     const notices = try lf.generateNotices(a, io, m.name, m.version);
-    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), .data = notices });
+    try activation.writeFileDurable(a, io, try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), notices);
     for (lf.entries.items) |*e| {
         const logical = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ live, e.kind.storeSubdir(), e.name });
         allocator.free(e.install_path);
@@ -2212,23 +2232,28 @@ pub fn installTransactional(
             return error.FrozenResolutionMismatch;
     }
     const lock = try lf.serialize(a);
-    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, ".qpk-lock"), .data = lock });
-    try cwd.writeFile(io, .{ .sub_path = try childPath(a, stage, ".qpk-previous"), .data = std.fs.path.basename(slot) });
+    try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-lock"), lock);
+    try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
+    var prior_lock_path: ?[]const u8 = null;
     if (old) |bytes| {
-        try cwd.writeFile(io, .{ .sub_path = try childPath(a, slot, "lock"), .data = bytes });
+        const slot_lock = try childPath(a, slot, "lock");
+        try activation.writeFileDurable(a, io, slot_lock, bytes);
         const hash = try sha256Path(allocator, live);
-        try cwd.writeFile(io, .{ .sub_path = try childPath(a, slot, "digest"), .data = &hash });
+        try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), &hash);
+        prior_lock_path = slot_lock;
     }
     try checkpoint("crash:staged");
+    const next_epoch = current_epoch + 1;
     if (options.expected_fingerprint != null) {
         // Frozen CI only publishes the verified store. Preserve the existing
         // lock bytes, metadata and inode, even for a cold installation.
         if (!std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
-        try activation.exchange(stage, live);
+        try activation.exchangeDurable(a, stage, live);
+        try activation.writeEpochDurable(a, io, history, next_epoch);
         retain = true;
         return count;
     }
-    publish(io, stage, lock) catch |err| {
+    publish(a, io, stage, lock, prior_lock_path, next_epoch) catch |err| {
         retain = err == error.RecoveryRequired;
         return err;
     };
@@ -2243,6 +2268,7 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const fd = try activation.acquire(".");
     defer _ = std.c.close(fd);
     try recover(a, io);
+    const current_epoch = try activation.readEpoch(a, io, history);
     const id = try readSmall(a, io, live ++ "/.qpk-previous");
     if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.PathEscape;
     const slot = try childPath(a, history, id);
@@ -2256,5 +2282,5 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     try verifyGeneration(allocator, stage, &lf);
     try runtimeLibraries(allocator, stage, &lf, null);
-    try publish(io, stage, bytes);
+    try publish(a, io, stage, bytes, try childPath(a, stage, ".qpk-lock"), current_epoch + 1);
 }
