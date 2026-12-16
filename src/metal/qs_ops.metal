@@ -3008,6 +3008,63 @@ kernel void qs_elemwise_bf16(
     out[tid] = bfloat16_t(r);
 }
 
+// 128-bit coalesced (8 bfloat16/thread) contiguous elementwise add/mul/silu_mul.
+// Runs the exact same per-lane float math as qs_elemwise_bf16 -> 0-ULP bit-exact.
+kernel void qs_elemwise_bf16_v8(
+    const device bfloat16_t* a [[buffer(0)]],
+    const device bfloat16_t* b [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsElemParams& p   [[buffer(3)]],
+    uint tid                   [[thread_position_in_grid]]) {
+    const uint base = tid * 8u;
+    if (base >= p.count) return;
+    if (p.count - base >= 8u) {
+        const vec<bfloat16_t, 4> a0 = *(const device vec<bfloat16_t, 4>*)(a + base);
+        const vec<bfloat16_t, 4> a1 = *(const device vec<bfloat16_t, 4>*)(a + base + 4u);
+        const vec<bfloat16_t, 4> b0 = *(const device vec<bfloat16_t, 4>*)(b + base);
+        const vec<bfloat16_t, 4> b1 = *(const device vec<bfloat16_t, 4>*)(b + base + 4u);
+        vec<bfloat16_t, 4> r0, r1;
+        if (p.op == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                r0[i] = bfloat16_t(float(a0[i]) + float(b0[i]));
+                r1[i] = bfloat16_t(float(a1[i]) + float(b1[i]));
+            }
+        } else if (p.op == 1u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                r0[i] = bfloat16_t(float(a0[i]) * float(b0[i]));
+                r1[i] = bfloat16_t(float(a1[i]) * float(b1[i]));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float fa0 = float(a0[i]);
+                const float s0 = (fa0 < -80.0f) ? 0.0f : (fa0 * qs_ops_safe_sigmoid(fa0));
+                r0[i] = bfloat16_t(s0 * float(b0[i]));
+                const float fa1 = float(a1[i]);
+                const float s1 = (fa1 < -80.0f) ? 0.0f : (fa1 * qs_ops_safe_sigmoid(fa1));
+                r1[i] = bfloat16_t(s1 * float(b1[i]));
+            }
+        }
+        *(device vec<bfloat16_t, 4>*)(out + base) = r0;
+        *(device vec<bfloat16_t, 4>*)(out + base + 4u) = r1;
+    } else {
+        for (uint idx = base; idx < p.count; ++idx) {
+            const float fa = float(a[idx]);
+            const float fb = float(b[idx]);
+            float r = 0.0f;
+            if (p.op == 0u) r = fa + fb;
+            else if (p.op == 1u) r = fa * fb;
+            else {
+                const float s = (fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa));
+                r = s * fb;
+            }
+            out[idx] = bfloat16_t(r);
+        }
+    }
+}
+
 kernel void qs_fill_bf16(
     device bfloat16_t* out   [[buffer(0)]],
     constant QsElemParams& p [[buffer(1)]],
@@ -5836,6 +5893,90 @@ kernel void qs_copy_strided_nd_vec16(
         #pragma clang loop unroll(full)
         for (uint b = 0u; b < 16u; ++b) dp[b] = sp[b];
     }
+}
+
+struct QsTransposeTiledU16Params {
+    uint B;
+    uint R;
+    uint C;
+    uint _pad0;
+    int64_t stride_b;
+    int64_t stride_c;
+};
+
+// Bank-conflict-free 32x32 shared-memory tiled 2D/batched transpose for u16/bf16/f16.
+// dst[b, r, c] = src[b * stride_b + r + c * stride_c]. Coalesced reads & coalesced writes.
+kernel void qs_transpose_tiled_u16(
+    const device ushort* src               [[buffer(0)]],
+    device ushort* dst                     [[buffer(1)]],
+    constant QsTransposeTiledU16Params& p  [[buffer(2)]],
+    uint3 tgid                             [[threadgroup_position_in_grid]],
+    uint3 lid                              [[thread_position_in_threadgroup]]) {
+    threadgroup ushort tile[32][33];
+    const uint r_base = tgid.x * 32u;
+    const uint c_base = tgid.y * 32u;
+    const uint b = tgid.z;
+    if (b >= p.B) return;
+
+    const int64_t b_off = int64_t(b) * p.stride_b;
+    const uint r_in = r_base + lid.x;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 32u; j += 8u) {
+        const uint c_in = c_base + lid.y + j;
+        if (r_in < p.R && c_in < p.C) {
+            tile[lid.y + j][lid.x] = src[b_off + int64_t(r_in) + int64_t(c_in) * p.stride_c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint c_out = c_base + lid.x;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 32u; j += 8u) {
+        const uint r_out = r_base + lid.y + j;
+        if (r_out < p.R && c_out < p.C) {
+            dst[(uint64_t(b) * uint64_t(p.R) + uint64_t(r_out)) * uint64_t(p.C) + uint64_t(c_out)] =
+                tile[lid.x][lid.y + j];
+        }
+    }
+}
+
+struct QsCopyStrided2dGenParams {
+    uint rows;
+    uint cols;
+    int64_t stride0;
+    int64_t stride1;
+};
+
+// Division-free 2D strided copy for arbitrary strides (u16/bf16/f16).
+kernel void qs_copy_strided_2d_u16(
+    const device ushort* src              [[buffer(0)]],
+    device ushort* dst                    [[buffer(1)]],
+    constant QsCopyStrided2dGenParams& p  [[buffer(2)]],
+    uint2 gid                             [[thread_position_in_grid]]) {
+    if (gid.x >= p.cols || gid.y >= p.rows) return;
+    dst[uint64_t(gid.y) * uint64_t(p.cols) + uint64_t(gid.x)] =
+        src[int64_t(gid.y) * p.stride0 + int64_t(gid.x) * p.stride1];
+}
+
+struct QsCopyStrided3dGenParams {
+    uint d0;
+    uint d1;
+    uint d2;
+    uint _pad0;
+    int64_t stride0;
+    int64_t stride1;
+    int64_t stride2;
+};
+
+// Division-free 3D strided copy for arbitrary strides (u16/bf16/f16).
+kernel void qs_copy_strided_3d_u16(
+    const device ushort* src              [[buffer(0)]],
+    device ushort* dst                    [[buffer(1)]],
+    constant QsCopyStrided3dGenParams& p  [[buffer(2)]],
+    uint3 gid                             [[thread_position_in_grid]]) {
+    if (gid.x >= p.d2 || gid.y >= p.d1 || gid.z >= p.d0) return;
+    dst[(uint64_t(gid.z) * uint64_t(p.d1) + uint64_t(gid.y)) * uint64_t(p.d2) + uint64_t(gid.x)] =
+        src[int64_t(gid.z) * p.stride0 + int64_t(gid.y) * p.stride1 + int64_t(gid.x) * p.stride2];
 }
 
 // ---------------------------------------------------------------------------

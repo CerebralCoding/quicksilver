@@ -4,11 +4,15 @@
 // Standalone compact MSL 4.0 family source — zero shared-tile/loop boilerplate so cold compile is minimal.
 // Compiled lazily with `MTLMathModeSafe` (`.precise`) ONLY when `dev.info.supportsNax()` is true.
 //
-// Entrypoints (4 total):
-//   - qs_mlx_gemm_thin_nax_nn_sn1_bf16  (UM=2, UN=2, SM=1, SN=1, KS=4, BK=64, NN)
-//   - qs_mlx_gemm_thin_nax_nt_sn1_bf16  (UM=2, UN=2, SM=1, SN=1, KS=4, BK=64, NT)
-//   - qs_mlx_gemm_thin_nax_nn_sn2_bf16  (UM=2, UN=2, SM=1, SN=2, KS=2, BK=64, NN)
-//   - qs_mlx_gemm_thin_nax_nt_sn2_bf16  (UM=2, UN=2, SM=1, SN=2, KS=2, BK=64, NT)
+// Entrypoints (8 total):
+//   - qs_mlx_gemm_thin_nax_nn_sn1_bf16      (UM=2, UN=2, SM=1, SN=1, KS=4, BK=64, NN, general)
+//   - qs_mlx_gemm_thin_nax_nt_sn1_bf16      (UM=2, UN=2, SM=1, SN=1, KS=4, BK=64, NT, general)
+//   - qs_mlx_gemm_thin_nax_nn_sn2_bf16      (UM=2, UN=2, SM=1, SN=2, KS=2, BK=64, NN, general)
+//   - qs_mlx_gemm_thin_nax_nt_sn2_bf16      (UM=2, UN=2, SM=1, SN=2, KS=2, BK=64, NT, general)
+//   - qs_mlx_gemm_thin_nax_nn_sn1_ank_bf16  (aligned_nk: M>=32, N%32==0, K%256==0, zero dynamic_extent)
+//   - qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16  (aligned_nk: M>=32, N%32==0, K%256==0, zero dynamic_extent)
+//   - qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16  (aligned_nk: M>=32, N%64==0, K%128==0, zero dynamic_extent)
+//   - qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16  (aligned_nk: M>=32, N%64==0, K%128==0, zero dynamic_extent)
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -53,7 +57,8 @@ template <
     int SM,
     int SN,
     int KS,
-    bool transpose_b>
+    bool transpose_b,
+    bool aligned_nk>
 [[kernel, max_total_threads_per_threadgroup(SM * SN * KS * 32)]] void
 qs_mlx_gemm_thin_nax_impl(
     const device T* A [[buffer(0)]],
@@ -77,8 +82,8 @@ qs_mlx_gemm_thin_nax_impl(
   const int ldb = params->ldb;
 
   const bool align_M = (M % TSM) == 0;
-  const bool align_N = (N % (TSN * SN)) == 0;
-  const bool align_K = (K % BK) == 0;
+  const bool align_N = aligned_nk ? true : ((N % (TSN * SN)) == 0);
+  const bool align_K = aligned_nk ? true : ((K % BK) == 0);
 
   // Threadgroups go along M first, so groups that run together share B.
   const int tgp = int(tid.x);
@@ -92,15 +97,18 @@ qs_mlx_gemm_thin_nax_impl(
 
   // A block at the edge moves back inside if the matrix is large enough. It
   // then writes again some outputs of a neighbor block, with equal values.
-  const bool active = (align_M || m_off < M) && (align_N || n_off < N);
+  const bool active = aligned_nk ? true : ((align_M || m_off < M) && (align_N || n_off < N));
   if (!align_M && m_off + TSM > M && M >= TSM) {
     m_off = M - TSM;
   }
-  if (!align_N && n_off + TSN > N && N >= TSN) {
-    n_off = N - TSN;
+  if constexpr (!aligned_nk) {
+    if (!align_N && n_off + TSN > N && N >= TSN) {
+      n_off = N - TSN;
+    }
   }
-  const bool inside =
-      (align_M || m_off + TSM <= M) && (align_N || n_off + TSN <= N);
+  const bool inside = aligned_nk
+      ? true
+      : ((align_M || m_off + TSM <= M) && (align_N || n_off + TSN <= N));
   const int rows = active ? M - m_off : 0;
   const int cols = active ? N - n_off : 0;
 
@@ -158,26 +166,33 @@ qs_mlx_gemm_thin_nax_impl(
       threadgroup_barrier(mem_flags::mem_none);
     }
     const int k = (it * KS + k_group) * BK;
-    if (!active || k >= K) {
-      continue;
-    }
-    if (inside && (align_K || k + BK <= K)) {
+    if constexpr (aligned_nk) {
       auto a = a_chunk(k);
       Areg.load(a);
       auto b = b_chunk(k);
       op.run(Areg, b, Dacc);
-    } else if (inside) {
-      auto a = tA.template slice<metal::dynamic_extent, TSM>(k, 0);
-      auto b = b_tail(k);
-      op.run(a, b, Dacc);
     } else {
-      const int kk = min(BK, K - k);
-      tensor_t vA((device T*)A + k, extents_t(kk, rows), strides_t{1, lda});
-      tensor_t vB(
-          (device T*)B + (transpose_b ? int64_t(k) : int64_t(k) * ldb),
-          transpose_b ? extents_t(kk, cols) : extents_t(cols, kk),
-          strides_t{1, ldb});
-      op.run(vA, vB, Dacc);
+      if (!active || k >= K) {
+        continue;
+      }
+      if (inside && (align_K || k + BK <= K)) {
+        auto a = a_chunk(k);
+        Areg.load(a);
+        auto b = b_chunk(k);
+        op.run(Areg, b, Dacc);
+      } else if (inside) {
+        auto a = tA.template slice<metal::dynamic_extent, TSM>(k, 0);
+        auto b = b_tail(k);
+        op.run(a, b, Dacc);
+      } else {
+        const int kk = min(BK, K - k);
+        tensor_t vA((device T*)A + k, extents_t(kk, rows), strides_t{1, lda});
+        tensor_t vB(
+            (device T*)B + (transpose_b ? int64_t(k) : int64_t(k) * ldb),
+            transpose_b ? extents_t(kk, cols) : extents_t(cols, kk),
+            strides_t{1, ldb});
+        op.run(vA, vB, Dacc);
+      }
     }
   }
 
@@ -228,7 +243,10 @@ qs_mlx_gemm_thin_nax_impl(
   }
 
   tensor_t tD(D, extents_t(cols, rows), strides_t{1, params->ldd});
-  if (inside) {
+  if constexpr (aligned_nk) {
+    auto d = tD.template slice<TSN, TSM>(0, 0);
+    Dout.store(d);
+  } else if (inside) {
     auto d = tD.template slice<TSN, TSM>(0, 0);
     Dout.store(d);
   } else {
@@ -236,7 +254,11 @@ qs_mlx_gemm_thin_nax_impl(
   }
 }
 
-QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nn_sn1_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 1, 4, false)
-QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nt_sn1_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 1, 4, true)
-QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nn_sn2_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 2, 2, false)
-QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nt_sn2_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 2, 2, true)
+QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nn_sn1_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 1, 4, false, false)
+QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nt_sn1_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 1, 4, true, false)
+QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nn_sn2_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 2, 2, false, false)
+QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nt_sn2_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 2, 2, true, false)
+QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nn_sn1_ank_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 1, 4, false, true)
+QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 1, 4, true, true)
+QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 2, 2, false, true)
+QS_INSTANTIATE_KERNEL("qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16", qs_mlx_gemm_thin_nax_impl, bfloat, 2, 2, 1, 2, 2, true, true)
