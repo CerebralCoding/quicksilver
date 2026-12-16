@@ -9,3 +9,6 @@ ops|float(w_row[bn + tn]) * float(x_row[bn + tn])|float(x_row[bn + tn]) * float(
 elem|float(q) * float(s_row[g]) + float(b_row[g])|float(q) * (float(s_row[g]) + float(b_row[g]))|qmm_order
 elem|scale * T((float(x[base+j]) - mean) * inv)|T(scale * ((float(x[base+j]) - mean) * inv))|layer_order
 elem|(v[vi]-kv)*beta[bi]|v[vi]-kv*beta[bi]|gated_order
+reference|w * types.bf16ToF32(types.f32ToBf16(x * inv))|types.bf16ToF32(types.f32ToBf16(w * (x * inv)))|rms_order
+reference|types.f32ToBf16(x * inv)|types.f32ToBf16(inv * x)|rms_order
+ops|wv[i] * bfloat16_t(float(cached_x[i]) * inv_rms)|bfloat16_t(wv[i] * (float(cached_x[i]) * inv_rms))|rms_order

@@ -9,15 +9,14 @@ trap 'rm -rf "$work"' EXIT
 zig build-exe ast/main.zig -O Debug -femit-bin="$work/extract"
 src="${QL_SOURCE:-${QUICKSILVER_ROOT:-../..}}/src"
 host="$src/mlx_compat/mlx.zig"
+reference="$src/rms_reference.zig"
 elem="$src/metal/qs_elem_ops.metal"
 ops="$src/metal/qs_ops.metal"
 dump() {
-    xcrun -sdk macosx metal -std=metal3.2 -fsyntax-only \
-        -Xclang -ast-dump=json -Xclang -ast-dump-filter -Xclang qs_ "$1" |
-        jq -L ast/vendor/metalean -c -f ast/metal.jq >"$2"
+    bash ast/vendor/metalean/dump.sh --std 3.2 --prefix qs_ --filter ast/metal.jq "$1" >"$2"
 }
 generate() {
-    "$work/extract" "$1" "$work" "$2" "$3" "$4" "$5"
+    "$work/extract" "$1" "$work" "$2" "$3" "$4" "$5" "${6:-$reference}"
 }
 dump "$elem" "$work/elem"
 dump "$ops" "$work/ops"
@@ -50,6 +49,7 @@ done
 while IFS='|' read -r unit before after theorem; do
     case $unit in
         host) file=$host ;;
+        reference) file=$reference ;;
         elem) file=$elem ;;
         ops) file=$ops ;;
         *) exit 2 ;;
@@ -60,6 +60,9 @@ while IFS='|' read -r unit before after theorem; do
     if [[ $unit == host ]]; then
         generate "$changed" "$elem" "$work/elem" "$ops" "$work/ops"
         combine Alias GuardContract
+    elif [[ $unit == reference ]]; then
+        generate "$host" "$elem" "$work/elem" "$ops" "$work/ops" "$changed"
+        combine MathOrder MathOrder
     else
         dump "$changed" "$work/modified"
         if [[ $unit == elem ]]; then
@@ -95,3 +98,14 @@ if generate "$work/skip.zig" "$elem" "$work/elem" "$ops" "$work/ops" 2>"$work/er
 fi
 grep -q '^unreviewed replay traversal:' "$work/error"
 echo 'Rejected unreviewed replay traversal'
+
+# Unknown indices must be rejected before lowering, even if stripping the
+# subscript would leave the same multiplication tree.
+sed 's/wv\[i\] \* bfloat16_t(float(cached_x\[i\])/wv[0] * bfloat16_t(float(cached_x[i])/' "$ops" > "$work/lane.metal"
+dump "$work/lane.metal" "$work/lane.json"
+if generate "$host" "$elem" "$work/elem" "$work/lane.metal" "$work/lane.json" 2>"$work/error"; then
+    echo 'Unexpectedly accepted a different RMSNorm weight lane' >&2
+    exit 1
+fi
+grep -q 'qs_rms_norm_mlx_bf16: UnknownLeaf' "$work/error"
+echo 'Rejected unmodeled RMSNorm lane'

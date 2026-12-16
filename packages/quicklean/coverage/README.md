@@ -45,3 +45,8 @@ generated source, headers, package code outside src, alternative compiler
 configurations and the separate Zean pilot have no independent credit.
 Classification completeness is relative to this inventory. A denominator
 for all semantic obligations remains unknown.
+
+The summary field `cross_language_references` lists audited theorems whose
+types reference extracted definitions from multiple languages. Inspect the
+theorem for the exact relationship. A table comparison, an expression-order
+proof and numerical parity on hardware answer different questions.

@@ -24,3 +24,11 @@ reject 'duplicate proof span'
 mv copy proofs/links.tsv
 : > proofs/audit.log
 reject 'missing theorem'
+# A theorem with sites from two source languages must name both files.
+mkdir -p src/metal
+echo 'x * y' >src/metal/demo.metal
+printf 'src/metal/demo.metal\t0\t5\tBinaryOperator\t*\n' >>nodes.tsv
+printf 'demo.metal\t0\t5\tscale\n' >>proofs/links.tsv
+printf 'QUICKLEAN_LINK QuicksilverProofs.Guards.pair paired\nQUICKLEAN_LINK QuicksilverProofs.MathOrder.scale paired\n' >proofs/audit.log
+ruby "$report" . > result
+jq -e '.linked == 2 and (.cross_language_references.paired | keys) == ["src/metal/demo.metal", "src/mlx_compat/mlx.zig"]' result

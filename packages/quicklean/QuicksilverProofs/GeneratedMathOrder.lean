@@ -11,6 +11,7 @@ structure Arithmetic (α : Type) where
 variable {α : Type}
 def threads (w : Nat) := if w ≤ 6656 then (w + 255) / 256 * 32 else 1024
 def hostRotations : List Nat := [13, 15, 26, 6, 17, 29, 16, 24]
+def zigRmsScale (op : Arithmetic α) (w x inv : α) := (op.mul w (op.T (op.mul x inv)))
 def metalRotations : List Nat := [13, 15, 26, 6, 17, 29, 16, 24]
 def affineWeight (op : Arithmetic α) (q s_row b_row : α) := (op.add (op.mul q s_row) b_row)
 def qmmStep (op : Arithmetic α) (acc x_row wv : α) := (op.add (op.mul x_row wv) acc)
@@ -34,11 +35,12 @@ def decodeValue (op : Arithmetic α) (decoded val : α) := (op.mul decoded val)
 def quantStep (op : Arithmetic α) (acc x w : α) := (op.add acc (op.mul x w))
 def rmsInv (op : Arithmetic α) (total width eps : α) := (op.rsqrt (op.add (op.div total width) eps))
 def rmsScale (op : Arithmetic α) (w x_row inv_rms : α) := (op.mul w (op.T (op.mul x_row inv_rms)))
+def rmsVectorScale (op : Arithmetic α) (wv cached_x inv_rms : α) := (op.mul wv (op.T (op.mul cached_x inv_rms)))
 def gemvStep (op : Arithmetic α) (acc w_row x_row : α) := (op.add acc (op.mul w_row x_row))
 def gemvDistances : List Nat := [16, 8, 4, 2, 1]
 def rotateLeft (op : Arithmetic α) (x0a x0b c0 s0 : α) := (op.T (op.sub (op.mul x0a c0) (op.mul x0b s0)))
 def rotateRight (op : Arithmetic α) (x0a x0b c0 s0 : α) := (op.T (op.add (op.mul x0a s0) (op.mul x0b c0)))
 def softExp (op : Arithmetic α) (ld maxval : α) := (op.ex (op.sub ld maxval))
 def softScale (op : Arithmetic α) (ld normalizer : α) := (op.T (op.mul ld normalizer))
--- Audited source spans SHA-256 05e97b3ad6ff90817f53779c60d66643c3726d5713d4af5d1967704e48c5fa8c
+-- Audited source spans SHA-256 4df28dec33c13720c795363d0ba3e8fb75956d93c2f7f428fb4d911b58c01236
 end QuicksilverProofs.MathOrder
