@@ -9,11 +9,29 @@ extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
 
 pub fn acquire(dir: [:0]const u8) !c_int {
+    return acquireExclusive(dir);
+}
+
+pub fn acquireExclusive(dir: [:0]const u8) !c_int {
+    return acquireMode(dir, 2);
+}
+
+/// Hold the project reader lock across path lookup and use. For a longer
+/// lease acquire the store directory while still holding the project lock.
+pub fn acquireShared(dir: [:0]const u8) !c_int {
+    return acquireMode(dir, 1);
+}
+
+pub fn release(fd: c_int) void {
+    _ = std.c.close(fd);
+}
+
+fn acquireMode(dir: [:0]const u8, mode: c_int) !c_int {
     const fd = try std.posix.openatZ(std.posix.AT.FDCWD, dir.ptr, .{
         .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true,
     }, 0);
     errdefer _ = std.c.close(fd);
-    if (flock(fd, 2 | 4) != 0) return error.InstallBusy;
+    if (flock(fd, mode | 4) != 0) return error.InstallBusy;
     return fd;
 }
 

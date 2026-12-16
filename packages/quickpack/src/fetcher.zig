@@ -1861,23 +1861,38 @@ pub fn recover(a: Allocator, io: std.Io) !void {
     }
 }
 
+fn checkpoint(comptime point: []const u8) !void {
+    const root = @import("root");
+    if (@hasDecl(root, "inject")) try root.inject(point);
+}
+
+fn publishLock() !void {
+    try checkpoint("enospc:publish");
+    try activation.move(pending, manifest.LOCK_FILE);
+}
+
 fn publish(io: std.Io, stage: [:0]const u8, lock: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     if (lock.len > 4 * 1024 * 1024) return error.LockTooLarge;
     const draft = history ++ "/draft";
     cwd.deleteFile(io, draft) catch |err| if (err != error.FileNotFound) return err;
     defer cwd.deleteFile(io, draft) catch {};
+    try checkpoint("enospc:draft");
     try cwd.writeFile(io, .{ .sub_path = draft, .data = lock });
+    try checkpoint("crash:draft");
     try activation.move(draft, pending);
+    try checkpoint("crash:pending");
     activation.exchange(stage, live) catch |err| {
         cwd.deleteFile(io, pending) catch {};
         return err;
     };
-    activation.move(pending, manifest.LOCK_FILE) catch |err| {
+    try checkpoint("crash:exchanged");
+    publishLock() catch |err| {
         activation.exchange(stage, live) catch return error.RecoveryRequired;
         cwd.deleteFile(io, pending) catch {};
         return err;
     };
+    try checkpoint("crash:published");
 }
 
 fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile) !void {
@@ -1912,6 +1927,7 @@ pub fn installTransactional(
     try cwd.createDirPath(io, live);
     if (lstatFileTypeZ(history) != std.c.S.IFDIR or lstatFileTypeZ(live) != std.c.S.IFDIR) return error.PathEscape;
     try recover(a, io);
+    try checkpoint("crash:locked");
     // The CLI reads pins before entering the project writer lock. Reject
     // stale plans if another installer finished in that interval.
     const old = readSmall(a, io, manifest.LOCK_FILE) catch |err| switch (err) {
@@ -1922,6 +1938,7 @@ pub fn installTransactional(
         const disk = try manifest.Lockfile.parseFromYaml(a, bytes);
         if (!std.mem.eql(u8, try disk.serialize(a), try lf.serialize(a))) return error.InstallConflict;
     } else if (lf.entries.items.len != 0) return error.InstallConflict;
+    try checkpoint("enospc:stage");
     const slot = try activation.temporary(a, history);
     const stage = try childPath(a, slot, "store");
     var retain = false;
@@ -1986,6 +2003,7 @@ pub fn installTransactional(
         const hash = try sha256Path(allocator, live);
         try cwd.writeFile(io, .{ .sub_path = try childPath(a, slot, "digest"), .data = &hash });
     }
+    try checkpoint("crash:staged");
     if (options.expected_fingerprint != null) {
         // Frozen CI only publishes the verified store. Preserve the existing
         // lock bytes, metadata and inode, even for a cold installation.

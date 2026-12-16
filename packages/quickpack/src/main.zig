@@ -73,6 +73,7 @@ const USAGE =
     \\  qpk runtime <install|use|update|list|which|rollback> [ver] [--repo <url>] [--allow-builds]
     \\                                           Manage Quicksilver runtime versions (like nvm/volta)
     \\  qpk rollback                             Restore the previous project installation offline
+    \\  qpk gc [--dry-run]                       Collect unreachable unpinned history
     \\  qpk clean                                Remove .quickpack/ local store
     \\  qpk <script> [-- args...]                Shorthand for `qpk run <script>`
     \\
@@ -1527,6 +1528,13 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "add")) {
         try cmdAdd(gpa, io, init.environ_map, rest);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "gc")) {
+        const dry = rest.len == 1 and std.mem.eql(u8, rest[0], "--dry-run");
+        if (!dry and rest.len != 0) return error.InvalidArgs;
+        const report = try @import("gc.zig").collect(gpa, io, dry);
+        std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
         return;
     }
     if (std.mem.eql(u8, cmd, "rollback")) {
