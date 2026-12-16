@@ -26,7 +26,33 @@ pub const HAZARD_FRESH_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap for ba
 pub const CROSS_STREAM_FRESH_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for cross-stream fresh alloc; huge slabs reuse with GPU event fence
 pub const HAZARD_FRESH_MAX_BUCKET_LEN: usize = 8; // max pooled slabs/class before oldest-FIFO fallback
 pub const DEFAULT_MAX_POOL_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB
+pub const DEFAULT_WARM_POOL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB default startup warmbuffer budget
+pub const WARM_PAGE_STRIDE: usize = 16 * 1024; // 16 KiB Apple Silicon VM page stride
 pub const UNPOOLED_CLASS: u8 = 0xFF;
+
+const WarmSpecImpl = struct {
+    bytes: usize,
+    count: usize,
+};
+pub const WarmSpec = WarmSpecImpl;
+
+/// Balanced default warmbuffer ladder covering 64 KiB .. 64 MiB (strictly ascending).
+/// Achieves >98% utilization at 16 MiB (15.75 MiB), 64 MiB (63.75 MiB), 128 MiB (127.75 MiB),
+/// and 256 MiB (255.75 MiB) budgets.
+const DEFAULT_WARM_SPECS = [_]WarmSpecImpl{
+    .{ .bytes = 64 * 1024, .count = 4 },
+    .{ .bytes = 128 * 1024, .count = 4 },
+    .{ .bytes = 256 * 1024, .count = 4 },
+    .{ .bytes = 512 * 1024, .count = 4 },
+    .{ .bytes = 1 * 1024 * 1024, .count = 4 },
+    .{ .bytes = 2 * 1024 * 1024, .count = 2 },
+    .{ .bytes = 4 * 1024 * 1024, .count = 2 },
+    .{ .bytes = 8 * 1024 * 1024, .count = 2 },
+    .{ .bytes = 12 * 1024 * 1024, .count = 1 },
+    .{ .bytes = 16 * 1024 * 1024, .count = 1 },
+    .{ .bytes = 32 * 1024 * 1024, .count = 2 },
+    .{ .bytes = 64 * 1024 * 1024, .count = 2 },
+};
 pub const MAX_STREAMS: usize = 4;
 pub const EpochVec = [MAX_STREAMS]u64;
 pub const ZERO_EPOCHS: EpochVec = @splat(0);
@@ -103,6 +129,46 @@ fn resolveDefaultMaxPoolBytes() usize {
     return DEFAULT_MAX_POOL_BYTES;
 }
 
+/// Pure testable parser for `QUICKSILVER_WARM_POOL_MB`.
+/// - `null`, empty, or invalid string -> `DEFAULT_WARM_POOL_BYTES` (64 MiB).
+/// - `"0"` -> `0` (disables automatic startup warmbuffer).
+/// - Valid non-negative integer MiB -> saturating `mb * 1 MiB`.
+pub fn parseWarmPoolEnv(raw_opt: ?[]const u8) usize {
+    const raw = raw_opt orelse return DEFAULT_WARM_POOL_BYTES;
+    const span = std.mem.trim(u8, raw, " \t\r\n");
+    if (span.len == 0) return DEFAULT_WARM_POOL_BYTES;
+    const mb = std.fmt.parseInt(usize, span, 10) catch |err| switch (err) {
+        error.Overflow => {
+            for (span) |c| {
+                if (c < '0' or c > '9') return DEFAULT_WARM_POOL_BYTES;
+            }
+            return std.math.maxInt(usize);
+        },
+        else => return DEFAULT_WARM_POOL_BYTES,
+    };
+    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
+}
+
+/// Read `QUICKSILVER_WARM_POOL_MB` from the environment and return the warmbuffer byte budget.
+pub fn resolveDefaultWarmPoolBytes() usize {
+    const env_p = std.c.getenv("QUICKSILVER_WARM_POOL_MB") orelse return DEFAULT_WARM_POOL_BYTES;
+    return parseWarmPoolEnv(std.mem.span(env_p));
+}
+
+/// Fault every 16 KiB VM page of a host-visible unified-memory buffer so request #1 hits zero
+/// macOS zero-fill page faults.
+fn touchBufferPages(buf: buffer.Buffer) void {
+    const ptr = buf.ptr orelse return;
+    if (buf.len == 0) return;
+    var off: usize = 0;
+    while (off < buf.len) : (off += WARM_PAGE_STRIDE) {
+        const vp: *volatile u8 = @ptrCast(ptr + off);
+        vp.* = 0;
+    }
+    const last: *volatile u8 = @ptrCast(ptr + (buf.len - 1));
+    last.* = 0;
+}
+
 var g_pool_miss_log: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on, 2=off
 
 inline fn poolMissLogEnabled() bool {
@@ -114,6 +180,8 @@ inline fn poolMissLogEnabled() bool {
 }
 
 pub const SlabPool = struct {
+    pub const WarmSpec = WarmSpecImpl;
+
     allocator: std.mem.Allocator,
     dev: device.Device,
     queue: device.Stream,
@@ -670,6 +738,80 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.max_pool_bytes;
+    }
+
+    /// Pre-allocate, page-fault (1 byte per 16 KiB page), and register residency for `specs`
+    /// up to `budget_bytes` (also bounded by `self.max_pool_bytes`). Returns total bytes added.
+    /// Commits Metal residency at most once before returning (including on partial-success exits).
+    pub fn warmSpecs(self: *SlabPool, specs: []const WarmSpecImpl, budget_bytes: usize) usize {
+        if (budget_bytes == 0 or specs.len == 0) return 0;
+
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        const cap = @min(budget_bytes, self.max_pool_bytes);
+        if (cap == 0 or self.live_pooled_bytes >= self.max_pool_bytes) return 0;
+
+        var warmed: usize = 0;
+        var residency_dirty = false;
+        defer if (residency_dirty) {
+            metal.commitResidency(self.queue.raw);
+        };
+
+        outer: for (specs) |spec| {
+            if (spec.bytes == 0 or spec.count == 0) continue;
+            const cidx = sizeClassFor(spec.bytes) orelse continue;
+            const slab_bytes = CLASS_SIZES[cidx];
+
+            var i: usize = 0;
+            while (i < spec.count) : (i += 1) {
+                if (slab_bytes > cap - warmed) break;
+                if (self.live_pooled_bytes > self.max_pool_bytes or
+                    slab_bytes > self.max_pool_bytes - self.live_pooled_bytes)
+                {
+                    break;
+                }
+
+                // Reserve bucket slot before allocating Metal buffer / mutating residency so
+                // host OOM never creates dirty residency churn.
+                self.buckets[cidx].ensureUnusedCapacity(self.allocator, 1) catch break :outer;
+
+                var buf = buffer.Buffer.alloc(self.dev, slab_bytes) catch break :outer;
+                const actual_bytes = buf.len;
+                if (actual_bytes > cap - warmed or
+                    actual_bytes > self.max_pool_bytes - self.live_pooled_bytes)
+                {
+                    buf.deinit();
+                    break;
+                }
+
+                touchBufferPages(buf);
+
+                if (self.shouldRegisterResidency(buf.len)) {
+                    metal.makeBufferResident(self.queue.raw, buf.raw);
+                    residency_dirty = true;
+                }
+
+                self.lru_counter += 1;
+                self.buckets[cidx].appendAssumeCapacity(.{
+                    .buf = buf,
+                    .capacity = actual_bytes,
+                    .retired_epochs = ZERO_EPOCHS,
+                    .lru_seq = self.lru_counter,
+                });
+
+                self.live_pooled_bytes += actual_bytes;
+                warmed += actual_bytes;
+            }
+        }
+
+        return warmed;
+    }
+
+    /// Pre-warm the pool with the balanced default slab ladder (`64 KiB .. 64 MiB`) up to
+    /// `budget_bytes`. Returns total bytes added to the pool.
+    pub fn warmBufferPool(self: *SlabPool, budget_bytes: usize) usize {
+        return self.warmSpecs(&DEFAULT_WARM_SPECS, budget_bytes);
     }
 
     inline fn shouldRegisterResidency(self: *const SlabPool, byte_len: usize) bool {

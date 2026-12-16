@@ -604,3 +604,38 @@ test "mlx_compat: parseBoolEnvDefaultTrue defaults ON and honors 0/false/off" {
     try std.testing.expect(!qs.mlx.parseBoolEnvDefaultTrue("false"));
     try std.testing.expect(!qs.mlx.parseBoolEnvDefaultTrue("\toff\r\n"));
 }
+
+test "pool: parseWarmPoolEnv handles null, zero, valid MB, whitespace, invalid, and overflow" {
+    const def = qs.pool.DEFAULT_WARM_POOL_BYTES;
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), def);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), qs.pool.WARM_PAGE_STRIDE);
+    try std.testing.expectEqual(qs.pool.WarmSpec, qs.SlabPool.WarmSpec);
+    try std.testing.expectEqual(qs.pool.WarmSpec, qs.WarmSpec);
+
+    // Default fallback on null or blank
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv(null));
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv(""));
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("   \t\r\n "));
+
+    // Explicit disable via "0"
+    try std.testing.expectEqual(@as(usize, 0), qs.pool.parseWarmPoolEnv("0"));
+    try std.testing.expectEqual(@as(usize, 0), qs.pool.parseWarmPoolEnv("  0\t\n"));
+
+    // Valid MiB values (with and without surrounding whitespace)
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), qs.pool.parseWarmPoolEnv("1"));
+    try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), qs.pool.parseWarmPoolEnv("128"));
+    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), qs.pool.parseWarmPoolEnv(" \t256\r\n "));
+
+    // Invalid strings fall back to default 64 MiB
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("-1"));
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("-64"));
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("abc"));
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("128mb"));
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("12.5"));
+    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("999999999999999999999999999999abc"));
+
+    // Saturating overflow on MiB multiply and > maxInt(usize) digit strings
+    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("17592186044416"));
+    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("18446744073709551615"));
+    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("999999999999999999999999999999"));
+}

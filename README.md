@@ -14,8 +14,24 @@ See [NEON’s Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, exec
   - **High-Level Ops**: 36 tensor ops (`src/ops.zig`) plus 8 fused LLM primitives (`src/ext/llm.zig`: `rmsNormResidual`, `fusedGateUp`, `ropePagedKvAppend`, `pagedGqaAttention`, `moeRouteTopK`, `greedyArgmax`, `gdnStep`, `quantLinear`).
   - **MLX-Compatible ABI**:
     - `quicksilver.mlx` (`src/mlx_compat/mlx.zig`) provides MLX-style Zig calls with zero `libmlxc` linkage.
-    - `zig build lib -Dexport-mlx-abi=true` exports **33** `qs_*` symbols (`include/quicksilver.h` and `include/quicksilver_ext.h`) plus **257** `mlx_*` C ABI symbols in `libquicksilver`.
+    - `zig build lib -Dexport-mlx-abi=true` exports **34** `qs_*` symbols (`include/quicksilver.h` and `include/quicksilver_ext.h`) plus **257** `mlx_*` C ABI symbols in `libquicksilver`.
   - **Language Bindings**: Swift (`bindings/swift/`) and Python (`bindings/python/`).
+
+## SlabPool Warmbuffer
+
+Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocator that pre-allocates size-class slabs, touches every 16 KiB unified-memory VM page (`WARM_PAGE_STRIDE`), and commits Metal `MTLResidencySet` entries in a single batch. This eliminates first-request `newBufferWithLength`, residency ioctl, and macOS VM zero-fill page-fault stalls for any model or caller without per-plugin `mlx_zeros` workarounds.
+
+- **Environment Variable**:
+  - `QUICKSILVER_WARM_POOL_MB`: Startup warmbuffer budget in MiB for `quicksilver.mlx` (default: `64` MiB across a balanced `64 KiB .. 64 MiB` ladder; `0` disables automatic startup prewarm).
+- **Zig API**:
+  - `qs.SlabPool.warmBufferPool(budget_bytes)` / `qs.SlabPool.warmSpecs(specs, budget_bytes)` using `qs.SlabPool.WarmSpec` (`{ .bytes, .count }`).
+  - `qs.mlx.prewarmPool(budget_bytes)` / `qs.mlx.prewarmPoolSpecs(specs, budget_bytes)`.
+- **C ABI** (`include/quicksilver_ext.h`):
+  - `size_t qs_mlx_prewarm_pool(size_t budget_bytes);` — lazily initializes the runtime if needed and returns total bytes warmed (`0` on error or when `budget_bytes == 0`).
+- **Tuning Guidance**:
+  - Keep the default `64` MiB for low idle memory footprint and fast cold-start decode.
+  - Set `QUICKSILVER_WARM_POOL_MB=128`–`512` (or call `qs_mlx_prewarm_pool` / `prewarmPoolSpecs`) for long-context prefill servers to pre-warm `32 MiB` / `64 MiB` slabs.
+  - Set `QUICKSILVER_WARM_POOL_MB=0` for short-lived CLI tools or memory-constrained tests where startup allocation should be skipped.
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
@@ -55,7 +71,7 @@ Run builds and GPU tests on the target GPU host:
 zig build test                                   # Headless CPU tests across all packages
 zig build backends -Doptimize=ReleaseFast        # Build quickmetal, quickcuda, quickrdna4, quickhip
 zig build lib -Doptimize=ReleaseFast \
-    -Dexport-mlx-abi=true                        # Build libquicksilver (33 qs_* + 257 mlx_* C symbols)
+    -Dexport-mlx-abi=true                        # Build libquicksilver (34 qs_* + 257 mlx_* C symbols)
 zig build qpk -Doptimize=ReleaseFast             # Build Quickpack (qpk) CLI
 zig build qquant -Doptimize=ReleaseFast          # Build Quickquant (qquant) CLI
 zig build quickdevice -Doptimize=ReleaseFast     # Build Quickdevice CLI
