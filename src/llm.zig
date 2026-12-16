@@ -21,7 +21,11 @@ pub fn firstUnsupported(backend: qs.BackendKind, order: qs.MathOrder, required: 
                 .gather, .rms_norm, .cast => r.dtype == .bfloat16 or r.dtype == .float32,
                 else => r.dtype == .bfloat16,
             },
-            .cuda => r.op == .rms_norm and r.dtype == .float32 and order == .fast_lossless,
+            .cuda => order == .fast_lossless and switch (r.op) {
+                .rms_norm => r.dtype == .float32 or r.dtype == .bfloat16,
+                .gated => r.dtype == .bfloat16,
+                else => false,
+            },
             else => false,
         };
         if (!supported) return i;
