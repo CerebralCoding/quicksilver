@@ -79,8 +79,12 @@ jobs:
           cd "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           export QPK_ARCHIVE="$GITHUB_WORKSPACE/zig-out/packages/qpk-$QPK_VERSION-${{ matrix.target }}.tar.gz"
           tar -xzf "$QPK_ARCHIVE"
-          QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice" bash "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
+          export QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice"
+          bash "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
           cd "$GITHUB_WORKSPACE"
+          mkdir -p zig-out/bin
+          cp "$QPK" zig-out/bin/qpk
+          bash scripts/test-qpk-projects.sh
           python3 scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

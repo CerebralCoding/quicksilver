@@ -31,6 +31,26 @@ YAML
     reject "$qpk" install --frozen
     "$qpk" install
     cp quickpack.lock original
+    "$qpk" tree > tree
+    grep -Fq '[local snapshot]' tree
+    if [ "$(id -u)" != 0 ]; then
+        chmod 000 quickpack.lock
+        for mode in install update; do
+            reject "$qpk" "$mode"
+            grep -q 'cannot read quickpack.lock' log
+        done
+        reject "$qpk" install --frozen
+        grep -q 'cannot read quickpack.lock' log
+        chmod 600 quickpack.lock
+        cmp original quickpack.lock
+    fi
+    mv quickpack.lock saved
+    mkdir quickpack.lock
+    reject "$qpk" install
+    test -d quickpack.lock
+    rmdir quickpack.lock
+    mv saved quickpack.lock
+    cmp original quickpack.lock
     "$qpk" install --offline --frozen
     reject "$qpk" install --frozen --allow-builds
     reject "$qpk" update --offline

@@ -2,7 +2,7 @@
 
 Run `qpk install` in the project. Quickpack keeps a flat store per package kind under `.quickpack/`. Commit the resulting `quickpack.lock`. Keep the store local.
 
-- `qpk tree` prints one line per locked edge. A shared package appears once per requester, with the same local path.
+- `qpk tree` prints one line per locked edge. A shared package appears once per requester, with the same local path. The `[local snapshot]` label means the upstream path is mutable and the installed copy reflects its contents at installation time.
 - `qpk why shared` traces all requesters back to the project. Each node expands once, including cycles.
 - `qpk path shared --from a` prints the installation selected for package a. With one installation, `qpk path shared` suffices. Use an exact parent slot from the tree when the parent itself has multiple versions.
 
