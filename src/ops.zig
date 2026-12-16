@@ -396,13 +396,24 @@ pub fn rmsNorm(
         .float32 => if (use_mlx) "qs_rms_norm_mlx_f32" else "qs_rms_norm_f32",
         else => return Error.InvalidDType,
     };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const cuda = dev.vt.kind == .cuda;
+    const cuda_threads = if (cuda) blk: {
+        if (use_mlx or x.dtype != .float32 or !x.isRowContiguous() or !out.isRowContiguous()) return Error.UnsupportedOperation;
+        if (weight) |w| if (!w.isRowContiguous()) return Error.UnsupportedOperation;
+        const formula = if (std.c.getenv("QPK_SETTING_CUDA_RMS_THREADS")) |p| std.mem.span(p) else null;
+        break :blk try @import("cuda/tuning.zig").threads(dev.info.name(), H, formula);
+    } else 0;
+    const pso = if (cuda) try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fn_name,
+        .cuda_source = @embedFile("cuda/rmsnorm.cu"),
+        .math_mode = .precise,
+    }) else try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weight orelse x, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsRmsNormParams, &params, 3);
-    const tg_x: u32 = if (use_mlx) blk: {
+    const tg_x: u32 = if (cuda) cuda_threads else if (use_mlx) blk: {
         const needed = ceilDiv(H, 4);
         const simd_rounded = ceilDiv(needed, 32) * 32;
         break :blk @min(@max(simd_rounded, 32), 1024);
