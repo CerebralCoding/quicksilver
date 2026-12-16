@@ -482,7 +482,13 @@ pub fn bf16GemmMlxNax(
         .thin => {
             const sn: u32 = if (M < 2048) 1 else 2;
             const ks: u32 = 4 / sn;
-            const fn_name: [:0]const u8 = if (sn == 1)
+            const aligned_nk = (M >= 32) and ((N % (32 * sn)) == 0) and ((K % (64 * ks)) == 0);
+            const fn_name: [:0]const u8 = if (aligned_nk)
+                (if (sn == 1)
+                    (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16" else "qs_mlx_gemm_thin_nax_nn_sn1_ank_bf16")
+                else
+                    (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16"))
+            else if (sn == 1)
                 (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn1_bf16" else "qs_mlx_gemm_thin_nax_nn_sn1_bf16")
             else
                 (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_bf16");
