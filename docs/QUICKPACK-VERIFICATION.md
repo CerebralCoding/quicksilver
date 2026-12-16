@@ -1,0 +1,28 @@
+# Quickpack Q1 and Q3 verification
+
+[Quickpack epic](QUICKPACK-EPIC.md) · [Lean model](../packages/quicklean/QuicksilverProofs/Quickpack.lean) · [Mutation gate](../packages/quicklean/qpk-mutations.py)
+
+## Run on the verification host
+
+From the repository root with Python 3 and the pinned Lean toolchain available through Lake, run the targeted checks first.
+
+```sh
+cd packages/quicklean
+lake env lean QuicksilverProofs/Quickpack.lean
+python3 qpk-mutations.py "$(command -v lake)"
+```
+
+At the integration gate run `bash check.sh --lean-only` from the same directory. This imports the module, requires six named theorems in Audit.lean, checks transitive axioms and runs the mutations. The default extraction pipeline also uses verify.sh. Expect a clean baseline and eight targeted rejections. A missing mutation site, unexpected success, or first error outside the intended theorem fails the gate.
+
+## What the proofs cover
+
+| Contract | Property | Runtime validation still required |
+|---|---|---|
+| Q1 offline_exact | Acceptance requires exact schema, target and graph equality and every pinned input in cache. | Compare canonical lock bytes, reject malformed locks, isolate networking and remove a transitive object. |
+| Q3 patch_revokes | Changing the ordered patch list invalidates an old script approval. | Change a patch or adapter after approval and verify no script executes. |
+| Q3 interrupted | Incomplete or non-durable publication preserves all roots. | Interrupt each staging step and inject disk exhaustion. |
+| Q3 switched | A switch installs the candidate, advances the epoch, retains the previous root and requires every supplied check to pass. | Inject corrupt content, escaping archive paths and denied licenses for direct and transitive inputs. Roll back offline. |
+| Q3 stale_after_rollback | A competing writer using the prior epoch cannot publish after activation or rollback. | Race two writers with a reader and replay an old transaction after rollback. |
+| Q3 protected_survive | A stable sweep retains exactly existing active, backup, pinned and leased IDs. | Hold leases across concurrent cleanup and verify retained content remains readable. |
+
+These are executable protocol models. The resolver must supply a canonical closed graph and complete checks for every dependency. Identifiers abstract digests and generation IDs. Cache membership assumes verified content. Atomic root replacement, durable storage, non-wrapping epochs and a consistent GC snapshot are assumptions. The model does not establish correspondence to Zig, script execution timing, filesystem persistence or reader isolation. Mutation checks weaken the Lean definitions in temporary copies only.

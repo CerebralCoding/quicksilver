@@ -1,0 +1,43 @@
+"""Require each weakened policy to fail in its named theorem, after a green baseline."""
+from pathlib import Path
+import subprocess
+import re
+import tempfile
+import sys
+
+source = (Path(__file__).parent / "QuicksilverProofs/Quickpack.lean").read_text()
+cases = [
+    ("offline_exact", "decide (disk = some wanted)", "true"),
+    ("offline_exact", "decide (entry.1 ∈ cache)", "true"),
+    ("patch_revokes", "decide (c.approval = some c.pin)", "true"),
+    ("interrupted", "a.durable = true", "True"),
+    ("switched", "a.candidate, r.active", "a.candidate, a.candidate"),
+    ("stale_after_rollback", "⟨r.epoch + 1, r.backup", "⟨0, r.backup"),
+    ("protected_survive", "r.active :: r.backup ::", "r.active ::"),
+    ("protected_survive", "(pins ++ leases)", "pins"),
+]
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "Mutant.lean"
+
+    def check(code):
+        path.write_text(code)
+        return subprocess.run([sys.argv[1], "env", "lean", str(path)],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    baseline = check(source)
+    if baseline.returncode:
+        sys.exit(baseline.stdout)
+    for theorem, old, new in cases:
+        if old not in source:
+            sys.exit(f"Missing mutation site: {old}")
+        mutated = source.replace(old, new, 1)
+        lines = mutated.splitlines()
+        start = next(i for i, s in enumerate(lines, 1) if s.startswith("theorem " + theorem + " "))
+        end = next(i for i, s in enumerate(lines, 1)
+                   if i > start and s.startswith(("theorem ", "structure ", "end ", "def ")))
+        result = check(mutated)
+        err = re.search(r"Mutant\.lean:(\d+):\d+: error", result.stdout)
+        if result.returncode != 1 or not err or not start <= int(err[1]) < end:
+            sys.exit(f"Expected rejection by {theorem} for {old}\n{result.stdout}")
+        print(f"Rejected by {theorem}: {old} -> {new}")

@@ -81,6 +81,8 @@ if bad:
 print(f"AUDIT PASSED: 0 sorry, 0 admit, 0 custom axiom across {len(files)} Lean modules.")
 PY
 
+python3 qpk-mutations.py "$LAKE_BIN"
+
 MLX_ROOT="${1:-${MLX_SRC:-}}"
 if [ -n "$MLX_ROOT" ]; then
   echo "==> [quicklean] Verifying 28 Stock MLX 0.33.0 SHA-256 pins against $MLX_ROOT"
