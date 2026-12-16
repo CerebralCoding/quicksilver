@@ -762,6 +762,15 @@ pub fn bf16GemmNt(
         try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 4), 1 }, .{ 128, 1, 1 });
         return;
     }
+    // Under MathOrder.fast_lossless on NAX Metal GPUs, use the Wave 13-22 NAX BF16 GEMM
+    // (compiled `.fast`) for compute-bound M >= 16 zero-scratch shapes, preserving M=1..15
+    // row invariance, split-K zero-scratch fallback, non-NAX Metal tiled/bm8, and CUDA.
+    if (dev.vt.kind == .metal and dev.info.supportsNax() and M >= 16 and N > 1 and
+        mlx_nax_gemm.splitKScratchElemsFor(M, N, K, true) == 0 and
+        x.isRowContiguous() and w_nk.isRowContiguous() and y.isRowContiguous())
+    {
+        return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_nk, y, null, true);
+    }
     // Auto-dispatch Metal 4.0 NAX tiled matmul2d (64x64) for compute-bound M >= 16 on Apple9+/M5.
     if (!types.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32) {
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |nax_pso| {
@@ -874,6 +883,12 @@ pub fn bf16GemmNn(
         try enc.setValue(QsGemmParams, &params, 3);
         try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 256, 1, 1 });
         return;
+    }
+    if (dev.vt.kind == .metal and dev.info.supportsNax() and M >= 16 and N > 1 and
+        mlx_nax_gemm.splitKScratchElemsFor(M, N, K, false) == 0 and
+        x.isRowContiguous() and w_kn.isRowContiguous() and y.isRowContiguous())
+    {
+        return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_kn, y, null, false);
     }
     // Auto-dispatch Metal 4.0 NAX tiled NN matmul2d (BM=64, BN=64, BK=32) for compute-bound M >= 16, K >= 32
     // (e.g. Qwen4 GDN `in_proj_ab` [S, 2048] @ [2048, 64] directly on NAX without transposing!).
@@ -1016,6 +1031,14 @@ pub fn q4G64GemmWithScratch(
     if (types.isMlxMathOrder()) {
         return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
     }
+    // Under MathOrder.fast_lossless on NAX Metal GPUs, dispatch Wave 13-22 INT8 NAX QMM (`BM=128/64`,
+    // `qmv_nax`, compiled `.fast`) for real LLM/DFlash2 shapes whenever scratch is provided or unneeded,
+    // preserving M=1..12 small-shape row invariance, zero-scratch `ops.q4G64Gemm`, non-NAX Metal, and CUDA.
+    if (dev.vt.kind == .metal and dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
+        (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset) == 0))
+    {
+        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
+    }
     // Auto-dispatch Metal 4.0 NAX tiled Q4-G64 GEMM (BM=64, BN=64, BK=64) for M >= 16 on M5/Apple9+
     // for 16x..64x weight reuse and hardware NAX matmul2d throughput (preserves M=1..15 0-ULP row invariance).
     if (!types.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64) {
@@ -1143,6 +1166,11 @@ pub fn q2G64GemmWithScratch(
     }
 
     if (types.isMlxMathOrder()) {
+        return mlx_nax_qmm.q2G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
+    }
+    if (dev.vt.kind == .metal and dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
+        (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(dev, M, N, K, 2, x.byte_offset, w_q.byte_offset, scales.byte_offset) == 0))
+    {
         return mlx_nax_qmm.q2G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
     }
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };

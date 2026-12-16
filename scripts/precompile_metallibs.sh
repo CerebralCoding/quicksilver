@@ -181,7 +181,7 @@ for src in "$@"; do
             ;;
         qs_mlx_nax_qmm.metal|qs_mlx_nax_sdpa.metal|qs_mlx_nax_gemm_thin.metal)
             std_kind="4.0"
-            modes="precise"
+            modes="fast precise"
             ;;
         *)
             std_kind="3.2"
