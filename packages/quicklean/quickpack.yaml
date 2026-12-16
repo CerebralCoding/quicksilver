@@ -17,3 +17,12 @@ scripts:
   test-plugins: ruby plugins/test.rb
   coverage: bash coverage/run.sh
   verify-receipt: ruby plugins/verify-receipt.rb
+libs:
+  ziglean:
+    source: github
+    repo: davidtai/ziglean
+    rev: 7ab1413edc2629fb79a0c0499b3bc5605eb241c5
+  metalean:
+    source: github
+    repo: davidtai/metalean
+    rev: fde8ce26f807b79c2ef2abdf13710e46c8a7fc47

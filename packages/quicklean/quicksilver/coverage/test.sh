@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/../dependencies.sh"
 report=$(cd "$(dirname "$0")" && pwd)/report.rb
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
