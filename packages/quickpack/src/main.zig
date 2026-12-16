@@ -21,6 +21,10 @@ const USAGE =
     \\qpk (Quickpack) — Package manager, script runner & runtime updater for Quicksilver
     \\
     \\Usage:
+    \\  qpk patch edit <dep> <file>              Copy installed file into patches/<dep>/ for editing
+    \\  qpk patch add <dep> <diff>               Register a project-relative unified diff
+    \\  qpk patch list <dep>                     Show patches in application order
+    \\  qpk patch remove <dep> <path>            Unregister patch, keep file. Reinstall to apply changes
     \\  qpk init [name]                          Create quickpack.yaml + .quickpack/
     \\  qpk add <spec> [--name <n>] [--kind <k>] [--subdir <p>] [--version <range>] [--sha256 <hex>] [--build <cmd>] [--endpoint <ep>] [--no-install]
     \\                                           Add backend/weight/kernel/model/lib/asset & install
@@ -1437,6 +1441,15 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "add")) {
         try cmdAdd(gpa, io, init.environ_map, rest);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "patch")) {
+        var project = try readManifest(gpa, io);
+        defer project.deinit();
+        if (try @import("patch_command.zig").run(gpa, io, &project, rest)) {
+            try writeManifest(gpa, io, &project);
+            std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{rest[1]});
+        }
         return;
     }
     if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "rm")) {

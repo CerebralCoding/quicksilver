@@ -76,7 +76,7 @@ pub fn isSafePatchTargetRel(rel: []const u8) bool {
 
 /// Verifies every existing component along `<pkg_dir>/<rel_path>` has no symlinks and stays strictly
 /// inside `realpath(pkg_dir)`.
-fn validateTargetContained(allocator: Allocator, pkg_dir: []const u8, rel_path: []const u8) PatchError!void {
+pub fn validateTargetContained(allocator: Allocator, pkg_dir: []const u8, rel_path: []const u8) PatchError!void {
     if (!isSafePatchTargetRel(rel_path)) return PatchError.PatchTargetEscape;
 
     const clean_root = std.mem.trimEnd(u8, pkg_dir, "/");

@@ -72,6 +72,7 @@ jobs:
         run: |
           zig build qpk -Doptimize=ReleaseFast
           ./zig-out/bin/qpk --version
+          bash scripts/test-qpk-patches.sh
           ./zig-out/bin/qpk skill print | head -n 5
           ./zig-out/bin/qpk scan src/
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)
