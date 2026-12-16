@@ -399,8 +399,13 @@ pub fn rmsNorm(
     };
     const cuda = dev.vt.kind == .cuda;
     const cuda_threads = if (cuda) blk: {
-        if (use_mlx or x.dtype != .float32 or !x.isRowContiguous() or !out.isRowContiguous()) return Error.UnsupportedOperation;
-        if (weight) |w| if (!w.isRowContiguous()) return Error.UnsupportedOperation;
+        comptime std.debug.assert(@sizeOf(QsRmsNormParams) == 16);
+        if (use_mlx) return Error.UnsupportedOperation;
+        // CUDA takes device pointers, never inline host bytes (even if pointer-sized).
+        for ([_]Tensor{ x, weight orelse x, out }) |t| {
+            if (t.mtl_buf == null or !t.isRowContiguous()) return Error.UnsupportedOperation;
+            if (t.byte_offset % t.dtype.byteSize() != 0) return Error.InvalidShape;
+        }
         const formula = if (std.c.getenv("QPK_SETTING_CUDA_RMS_THREADS")) |p| std.mem.span(p) else null;
         break :blk try @import("cuda/tuning.zig").threads(dev.info.name(), H, formula);
     } else 0;
