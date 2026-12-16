@@ -35,3 +35,4 @@ Dir.mktmpdir do |dir|
   run.call(true)
 end
 puts 'QuickLean plugin checks passed'
+require_relative 'receivers/test'

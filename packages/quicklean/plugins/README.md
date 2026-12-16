@@ -22,14 +22,14 @@ Each entry declares five fields.
 | Field | Meaning |
 |---|---|
 | name | Unique identifier |
-| role | `generator` or `verifier` |
+| role | `input-receiver`, `generator`, `verifier` or `result-receiver` |
 | command | Executable and argument array, run in the manifest directory |
 | inputs | Names of files produced by earlier steps |
 | outputs | Unique names of nonempty files this step must produce |
 
 Names use ASCII letters, digits, underscores, periods and hyphens and start
 with a letter or digit. Use one filename per artifact. Each generator must
-produce at least one artifact. Generators run before verifiers. Each verifier
+produce at least one artifact. Phases run in the order shown above. Each verifier
 must consume at least one artifact and the pipeline needs at least one verifier.
 Validation runs before launching commands.
 
@@ -56,3 +56,33 @@ changes. The example runs Lean directly. The default verifier additionally
 builds the package, audits theorem dependencies and checks upstream pins
 when MLX_SRC is provided. Coverage is optional and uses project-specific
 source links, outside this generic interface.
+
+## Receivers
+
+Both receiver roles are optional. See [the example](receivers/pipeline.json).
+From the package directory, run a trusted Lean source file through it with
+
+```sh
+ruby plugins/run.rb plugins/receivers/pipeline.json /path/containing/Source.lean new-results
+```
+
+An **input-receiver** reads from QL_SOURCE and supplies one or more named
+files through QL_OUTPUT. It takes no pipeline inputs. A verifier may check
+ready-made Lean files directly. Use a generator between the two to translate
+other input formats.
+
+A **result-receiver** gets QL_RECEIPT, the path to a JSON snapshot of the
+check results. Each receiver gets the same snapshot, even after a failed
+input, generator, verifier or earlier receiver. An invalid manifest runs no
+plugins. When a producer fails, its outputs are unavailable. Receivers must
+handle missing input files on failure. Use stderr for diagnostics. Report
+files are published to the destination only if every stage succeeds.
+
+The snapshot reports verification status before receiver execution. The
+final stdout receipt also includes each receiver's own status. A receiver
+failure fails the pipeline and cannot turn a failed check into a pass.
+
+`qpk run test-plugins` runs success and failure fixtures for both roles.
+Ruby's Coverage module combines executed line numbers across the runner
+processes and fails below 95% of executable lines in run.rb. This excludes
+the individual plugin scripts and does not measure branch coverage.
