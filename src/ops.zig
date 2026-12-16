@@ -15,6 +15,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
+pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
 pub const OPS_MSL = @embedFile("metal/qs_ops.metal");
 pub const NAX_OPS_MSL = @embedFile("metal/qs_nax_ops.metal");
 
@@ -403,9 +404,12 @@ pub fn rmsNorm(
         const formula = if (std.c.getenv("QPK_SETTING_CUDA_RMS_THREADS")) |p| std.mem.span(p) else null;
         break :blk try @import("cuda/tuning.zig").threads(dev.info.name(), H, formula);
     } else 0;
+    if (cuda and std.c.getenv("QS_TRACE_CUDA") != null) {
+        std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, H, cuda_threads });
+    }
     const pso = if (cuda) try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fn_name,
-        .cuda_source = @embedFile("cuda/rmsnorm.cu"),
+        .cuda_source = CUDA_RMS_NORM,
         .math_mode = .precise,
     }) else try getOpPso(dev, cache, fn_name);
     enc.setPipeline(pso);

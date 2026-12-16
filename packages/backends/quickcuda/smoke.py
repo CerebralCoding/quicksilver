@@ -40,7 +40,7 @@ def compile_ptx(lib, source):
         call(lib, "nvrtcGetPTXSize", program, ref(size))
         ptx = c.create_string_buffer(size.value)
         call(lib, "nvrtcGetPTX", program, c.cast(ptx, P))
-        if b".entry qs_rmsnorm_f32(" not in ptx.value:
+        if b".entry qs_rms_norm_f32(" not in ptx.value:
             raise RuntimeError("NVRTC output lacks the expected kernel entry")
         return ptx
     finally:
@@ -65,7 +65,9 @@ def check(driver, kernel, width):
             cleanup.callback(call, driver, "cuMemFree_v2", ptr)
             call(driver, "cuMemcpyHtoD_v2", ptr, c.cast(host, P), size)
             params.append(ptr)
-        params.extend([U(width), eps])
+        class Params(c.Structure):
+            _fields_ = [("rows", U), ("width", U), ("epsilon", F), ("weighted", U)]
+        params.append(Params(rows, width, eps.value, 1))
         argv = (P * len(params))(*(c.addressof(v) for v in params))
         call(driver, "cuLaunchKernel", kernel, U(rows), U(1), U(1), U(256), U(1), U(1),
              U(0), P(), c.cast(argv, P), P())
@@ -99,7 +101,7 @@ def main():
         source_fn.restype = S
         source = source_fn()
     else:
-        source = Path(__file__).with_name("src").joinpath("rmsnorm.cu").read_bytes()
+        source = Path(__file__).resolve().parents[3].joinpath("src/cuda/rmsnorm.cu").read_bytes()
     nvrtc = args.nvrtc
     if not nvrtc and os.name == "nt":
         folder = Path(os.environ["CUDA_PATH"]) / "bin"
@@ -126,7 +128,7 @@ def main():
         cleanup.callback(call, driver, "cuCtxPopCurrent_v2", ref(ctx))
         call(driver, "cuModuleLoadData", ref(module), c.cast(ptx, P))
         cleanup.callback(call, driver, "cuModuleUnload", module)
-        call(driver, "cuModuleGetFunction", ref(kernel), module, S(b"qs_rmsnorm_f32"))
+        call(driver, "cuModuleGetFunction", ref(kernel), module, S(b"qs_rms_norm_f32"))
         for width in (1, 31, 256, 257, 4096):
             check(driver, kernel, width)
 
