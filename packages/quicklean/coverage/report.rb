@@ -2,49 +2,20 @@
 require 'digest'
 require 'json'
 
-def category(kind, op, text)
-  case kind
-  when /^(if|switch)(_|$)/, 'IfStmt','SwitchStmt','ConditionalOperator','CaseStmt','DefaultStmt'
-    'branch'
-  when /^(while|for)(_|$)/, 'ForStmt','WhileStmt','DoStmt'
-    'loop'
-  when /^array_access$|^slice|^deref$/, 'ArraySubscriptExpr'
-    'bounds'
-  when /^array_init/, 'InitListExpr', 'MetalVectorInitExpr', 'CXXScalarValueInitExpr', 'CXXTemporaryObjectExpr'
-    'initialization'
-  when 'LambdaExpr'
-    'closure'
-  when /^(bool_|less_|greater_|equal_|bang_equal|orelse)/
-    'predicate'
-  when 'BinaryOperator'
-    return 'predicate' if %w[== != >= <= > < || &&].include?(op)
-    op == '=' ? 'assignment' : 'arithmetic'
-  when /^(add|sub|mul|div|mod|shl|shr|bit_|negation|assign_)/, 'CompoundAssignOperator','UnaryOperator'
-    'arithmetic'
-  when 'assign'
-    'assignment'
-  when 'ImplicitCastExpr', 'CXXBoolLiteralExpr', 'CXXNullPtrLiteralExpr'
-    nil # implicit wrappers commonly share their operand's source span
-  when /CastExpr$/, 'CXXUnresolvedConstructExpr'
-    'cast'
-  when /^(builtin_)?call/, /CallExpr$/, 'CXXConstructExpr'
-    callee = text.split('(',2).first.to_s
-    case callee
-    when /barrier|synchron|fence|wait|signal|commit|atomic/i then 'synchronization'
-    when /dispatch|launch|enqueue/i then 'dispatch'
-    when /buffer|alloc|release|retain|free|memcpy/i then 'buffer'
-    when /Cast$|^@as$|^@truncate$/ then 'cast'
-    else 'call'
-    end
-  when /^(return|break|continue|try|catch|errdefer|defer|unwrap_optional|unreachable_literal)$/, 'ReturnStmt','BreakStmt','ContinueStmt'
-    'control'
-  when /^(container_|fn_|ptr_type|struct_init|block|tagged_union)/, /(_literal|_var_decl|_type|_decl)$/,
-       'identifier','field_access','address_of','grouped_expression','comptime','error_value','error_union','array_cat',
-       /(Decl|Attr|Comment|Literal)$/, /^(Compound|Decl|Null|Attributed)Stmt$/,
-       /^(DeclRef|Member|Paren|Constant|CXXThis|CXXBindTemporary|MaterializeTemporary|DependentScopeDeclRef|CXXDependentScopeMember|UnresolvedLookup|UnresolvedMember|ExtVectorElement|SubstNonTypeTemplateParm)Expr$/, 'ExprWithCleanups'
-    nil
-  else
-    'unknown'
+require_relative '../ast/vendor/ziglean/category'
+require_relative '../ast/vendor/metalean/category'
+
+FRONTENDS = { '.zig' => ZigLean, '.metal' => MetaLean }.freeze
+
+def category(file, kind, op, text)
+  result = FRONTENDS.fetch(File.extname(file)).category(kind, op)
+  return result unless result == 'call'
+  case text.split('(',2).first.to_s
+  when /barrier|synchron|fence|wait|signal|commit|atomic/i then 'synchronization'
+  when /dispatch|launch|enqueue/i then 'dispatch'
+  when /buffer|alloc|release|retain|free|memcpy/i then 'buffer'
+  when /Cast$|^@as$|^@truncate$/ then 'cast'
+  else 'call'
   end
 end
 
@@ -59,7 +30,8 @@ File.foreach("#{tmp}/proofs/links.tsv") do |line|
   file, a, b, name = line.chomp.split("\t")
   ns = %w[pair ext kept].include?(name) ? 'Guards' : 'MathOrder'
   ref = "QuicksilverProofs.#{ns}.#{name}"
-  path = file == 'mlx.zig' ? 'src/mlx_compat/mlx.zig' : "src/metal/#{file}"
+  path = { 'mlx.zig' => 'src/mlx_compat/mlx.zig',
+           'rms_reference.zig' => 'src/rms_reference.zig' }.fetch(file, "src/metal/#{file}")
   key = [path,Integer(a),Integer(b)]
   abort "duplicate proof span #{key}" if links.key?(key)
   abort "missing theorem for #{ref}" if proofs[ref].empty?
@@ -77,7 +49,7 @@ File.foreach("#{tmp}/nodes.tsv") do |line|
   a,b = Integer(left),Integer(right)
   abort "invalid source range #{line}" unless 0 <= a && a < b && b <= bytes.size
   seen[file] = true
-  group = category(kind,op,bytes.byteslice(a...b))
+  group = category(file,kind,op,bytes.byteslice(a...b))
   next unless group
   key = [file,a,b]
   # Count distinct explicit source spans once across template instantiations.
@@ -101,7 +73,20 @@ File.open("#{tmp}/sites.tsv","w") do |out|
   end
 end
 unknown = counts.fetch('unknown',[0,0])[1]
+# Count only explicit theorem references. A mixed-source theorem can still
+# compare a subset of its parameters or use an independent specification.
+by_theorem = Hash.new { |h, theorem| h[theorem] = {} }
+links.each do |(file, _, _), (ref, _)|
+  proofs.fetch(ref).each do |theorem|
+    (by_theorem[theorem][file] ||= []) << ref
+  end
+end
+mixed = by_theorem.select do |_, files_used|
+  files_used.keys.map { |f| File.extname(f) }.uniq.size > 1
+end
+mixed.each_value { |paths| paths.each_value { |refs| refs.replace(refs.uniq.sort) } }
 puts JSON.pretty_generate(files: files.size, sites: sites.size, classified: sites.size-unknown,
   linked: links.size, linked_percent: (100.0*links.size/sites.size).round(4),
   categories_linked_total: counts.sort.to_h,
+  cross_language_references: mixed.sort.to_h,
   source_sha256: sources.sort.to_h.transform_values { |s| Digest::SHA256.hexdigest(s) })

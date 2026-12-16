@@ -36,13 +36,23 @@ Use `qpk run regenerate` only when updating reviewed definitions. The optional `
 - `bash check.sh --lean-only` skips extraction and negative cases. It cannot detect drift in Zig or Metal.
 - The optional [Zean pilot](zean/) has its own Lean toolchain.
 
-## Quicksilver Lean 4 Formal Equivalence & Barrier Soundness Proofs
+## What a passing proof means
 
-Zero-dependency Lean 4 (`v4.32.2`) formal verification suite proving equivalence of Quicksilver's `MathOrder.mlx` dispatchers, tensor layout checks, homologous GPU kernel expression trees, and concurrent graph barrier scheduler against **explicitly pinned Stock MLX `0.33.0` sources** — with `0 sorry`, zero floating-point algebraic axioms, and zero `f = f := rfl` tautologies.
+[Issue #135](https://github.com/quicksilver-ai/quicksilver/issues/135) tracks frontend ownership and paired extraction. QuickLean runs the generators and verifier, records source links and checks receipts. Quicksilver selects functions, binds named arguments and specifies the semantics of casts. The [frontend snapshots](ast/vendor/README.md) implement the language-specific AST operations.
+
+| Evidence | Example | What Lean checks |
+| --- | --- | --- |
+| Two extracted sources | Weighted BF16 RMSNorm, Threefry rotation table | The selected Zig and Metal expressions have the specified relationship. |
+| One extracted source | RoPE, softmax, replay alias guards | The generated expression agrees with an independent Lean contract. |
+| Lean model | Expert row and KV append bounds | The stated assumptions imply the bound. Applicability to the implementation requires separate checks. |
+
+The RMSNorm test calls [the Zig reference](../../src/rms_reference.zig). The generator extracts its return expression and the weighted scalar and vector assignments in [the Metal kernel](../../src/metal/qs_ops.metal). The [rms_order theorem](QuicksilverProofs/MathOrder.lean) compares these terms for arbitrary weight, input and inverse RMS. It also checks the scalar formula independently. Numeric operators and the BF16 conversion are abstract. The proof covers expression order through the intermediate cast. It does not establish reduction accuracy, compiler behavior or final storage rounding.
+
+Run `zig build gpu-test -Dqs-filter="RMSNorm paired"` on an Apple Silicon GPU to exercise the rounding distinction. The test uses input 3, weight 1.5 and epsilon 16. Rounding before scaling gives BF16 bits `0x3f67`. Omitting the intermediate rounding gives `0x3f66`. See [the mutation list](ast/mutations.txt) for source changes that must fail Lean verification.
 
 ## Pinned Stock MLX Targets (`QuicksilverProofs/MlxVersion.lean`)
 
-Every top-level theorem and counterexample is explicitly wrapped in `PinnedTo Mlx_v0_33_0_266a9bd01`:
+Source pins identify the upstream files used to review the models. A matching digest alone does not prove correspondence to a kernel.
 
 1. **Primary target (`MLX_VERSION 0.33.0`):**
    - `semver`: `0.33.0` (`MLX_VERSION 0.33.0`)
@@ -66,7 +76,7 @@ See the [Lean epic](../../docs/LEAN-EPIC.md) and [gate evidence](../../docs/LEAN
 ## Build & Verify
 
 ```bash
-cd proofs
+cd packages/quicklean
 lake build
 python3 verify_mlx_pin.py --mlx-root /path/to/mlx
 ```

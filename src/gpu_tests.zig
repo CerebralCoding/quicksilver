@@ -2383,6 +2383,34 @@ test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity
     }
 }
 
+test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
+    const reference = @import("rms_reference.zig");
+    qs.types.setMathOrder(.mlx);
+    defer qs.types.setMathOrder(null);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    // Exact sum of squares, mean 9 and epsilon 16 give inverse RMS 1/5.
+    // The weighted result is 0x3f67 with the intermediate cast, 0x3f66 without.
+    const expected = qs.f32ToBf16(reference.weighted(1.5, 3, 0.2));
+    try std.testing.expectEqual(@as(u16, 0x3f67), expected);
+    try std.testing.expectEqual(@as(u16, 0x3f66), qs.f32ToBf16(1.5 * 3.0 / 5.0));
+    for ([_]i32{ 127, 128, 4097 }) |width| {
+        const x = try arena.allocTensor(&.{ 1, width }, .bfloat16);
+        const w = try arena.allocTensor(&.{width}, .bfloat16);
+        @memset(x.hostSlice(u16).?, qs.f32ToBf16(3));
+        @memset(w.hostSlice(u16).?, qs.f32ToBf16(1.5));
+        var step = try qs.llm.Step.begin(&ctx, &arena);
+        defer step.deinit();
+        const out = try step.rmsNorm(x, w, 16);
+        try step.submit();
+        _ = try step.wait();
+        for (out.hostSlice(u16).?) |bits| try std.testing.expectEqual(expected, bits);
+    }
+}
+
 test "native llm: feed-forward prefill and decode match direct dispatch" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
