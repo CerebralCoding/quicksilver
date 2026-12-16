@@ -13,3 +13,9 @@ Exercise FP32 RMSNorm from the existing high-level API on striker-noir. Route su
 Compare aligned and tail widths, multiple rows and zero inputs with a CPU oracle. Exercise bad shapes, missing drivers, repeated creation and teardown, and failure propagation. Check that output came from the selected GPU. Run Metal regressions before merge. A Python or CLI reference may supply expected values only.
 
 Bonsai Q2_0 projections, attention, recurrent state and token parity require subsequent work. Record a fixed GGUF digest and tokenizer, compare prompt tokens, logits and greedy decode to the pinned llama.cpp reference. Defer a custom runner until the shared operations cover a decode step. A future runner owns model loading, tokenization and sampling and uses the existing API for compute.
+
+## RTX 3090 recipe
+
+Keep a generic CUDA implementation for each supported operation. Use Quickpack's existing overrides.kernels map in recipes/rtx-3090.yaml to replace a named generic kernel with a pinned specialized implementation. Match vendor NVIDIA, endpoint cuda, chip NVIDIA GeForce RTX 3090 and GPU family sm86 using the observed device profile. Compute capability alone also matches other cards. A missing or different profile keeps the generic kernel. Explicitly test a 3080, a 3090 Ti and an unknown device as negative controls.
+
+The high-level op and MLX-C callers both reach ops.rmsNorm. Resolve the installed implementation there through the existing kernel selection machinery. Keep launch arguments and numerical semantics identical. Bind the pipeline cache to the resolved content digest and device. Report selected provenance and reject a corrupt or incompatible override before dispatch. Check generic and specialized outputs on the same inputs, exercise offline replay and rollback, and demonstrate the actual selected kernel in the trace. Tune only after correctness gates pass.
