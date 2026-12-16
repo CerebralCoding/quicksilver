@@ -19,10 +19,10 @@ See [NEON’s Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, exec
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
-Use `qpk add backend:<metal|cuda|rdna4|hip>` to install backend shared libraries into `.quickpack/backends/`:
+Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Review and approve the build before installing a shared library into `.quickpack/backends/`. The RDNA and HIP stubs below remain source build targets.
 
 - **`quickmetal`** (`libquickmetal.dylib`, live): Apple Metal 3.2 and Metal 4.x Neural Accelerator (NAX) Metal Performance Primitives (MPP), `MTLSharedEvent`, and tiled BF16/quantized GEMMs.
-- **`quickcuda`** (`libquickcuda.{so,dylib}`, VTable stub): NVIDIA CUDA Driver API and NVIDIA Runtime Compilation (NVRTC) contract stub.
+- **`quickcuda`** uses the Linux CUDA driver and NVRTC. Native fast-lossless preflight accepts FP32 and BF16 RMSNorm and BF16 SwiGLU and GeGLU. A full CUDA decoder still requires additional operations.
 - **`quickrdna4`** (`libquickrdna4.{so,dylib}`, VTable stub): Direct AMD RDNA 4 (`gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL and HSACO contract stub.
 - **`quickhip`** (`libquickhip.{so,dylib}`, VTable stub): AMD ROCm/HIP and hipRTC contract stub.
 
@@ -78,5 +78,15 @@ fn feedForward(step: *qs.llm.Step, x: qs.Tensor, norm: qs.Tensor,
 ```
 
 Use `qs.llm.firstUnsupported` for operation and dtype preflight and `qs.llm.outputWidth` for projection metadata. Start a step with `var step = try qs.llm.Step.begin(&ctx, &scratch);` and immediately register `defer step.deinit();`. Borrow an exclusive arena from the same context. Keep inputs and weights alive until completion. Call `try step.submit();` once, then `_ = try step.wait();` before host access. Results are scratch views valid until step teardown. Copy retained outputs to persistent storage before that point. Deinitializing an unsubmitted step discards it. Discard the step on any error.
+
+Pass positive, row-contiguous tensors. A step records on one command buffer. It does not synchronize external producers. For attention, keep separate persistent BF16 key and value buffers shaped `[batch, kv_heads, capacity, head_dim]`. Pass the value returned by `appendKV` to `attention` in the same step. Publish the new length only after a successful wait. Recurrent updates write in place, so discard that state if execution fails.
+
+### Loading weights
+
+`quickquant.WeightPlan.fromGguf(file, name)` reads the GGML type and innermost dimension. `fromSafetensors` accepts floating point F32, F16 and BF16 tensors. Raw integer arrays need an explicit layout. Pass the exact serialized QuickQuant row stream and logical width to `WeightPlan.init` when the layout is known. Keep the source bytes alive while decoding.
+
+For each row, supply a scratch slice of at least `plan.width` floats. Call `try plan.bf16(row, bits, scratch)` or `try plan.int8(row, codes, group_size, scales, scratch)`. Both destinations contain one element per column. INT8 uses one positive scale per group, including a partial final group. Decode a value as `code * scale`. Conversion runs on the CPU during loading. Native Metal linear dispatch accepts dense BF16 or packed affine Q4 group 64 weights directly.
+
+Run `zig build quickquant-test -Dqs-filter="native decoder"` for conversion checks.
 
 Run `zig build qs-test -Dqs-filter="native llm"` for contract tests and `zig build gpu-test -Dqs-filter="native llm"` on a supported Metal host for live comparisons. See [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) for the full design and outstanding operations.
