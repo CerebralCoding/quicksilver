@@ -228,6 +228,8 @@ export fn qs_ext_unload_plugins() callconv(.c) void {
 // ── Optional Drop-In `mlx-c` C ABI Exports (`-Dexport-mlx-abi=true`) ─────────
 
 comptime {
+    // Always retain `qs_mlx_prewarm_pool` (`pub export fn` in `quicksilver.mlx`) in `libquicksilver`.
+    _ = &mlx.qs_mlx_prewarm_pool;
     if (build_opts.export_mlx_abi) {
         @setEvalBranchQuota(50000);
         for (@import("exports.zig").names) |name| {

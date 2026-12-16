@@ -138,6 +138,35 @@ pub const Timing = struct {
     }
 };
 
+/// Flat C-ABI replay descriptors for single-call backend batch encoding (`VTable.encReplayBatch`).
+pub const ReplayCmd = extern struct {
+    pso: *anyopaque,
+    binding_start: u32,
+    binding_count: u8,
+    barrier_before: u8,
+    use_threadgroups: u8,
+    _pad0: u8 = 0,
+    grid: [3]u32,
+    tg: [3]u32,
+    tgmem_len: usize,
+    tgmem_idx: u32,
+    _pad1: u32 = 0,
+};
+
+pub const ReplayBind = extern struct {
+    mtl_buf: ?*anyopaque,
+    offset_or_len: usize,
+    bytes_pool_off: u32,
+    patch_id: u16,
+    slot: u8,
+    kind: u8, // 0=buffer, 1=inline_bytes, 2=patch_tensor
+};
+
+pub const ReplayPatchTensor = extern struct {
+    mtl_buf: ?*anyopaque,
+    byte_offset: usize,
+};
+
 /// Backend VTable: 1-to-1 portable abstraction over Apple Metal, NVIDIA CUDA, and AMD ROCm/HIP.
 /// Every hot-path operation maps directly to a single native GPU API call (zero dynamic allocation).
 pub const VTable = struct {
@@ -182,6 +211,18 @@ pub const VTable = struct {
     encSetKernel: *const fn (enc: *anyopaque, kernel: *anyopaque) void,
     encSetBuffer: *const fn (enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void,
     encSetBuffers: ?*const fn (enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) void = null,
+    encReplayBatch: ?*const fn (
+        enc: *anyopaque,
+        cmds: [*]const ReplayCmd,
+        n_cmds: u32,
+        binds: [*]const ReplayBind,
+        n_binds: u32,
+        bytes_pool: ?[*]const u8,
+        bytes_pool_len: usize,
+        patches: ?[*]const ReplayPatchTensor,
+        n_patches: u32,
+        barrier_mode: u8,
+    ) Error!void = null,
     encSetBytes: *const fn (enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void,
     encSetSharedMem: *const fn (enc: *anyopaque, len: usize, slot: u32) void,
     encBarrier: *const fn (enc: *anyopaque) void,

@@ -91,9 +91,48 @@ QS_HIDDEN int qs_cmdbuf_blit_fill(void* cb, void* dst_buf, size_t dst_off, size_
 
 QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb);
 QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb);
+typedef struct {
+    void*    pso;
+    uint32_t binding_start;
+    uint8_t  binding_count;
+    uint8_t  barrier_before;
+    uint8_t  use_threadgroups;
+    uint8_t  _pad0;
+    uint32_t grid[3];
+    uint32_t tg[3];
+    size_t   tgmem_len;
+    uint32_t tgmem_idx;
+    uint32_t _pad1;
+} QsMetalReplayCmd;
+
+typedef struct {
+    void*    mtl_buf;
+    size_t   offset_or_len;
+    uint32_t bytes_pool_off;
+    uint16_t patch_id;
+    uint8_t  slot;
+    uint8_t  kind; // 0=buffer, 1=inline_bytes, 2=patch_tensor
+} QsMetalReplayBind;
+
+typedef struct {
+    void*  mtl_buf;
+    size_t byte_offset;
+} QsMetalPatchTensor;
+
 QS_HIDDEN void qs_encoder_set_pso(void* enc, void* pso);
 QS_HIDDEN void qs_encoder_set_buffer(void* enc, void* buf, size_t offset, uint32_t index);
 QS_HIDDEN void qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_index, uint32_t count);
+QS_HIDDEN int qs_encoder_replay_batch(
+    void* enc,
+    const QsMetalReplayCmd* cmds,
+    uint32_t n_cmds,
+    const QsMetalReplayBind* binds,
+    uint32_t n_binds,
+    const uint8_t* bytes_pool,
+    size_t bytes_pool_len,
+    const QsMetalPatchTensor* patches,
+    uint32_t n_patches,
+    uint8_t barrier_mode);
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index);
 QS_HIDDEN void qs_encoder_set_tgmem(void* enc, size_t length, uint32_t index);
 QS_HIDDEN void qs_encoder_barrier_buffers(void* enc);

@@ -2744,3 +2744,237 @@ test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 
         }
     }
 }
+
+test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_pool hits" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer pool.deinit();
+
+    // budget == 0 is a strict no-op.
+    try std.testing.expectEqual(@as(usize, 0), pool.warmBufferPool(0));
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    const budget: usize = 16 * 1024 * 1024;
+    const warmed = pool.warmBufferPool(budget);
+    try std.testing.expect(warmed > 0);
+    try std.testing.expect(warmed <= budget);
+    try std.testing.expectEqual(warmed, pool.pooledBytes());
+
+    // Every warmed class in the 16 MiB ladder (64 KiB .. 4 MiB) must hit `from_pool == true` immediately.
+    const warmed_classes = [_]usize{
+        64 * 1024,
+        128 * 1024,
+        256 * 1024,
+        512 * 1024,
+        1 * 1024 * 1024,
+        2 * 1024 * 1024,
+        4 * 1024 * 1024,
+    };
+    var held: [warmed_classes.len]qs.PooledBuf = undefined;
+    var held_n: usize = 0;
+    errdefer {
+        for (held[0..held_n]) |pb| pool.release(pb, 0);
+    }
+
+    for (warmed_classes, 0..) |sz, i| {
+        const pb = if ((i & 1) == 0) try pool.acquire(sz) else try pool.acquireForGpu(sz);
+        try std.testing.expect(pb.from_pool);
+        try std.testing.expectEqual(sz, pb.capacity);
+        if (pb.buf.ptr) |p| {
+            // Pages were pre-faulted and zero-initialized on unified memory.
+            try std.testing.expectEqual(@as(u8, 0), p[0]);
+            try std.testing.expectEqual(@as(u8, 0), p[pb.buf.len - 1]);
+        }
+        held[held_n] = pb;
+        held_n += 1;
+    }
+
+    for (held[0..held_n]) |pb| pool.release(pb, 0);
+    try std.testing.expectEqual(warmed, pool.pooledBytes());
+
+    pool.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+}
+
+test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer pool.deinit();
+
+    const specs = [_]qs.SlabPool.WarmSpec{
+        .{ .bytes = 256 * 1024, .count = 3 },
+        .{ .bytes = 2 * 1024 * 1024, .count = 2 },
+        .{ .bytes = 0, .count = 2 }, // ignored
+        .{ .bytes = 512 * 1024, .count = 0 }, // ignored
+    };
+    try std.testing.expectEqual(@as(usize, 0), pool.warmSpecs(&specs, 0));
+    try std.testing.expectEqual(@as(usize, 0), pool.warmSpecs(&.{}, 8 * 1024 * 1024));
+
+    const expected = 3 * (256 * 1024) + 2 * (2 * 1024 * 1024);
+    const warmed = pool.warmSpecs(&specs, 16 * 1024 * 1024);
+    try std.testing.expectEqual(expected, warmed);
+    try std.testing.expectEqual(expected, pool.pooledBytes());
+
+    // 3x 256 KiB slabs hit the pool; a 4th simultaneous acquire misses (`from_pool == false`).
+    const a0 = try pool.acquire(256 * 1024);
+    defer pool.release(a0, 0);
+    const a1 = try pool.acquire(256 * 1024);
+    defer pool.release(a1, 0);
+    const a2 = try pool.acquire(256 * 1024);
+    defer pool.release(a2, 0);
+    const a3 = try pool.acquire(256 * 1024);
+    defer pool.release(a3, 0);
+    try std.testing.expect(a0.from_pool);
+    try std.testing.expect(a1.from_pool);
+    try std.testing.expect(a2.from_pool);
+    try std.testing.expect(!a3.from_pool);
+
+    // 2x 2 MiB slabs hit the pool immediately.
+    const b0 = try pool.acquireForGpu(2 * 1024 * 1024);
+    defer pool.release(b0, 0);
+    const b1 = try pool.acquireForGpu(2 * 1024 * 1024);
+    defer pool.release(b1, 0);
+    try std.testing.expect(b0.from_pool);
+    try std.testing.expect(b1.from_pool);
+
+    // Verify `max_pool_bytes` cap is strictly respected even when `budget_bytes` is larger.
+    var capped = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    defer capped.deinit();
+    _ = capped.setCacheLimit(3 * 1024 * 1024);
+    const cap_specs = [_]qs.SlabPool.WarmSpec{
+        .{ .bytes = 1 * 1024 * 1024, .count = 5 },
+    };
+    const cap_warmed = capped.warmSpecs(&cap_specs, 8 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 3 * 1024 * 1024), cap_warmed);
+    try std.testing.expectEqual(@as(usize, 3 * 1024 * 1024), capped.pooledBytes());
+}
+
+test "gpu: mlx prewarmPool, prewarmPoolSpecs, and qs_mlx_prewarm_pool C-ABI entrypoint" {
+    const m = qs.mlx;
+
+    // budget == 0 / empty specs are strict no-ops.
+    try std.testing.expectEqual(@as(usize, 0), m.qs_mlx_prewarm_pool(0));
+    try std.testing.expectEqual(@as(usize, 0), m.prewarmPool(0));
+    try std.testing.expectEqual(@as(usize, 0), m.prewarmPoolSpecs(&.{}, 4 * 1024 * 1024));
+
+    // Reset cache so we verify exact bytes warmed through C-ABI + Zig spec helpers.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_clear_cache());
+
+    const c_warmed = m.qs_mlx_prewarm_pool(8 * 1024 * 1024);
+    try std.testing.expect(c_warmed > 0);
+    try std.testing.expect(c_warmed <= 8 * 1024 * 1024);
+
+    var cache_after_c: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cache_after_c));
+    try std.testing.expect(cache_after_c >= c_warmed);
+
+    const spec_warmed = m.prewarmPoolSpecs(&.{
+        .{ .bytes = 512 * 1024, .count = 2 },
+    }, 2 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), spec_warmed);
+
+    var cache_after_spec: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cache_after_spec));
+    try std.testing.expectEqual(cache_after_c + spec_warmed, cache_after_spec);
+}
+
+test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (scheduled/none/every_cmd + inline_bytes + patch_offset)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Two disjoint 128-element slices inside a single patch buffer to exercise non-zero patch_rel_offset.
+    const n_elems: usize = 128;
+    const slice_bytes: usize = n_elems * @sizeOf(u16);
+    const in_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
+    const ref_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
+    const baked_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
+    const mid_t = try arena.allocTensor(&.{ @intCast(n_elems) }, .bfloat16);
+
+    const in_u16: [*]u16 = @ptrCast(@alignCast(in_t.host_ptr.?));
+    for (0..n_elems * 2) |i| {
+        in_u16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.125);
+    }
+
+    const src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\struct ScaleParams { uint count; float scale; float bias; };
+        \\kernel void qs_test_scale_bias(
+        \\    const device bfloat* x [[buffer(0)]],
+        \\    device bfloat* y       [[buffer(1)]],
+        \\    constant ScaleParams& p [[buffer(2)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid >= p.count) return;
+        \\    y[tid] = bfloat(float(x[tid]) * p.scale + p.bias);
+        \\}
+    ;
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, src, "qs_test_scale_bias", .fast);
+    const Params = extern struct { count: u32, scale: f32, bias: f32 };
+    const p0: Params = .{ .count = @intCast(n_elems), .scale = 1.5, .bias = 0.25 };
+    const p1: Params = .{ .count = @intCast(n_elems), .scale = -0.75, .bias = 1.0 };
+
+    // Record a 2-dispatch graph:
+    //   cmd 0: patch[0] (+slice_bytes rel_offset) -> mid_t (with inline_bytes p0)
+    //   cmd 1: mid_t -> patch[1] (+slice_bytes rel_offset) (with inline_bytes p1, barrier_before=true)
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    {
+        var b0 = graph.beginCmd();
+        try b0.bindPatchSlotOffset(0, 0, slice_bytes);
+        try b0.bindBuffer(1, mid_t.mtl_buf.?, mid_t.byte_offset);
+        try b0.bindBytes(2, std.mem.asBytes(&p0));
+        try b0.finish(pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, false);
+
+        var b1 = graph.beginCmd();
+        try b1.bindBuffer(0, mid_t.mtl_buf.?, mid_t.byte_offset);
+        try b1.bindPatchSlotOffset(1, 1, slice_bytes);
+        try b1.bindBytes(2, std.mem.asBytes(&p1));
+        try b1.finish(pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, true);
+    }
+
+    const modes = [_]qs.ReplayGraph.BarrierMode{ .scheduled, .every_cmd, .none };
+    const ref_u16: [*]u16 = @ptrCast(@alignCast(ref_t.host_ptr.?));
+    const got_u16: [*]u16 = @ptrCast(@alignCast(baked_t.host_ptr.?));
+    for (modes) |mode| {
+        // Poison both output halves before every mode so stale outputs can never mask a missing dispatch,
+        // and untouched prefix [0..n_elems] proves patch_rel_offset == slice_bytes was respected.
+        @memset(ref_u16[0 .. n_elems * 2], 0xA5A5);
+        @memset(got_u16[0 .. n_elems * 2], 0x5A5A);
+
+        // 1) Unbaked reference path
+        graph.baked_valid = false;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = if (mode == .none) try cb.beginCompute() else try cb.beginComputeConcurrent();
+            try graph.replayWithMode(&enc, &.{ in_t, ref_t }, mode);
+            try std.testing.expectEqual(@as(u32, 2), enc.dispatch_count);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        // 2) Baked cached-IMP batch replay path
+        try graph.bakeReplayBatch();
+        try std.testing.expect(graph.baked_valid);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = if (mode == .none) try cb.beginCompute() else try cb.beginComputeConcurrent();
+            try graph.replayWithMode(&enc, &.{ in_t, baked_t }, mode);
+            try std.testing.expectEqual(@as(u32, 2), enc.dispatch_count);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Prefix [0..n_elems] must remain untouched poison; suffix [n_elems..n_elems*2] must be 0-ULP identical and non-poison.
+        for (0..n_elems) |i| {
+            try std.testing.expectEqual(@as(u16, 0xA5A5), ref_u16[i]);
+            try std.testing.expectEqual(@as(u16, 0x5A5A), got_u16[i]);
+        }
+        try std.testing.expect(got_u16[n_elems] != 0x5A5A);
+        try std.testing.expectEqualSlices(u16, ref_u16[n_elems .. n_elems * 2], got_u16[n_elems .. n_elems * 2]);
+    }
+}

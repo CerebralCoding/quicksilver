@@ -103,6 +103,7 @@ pub const Encoder = struct {
     staged_slots: [types.MAX_METAL_BUFFERS]StagedSlot = @splat(.{}),
 
     pub fn attachRecorder(self: *Encoder, graph: ?*ReplayGraph) void {
+        if (graph) |g| g.baked_valid = false;
         self.recorder = graph;
         self.staged_barrier = false;
         self.staged_tgmem_len = 0;
@@ -243,6 +244,7 @@ pub const Encoder = struct {
         const graph = self.recorder orelse return;
         const pso = self.staged_pso orelse return Error.EncoderBeginFailed;
         const binding_start: u32 = @intCast(graph.bindings.items.len);
+        graph.baked_valid = false;
         var binding_count: u8 = 0;
         for (self.staged_slots, 0..) |s, idx| {
             if (!s.active) continue;
