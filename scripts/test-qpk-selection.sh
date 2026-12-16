@@ -47,3 +47,22 @@ done
 install_paths src/core
 cmp quickpack.lock original
 "$qpk" verify
+
+# A moved tag must only advance on update or an explicit selector change.
+git -C upstream tag release
+sed 's/rev:.*/rev: release/' manifest > tagged
+mv tagged manifest
+install_paths src/core
+cp quickpack.lock tagged.lock
+echo changed >> upstream/src/core/file.zig
+git -C upstream -c user.email=test@example.invalid -c user.name=fixture commit -qam changed
+git -C upstream tag -f release
+install_paths src/core
+cmp tagged.lock quickpack.lock
+"$qpk" update selected
+cmp upstream/src/core/file.zig "$pkg/src/core/file.zig"
+git -C upstream tag older HEAD^
+sed 's/rev: release/rev: older/' manifest > quickpack.yaml
+echo '    files: [src/core]' >> quickpack.yaml
+"$qpk" install
+git -C upstream show HEAD^:src/core/file.zig | cmp - "$pkg/src/core/file.zig"

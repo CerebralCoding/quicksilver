@@ -617,20 +617,18 @@ fn canHonorPinnedLock(
 ) bool {
     if (lock.source != dep.source) return false;
     if (!optStrEql(lock.subdir, dep.subdir)) return false;
+    const commit = lock.commit orelse return false;
+    if (commit.len != 40 and commit.len != 64) return false;
+    for (commit) |c| if (!std.ascii.isHex(c)) return false;
+    const expected = std.fmt.allocPrint(allocator, "git+{s}{s}{s}@{s}", .{
+        git_url, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
+    }) catch return false;
+    defer allocator.free(expected);
+    if (!std.mem.eql(u8, lock.resolved, expected)) return false;
+    const ver_range = dep.version orelse
+        return std.mem.eql(u8, lock.git_ref orelse return false, dep.rev orelse "HEAD");
+    if (lock.git_ref != null) return false;
     const locked_ver = lock.version orelse return false;
-    const locked_commit = lock.commit orelse return false;
-    if (locked_commit.len < 7 or locked_commit[0] == '-') return false;
-
-    // Ensure lock entry points at the same git repository URL.
-    const prefix = std.fmt.allocPrint(allocator, "git+{s}", .{git_url}) catch return false;
-    defer allocator.free(prefix);
-    if (!std.mem.startsWith(u8, lock.resolved, prefix)) return false;
-    if (lock.resolved.len > prefix.len) {
-        const next_ch = lock.resolved[prefix.len];
-        if (next_ch != '@' and next_ch != '/') return false;
-    }
-
-    const ver_range = dep.version orelse return false;
     return semver.satisfies(allocator, locked_ver, ver_range) catch false;
 }
 
@@ -1011,6 +1009,11 @@ pub fn installDepWithOptions(
                 }
             }
 
+            if (dep.version == null and !options.allow_update) {
+                if (options.pinned_lock) |pin| {
+                    if (canHonorPinnedLock(allocator, dep, git_url, pin)) target_ref = pin.commit.?;
+                }
+            }
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
 
             if (dep.files.items.len > 0) {
@@ -1377,6 +1380,7 @@ pub fn installDepWithOptions(
         .subdir = subdir_dup,
         .version = resolved_version,
         .commit = resolved_commit,
+        .git_ref = if (resolved_commit != null and dep.version == null) try allocator.dupe(u8, dep.rev orelse "HEAD") else null,
         .adapter = resolved_adapter,
         .license = resolved_license,
         .recipe = recipe_dup,
@@ -1392,6 +1396,16 @@ pub fn installDepWithOptions(
 
 // Lock entries and store slots use a single name. Only ranges and endpoint
 // filters may differ once both edges have matched the active target.
+// Bind each root independently so a filtered install cannot certify a stale sibling.
+fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
+    var buf: [1]manifest.DepSpec = undefined;
+    var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf);
+    deps.appendAssumeCapacity(dep.*);
+    const view: manifest.Manifest = .{ .allocator = a, .name = dep.name, .version = dep.name, .deps = deps };
+    const empty: manifest.Lockfile = .{ .allocator = a };
+    return empty.fingerprint(&view, endpoint, options.device, options.run_builds, options.recipe_digest) catch return FetchError.OutOfMemory;
+}
+
 fn installIdentity(a: Allocator, dep: *const manifest.DepSpec) FetchError![32]u8 {
     var input = dep.*;
     input.version = null;
@@ -1586,7 +1600,10 @@ const GraphResolver = struct {
         if (self.resolved_nodes.getPtr(key)) |existing| {
             try existing.appendRequirement(self.allocator, requester_name, dep.version);
             const locked = self.lockfile.findEntryMut(key) orelse return FetchError.IoFailed;
-            if (!is_transitive) locked.transitive = false;
+            if (!is_transitive) {
+                locked.transitive = false;
+                locked.request_sha256 = try requestDigest(self.allocator, dep, self.active_endpoint, self.options);
+            }
             try locked.addRequester(self.allocator, requester_name);
             return;
         }
@@ -1631,6 +1648,7 @@ const GraphResolver = struct {
         errdefer if (lock_owned) lock_ent.deinit(self.allocator);
 
         lock_ent.transitive = is_transitive;
+        if (!is_transitive) lock_ent.request_sha256 = try requestDigest(self.allocator, dep, self.active_endpoint, self.options);
         try lock_ent.addRequester(self.allocator, requester_name);
 
         // Save node metadata before transferring `lock_ent` ownership into `lockfile`.
@@ -2035,6 +2053,8 @@ pub fn installTransactional(
     const complete = for (m.deps.items) |*d| {
         if (!d.matchesEndpoint(endpoint)) continue;
         const e = lf.findEntry(d.name) orelse break false;
+        const request = e.request_sha256 orelse break false;
+        if (!std.mem.eql(u8, &request, &try requestDigest(a, d, endpoint, options))) break false;
         if (!e.hasRequester(m.name) or e.kind != d.kind or e.source != d.source) break false;
     } else true;
     lf.resolution = if (complete)

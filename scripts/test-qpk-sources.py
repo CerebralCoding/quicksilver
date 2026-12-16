@@ -52,6 +52,21 @@ class Inputs(unittest.TestCase):
         self.call("install", "math")
         self.call("install", "--frozen")
 
+    def test_filtered_install_preserves_drift(self):
+        self.call("add", "../math")
+        self.call("add", "../math", "--name", "second")
+        manifest = self.project/"quickpack.yaml"
+        alternate = self.lib.parent/"alternate"
+        alternate.mkdir()
+        (alternate/"LICENSE").write_bytes((self.lib/"LICENSE").read_bytes())
+        (alternate/"data.txt").write_bytes(data+b"changed")
+        manifest.write_text(manifest.read_text().replace("../math", "../alternate", 1))
+        self.call("install", "second")
+        self.call("install", "--frozen", reject=True)
+        self.call("install")
+        self.call("install", "--offline")
+        self.assertEqual((self.project/self.call("path", "math")/"data.txt").read_bytes(), data+b"changed")
+
     def test_remove_offline(self):
         self.call("add", "../math")
         self.call("add", "../math", "--name", "second")

@@ -1426,6 +1426,8 @@ pub const LockEntry = struct {
     sha256: []u8,
     /// Independently owned hex digests. Legacy locks only record sha256.
     source_sha256: ?[]u8 = null,
+    request_sha256: ?[64]u8 = null,
+    git_ref: ?[]u8 = null,
     prepared_sha256: ?[]u8 = null,
     transitive: bool = false,
     required_by: std.ArrayListUnmanaged([]u8) = .empty,
@@ -1444,6 +1446,7 @@ pub const LockEntry = struct {
         a.free(self.install_path);
         a.free(self.sha256);
         if (self.source_sha256) |digest| a.free(digest);
+        if (self.git_ref) |ref| a.free(ref);
         if (self.prepared_sha256) |digest| a.free(digest);
         for (self.required_by.items) |r| a.free(r);
         self.required_by.deinit(a);
@@ -1708,6 +1711,10 @@ pub const Lockfile = struct {
             if (r_d.len == 0 or ip_d.len == 0 or !validDigest(s_d)) return error.InvalidLockfile;
             const source_digest = try optionalLockDigest(allocator, tbl, "source_sha256");
             errdefer if (source_digest) |digest| allocator.free(digest);
+            const request = try optionalLockDigest(allocator, tbl, "request_sha256");
+            defer if (request) |digest| allocator.free(digest);
+            const git_ref = if (tbl.getString("git_ref")) |ref| try allocator.dupe(u8, ref) else null;
+            errdefer if (git_ref) |ref| allocator.free(ref);
             const prepared_digest = try optionalLockDigest(allocator, tbl, "prepared_sha256");
             errdefer if (prepared_digest) |digest| allocator.free(digest);
             var transitive = false;
@@ -1749,6 +1756,8 @@ pub const Lockfile = struct {
                 .install_path = ip_d,
                 .sha256 = s_d,
                 .source_sha256 = source_digest,
+                .request_sha256 = if (request) |digest| digest[0..64].* else null,
+                .git_ref = git_ref,
                 .prepared_sha256 = prepared_digest,
                 .transitive = transitive,
                 .required_by = req_by,
@@ -1802,6 +1811,14 @@ pub const Lockfile = struct {
             if (e.version) |ver| {
                 try w.writeAll("\n    version: ");
                 try yaml.writeYamlString(w, ver);
+            }
+            if (e.request_sha256) |digest| {
+                try w.writeAll("\n    request_sha256: ");
+                try yaml.writeYamlString(w, &digest);
+            }
+            if (e.git_ref) |ref| {
+                try w.writeAll("\n    git_ref: ");
+                try yaml.writeYamlString(w, ref);
             }
             if (e.commit) |com| {
                 try w.writeAll("\n    commit: ");
