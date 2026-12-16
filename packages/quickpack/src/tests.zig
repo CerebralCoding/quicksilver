@@ -1489,27 +1489,48 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
 
-    // An unfiltered install on `metal` rejects the rdna4/hip-only `cmake_math`.
-    const store_metal_reject = try std.fmt.allocPrint(alloc, "{s}/store_metal_reject", .{root});
-    defer alloc.free(store_metal_reject);
-    var lf_reject = manifest.Lockfile.init(alloc);
-    defer lf_reject.deinit();
+    // Install on `metal` with `run_builds = false` (no external cargo/cmake required!).
+    const n_metal = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{}, "metal", .{
+        .store_root = store_metal,
+        .run_builds = false,
+    });
+    // `cmake_math` skipped on `metal`; 5 installed (`rust_tok`, `zig_ops`, `rust_custom`, `extra_helper`, `hf_weights`).
+    try std.testing.expectEqual(@as(usize, 5), n_metal);
+    try std.testing.expect(lf.findEntry("cmake_math") == null);
+
+    // An explicit request for `cmake_math` on `metal` fails with `UnsupportedEndpoint`.
+    const store_metal_filtered = try std.fmt.allocPrint(alloc, "{s}/store_metal_filtered", .{root});
+    defer alloc.free(store_metal_filtered);
+    var lf_filtered = manifest.Lockfile.init(alloc);
+    defer lf_filtered.deinit();
     try std.testing.expectError(
         fetcher.FetchError.UnsupportedEndpoint,
-        fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf_reject, &.{}, "metal", .{
-            .store_root = store_metal_reject,
+        fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf_filtered, &.{"cmake_math"}, "metal", .{
+            .store_root = store_metal_filtered,
             .run_builds = false,
         }),
     );
 
-    // Install the `metal` roots with `run_builds = false` (no external cargo/cmake required!).
-    const n_metal = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{ "rust_tok", "zig_ops", "rust_custom", "hf_weights" }, "metal", .{
-        .store_root = store_metal,
-        .run_builds = false,
-    });
-    // Filtered to the compatible roots: 5 installed including transitive `extra_helper`; `cmake_math` is not.
-    try std.testing.expectEqual(@as(usize, 5), n_metal);
-    try std.testing.expect(lf.findEntry("cmake_math") == null);
+    // A project whose every dependency excludes the active endpoint fails.
+    const only_rdna = try std.fmt.allocPrint(alloc,
+        "package:\n  name: rdna-only-app\n  version: 0.1.0\n" ++
+            "libs:\n  cmake_math:\n    source: path\n    path: {s}/ext/cmake_math\n    endpoints:\n      - rdna4\n      - hip\n",
+        .{root},
+    );
+    defer alloc.free(only_rdna);
+    var m_only = try manifest.Manifest.parseFromYaml(alloc, only_rdna);
+    defer m_only.deinit();
+    const store_only = try std.fmt.allocPrint(alloc, "{s}/store_only", .{root});
+    defer alloc.free(store_only);
+    var lf_only = manifest.Lockfile.init(alloc);
+    defer lf_only.deinit();
+    try std.testing.expectError(
+        fetcher.FetchError.UnsupportedEndpoint,
+        fetcher.installManifestDeps(alloc, std.testing.io, &m_only, &lf_only, &.{}, "metal", .{
+            .store_root = store_only,
+            .run_builds = false,
+        }),
+    );
 
     // Rust auto-detection + `.quickpack-adapted.yaml` entrypoint resolution (`qpk resolve` path).
     const le_rust = lf.findEntry("rust_tok").?;

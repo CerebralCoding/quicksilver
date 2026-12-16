@@ -354,13 +354,14 @@ for mut_name, mutator in [
 PYTHON
 fi
 
-# An endpoint-filtered dependency that excludes the active endpoint fails with
-# its name, allowed endpoints and active endpoint, filtered and unfiltered.
+# Endpoint-filtered dependencies: one manifest serves several endpoints.
 mkdir "$tmp/endpoint-mismatch"
 cd "$tmp/endpoint-mismatch"
-mkdir upstream
-printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
-echo fixture > upstream/data
+mkdir -p upstream metal_only
+for dir in upstream metal_only; do
+  printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > "$dir/LICENSE"
+  echo fixture > "$dir/data"
+done
 cat > quickpack.yaml <<'YAML'
 package:
   name: endpoint-fixture
@@ -371,20 +372,53 @@ libs:
     source: path
     path: upstream
     endpoints: [rdna4, hip]
+  metal_only:
+    source: path
+    path: metal_only
+    endpoints: [metal]
 YAML
-check_unsupported() {
-  if "$qpk" install --endpoint metal "$@" >unsupported.log 2>&1; then
-    echo "Unsupported endpoint install succeeded: $*" >&2
-    exit 1
-  fi
-  grep -Fq 'rdna_only' unsupported.log
-  grep -Fq 'allowed endpoints: rdna4, hip' unsupported.log
-  grep -Fq "active endpoint 'metal'" unsupported.log
-  test ! -e .quickpack/libs/rdna_only
-}
-check_unsupported
-check_unsupported rdna_only
-test ! -e quickpack.lock
+# 1. Plain install skips a dependency whose endpoints exclude the active
+# endpoint with an actionable message and still exits 0.
+"$qpk" install --endpoint metal >plain.log 2>&1
+grep -Fq 'rdna_only' plain.log
+grep -Fq 'allowed endpoints: rdna4, hip' plain.log
+grep -Fq "active endpoint 'metal'" plain.log
+test ! -e .quickpack/libs/rdna_only
+test -f .quickpack/libs/metal_only/data
+# 2. An explicit request for that dependency fails with the hint.
+if "$qpk" install --endpoint metal rdna_only >explicit.log 2>&1; then
+  echo "Explicit unsupported endpoint install succeeded" >&2
+  exit 1
+fi
+grep -Fq 'rdna_only' explicit.log
+grep -Fq 'allowed endpoints: rdna4, hip' explicit.log
+grep -Fq "active endpoint 'metal'" explicit.log
+grep -Fq -- '--endpoint' explicit.log
+# 3. When every dependency excludes the active endpoint, the install fails.
+mkdir "$tmp/endpoint-none"
+cd "$tmp/endpoint-none"
+mkdir upstream
+cp "../endpoint-mismatch/upstream/LICENSE" "../endpoint-mismatch/upstream/data" upstream/
+cat > quickpack.yaml <<'YAML'
+package:
+  name: all-rdna
+  version: 0.1.0
+  license: MIT
+libs:
+  rdna_only:
+    source: path
+    path: upstream
+    endpoints: [rdna4, hip]
+YAML
+if "$qpk" install --endpoint metal >none.log 2>&1; then
+  echo "Install with no supported dependency succeeded" >&2
+  exit 1
+fi
+grep -Fq 'no dependency in this project supports active endpoint' none.log
+grep -Fq 'rdna_only' none.log
+grep -Fq 'allowed endpoints: rdna4, hip' none.log
+grep -Fq -- '--endpoint' none.log
+test ! -e .quickpack/libs/rdna_only
 "$qpk" install --endpoint rdna4 --no-build
 test -f .quickpack/libs/rdna_only/data
 

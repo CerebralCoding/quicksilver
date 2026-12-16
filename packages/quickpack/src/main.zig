@@ -522,6 +522,7 @@ fn cmdInstallWithMode(
         };
         if (!dep.matchesEndpoint(rc.probe.endpoint)) {
             fetcher.reportUnsupportedEndpoint(dep, rc.probe.endpoint);
+            fetcher.reportUnsupportedEndpointHint();
             return error.UnsupportedEndpoint;
         }
     }
