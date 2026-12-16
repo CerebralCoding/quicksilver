@@ -240,8 +240,8 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 ## Sources
 
 - Quicksilver repository and issues: https://github.com/davidtai/quicksilver (Issues 1 through 11)
-- Local Quicksilver tree: `/Users/davidtai/projects/OpensourceWTF/quicksilver/`
-- `qwen4_hint8` plugin (`opt-wave23-stacked` & `feat/quicksilver-metal`): `/Users/davidtai/projects/OpensourceWTF/.worktrees/cs/feat-quicksilver-metal/plugins/qwen4_hint8/`
-- `turbonax` kernel library (`opt-gdn-inplace`): `/Users/davidtai/projects/OpensourceWTF/.worktrees/turbonax/opt-gdn-inplace/`
+- Local Quicksilver tree: a local Quicksilver checkout
+- `qwen4_hint8` plugin (`opt-wave23-stacked` & `feat/quicksilver-metal`): `plugins/qwen4_hint8/` in a local Quicksilver checkout
+- `turbonax` kernel library (`opt-gdn-inplace`): a local `turbonax` checkout on the `opt-gdn-inplace` branch
 - Precedent Obj-C Metal shim in CI: `plugins/turboexl3_glm53f/build.zig` and `plugins/turboexl3_glm53f/src/csrc/glm53f_gpu_warm.m`
 - M5 Ultra 512 GB baseline config and runs (`qualification-host-1`, 2026-12-14): `qwen4_hint4l.env` and `qualification-host-1:~/qwen4-work/final-bench/results/` (`000000870`, `000000874`, `000000875`, `000000877`, `000000878`, `000000882`, `000000883`)

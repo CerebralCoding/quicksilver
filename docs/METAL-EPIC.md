@@ -124,7 +124,7 @@ Every ABI requirement has been verified against the live `CommunityServe/plugins
 **Goal**: Build, unit-test, and GPU-verify the standalone Zig + Objective-C Metal compute library.
 
 - **Deliverables**:
-  - Repository `/Users/davidtai/projects/OpensourceWTF/quicksilver` (`davidtai/quicksilver`), clean Zig `0.17.1` package (`build.zig`, `build.zig.zon`, `README.md`, `docs/EPIC.md`).
+  - Repository `davidtai/quicksilver` (a local Quicksilver checkout), clean Zig `0.17.1` package (`build.zig`, `build.zig.zon`, `README.md`, `docs/EPIC.md`).
   - **C/Obj-C Public Metal Shim** (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
     - `QsDevice` (lazy `MTLCreateSystemDefaultDevice`, device info: arch/max buffer/recommended working set, Metal 4.0/4.1 language version auto-detect).
     - `QsQueue` (dedicated `MTLCommandQueue`, `commandBufferWithUnretainedReferences`).
