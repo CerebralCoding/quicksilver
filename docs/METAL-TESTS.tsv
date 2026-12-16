@@ -99,6 +99,7 @@ mlx_device_new_type	stock comparison, Metal checks
 mlx_device_set	stock comparison, Metal checks
 mlx_divide	stock comparison
 mlx_dtype_size	stock comparison, ABI smoke
+mlx_empty	Metal checks
 mlx_equal	stock comparison
 mlx_erf	stock comparison
 mlx_eval	stock comparison, Metal checks

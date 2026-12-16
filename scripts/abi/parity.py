@@ -36,7 +36,7 @@ def inventory():
                'Metal checks': (here.parent/'metal-inference.c').read_text()}
     rows = ['symbol\ttest_sources']
     missing = []
-    for name in sorted(native | {'mlx_slice_update_inplace'}):
+    for name in sorted(native | {'mlx_slice_update_inplace', 'mlx_empty'}):
         tests = [label for label,text in sources.items() if re.search(r'\b'+name+r'\s*\(',text)]
         for suffix in re.findall(r'^    SCALAR\(\w+,(\w+),',sources['ABI smoke'],re.M):
             if name in ('mlx_array_item_'+suffix,'mlx_array_data_'+suffix):

@@ -28,6 +28,7 @@ manifest = {row.split('\t')[0] for row in pathlib.Path('scripts/abi/mlx-c.tsv').
 if api != manifest or not expected <= api or len(expected) < 256:
     sys.exit('Unexpected MLX manifest or coverage regression')
 expected.add('mlx_slice_update_inplace')
+expected.add('mlx_empty')
 if exports != expected:
     sys.exit(f'ABI drift: missing {expected-exports}, unexpected {exports-expected}')
 PY
