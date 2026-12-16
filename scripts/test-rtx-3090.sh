@@ -40,6 +40,9 @@ for mode in "${modes[@]}"; do
   grep -q 'threads=256$' "$mode.generic"
   grep -q 'threads=32$' "$mode.tuned"
 done
-grep -q 'width=129 threads=64$' native.tuned
-grep -q 'width=513 threads=128$' native.tuned
-grep -q 'width=2049 threads=256$' native.tuned
+for entry in qs_rms_norm_f32 qs_rms_norm_bf16; do
+  grep -q "$entry width=129 threads=256$" native.generic
+  for pair in "31 threads=32" "129 threads=64" "513 threads=128" "2049 threads=256"; do
+    grep -q "$entry width=$pair$" native.tuned
+  done
+done

@@ -11,15 +11,17 @@ Select the card as CUDA ordinal zero. On Windows the runner looks under
 `CUDA_PATH/bin`. Use `--nvrtc <absolute-library-path>` to override discovery.
 No Python packages or Zig build are needed for this source-tree check.
 
-The default input is `src/rmsnorm.cu`. To exercise the Zig plugin export,
+The default input is the shared `src/cuda/rmsnorm.cu`. To exercise the Zig plugin export,
 pass `--plugin <absolute-library-path>` pointing to a rebuilt QuickCUDA library.
 `qs_quickcuda_rmsnorm_f32_source()` returns a borrowed NUL-terminated source
 string valid until unload. The Linux backend uses the same kernel through ops.rmsNorm.
 
 NVRTC compiles for compute_86. The driver launches `qs_rms_norm_f32` with one
 256-thread block per row, contiguous float32 input and output matrices, a
-shared float32 weight vector, a positive 32-bit width up to 2^31 and positive
-float32 epsilon. The check compares all five rows for each of five widths
+shared float32 weight vector, and a by-value block of four 32-bit fields (rows, width,
+float32 epsilon, weighted flag). The BF16 entrypoint uses the same slots with BF16
+storage and FP32 arithmetic. Without weights, slot 1 aliases the input and the
+weighted flag is zero. The Python FP32 check compares all five rows for each of five widths
 against a CPU reference with tolerance `2e-6 + 2e-5 * abs(expected)`.
 Any CUDA error, nonfinite result or failed comparison exits nonzero.
 
