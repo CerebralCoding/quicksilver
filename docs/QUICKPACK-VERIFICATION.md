@@ -1,6 +1,6 @@
 # Quickpack Q1 and Q3 verification
 
-[Quickpack epic](QUICKPACK-EPIC.md) · [Lean model](../packages/quicklean/QuicksilverProofs/Quickpack.lean) · [Mutation gate](../packages/quicklean/qpk-mutations.py)
+[Quickpack epic](QUICKPACK-EPIC.md) · [Lean model](../packages/quicklean/quicksilver/QuicksilverProofs/Quickpack.lean) · [Mutation gate](../packages/quicklean/qpk-mutations.py)
 
 ## Run on the verification host
 

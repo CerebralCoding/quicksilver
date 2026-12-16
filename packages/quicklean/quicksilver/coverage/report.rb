@@ -2,19 +2,18 @@
 require 'digest'
 require 'json'
 
-require_relative '../ast/vendor/ziglean/category'
-require_relative '../ast/vendor/metalean/category'
+require File.join(ENV.fetch('ZIGLEAN'), 'quicksilver')
+require File.join(ENV.fetch('METALEAN'), 'quicksilver')
 
-FRONTENDS = { '.zig' => ZigLean, '.metal' => MetaLean }.freeze
+FRONTENDS = [ZigLean, MetaLean].to_h { |engine| [engine::EXTENSION, engine] }.freeze
 
 def category(file, kind, op, text)
-  result = FRONTENDS.fetch(File.extname(file)).category(kind, op)
+  result = FRONTENDS.fetch(File.extname(file)).classify(kind, op, text)
   return result unless result == 'call'
   case text.split('(',2).first.to_s
   when /barrier|synchron|fence|wait|signal|commit|atomic/i then 'synchronization'
   when /dispatch|launch|enqueue/i then 'dispatch'
   when /buffer|alloc|release|retain|free|memcpy/i then 'buffer'
-  when /Cast$|^@as$|^@truncate$/ then 'cast'
   else 'call'
   end
 end
@@ -30,8 +29,7 @@ File.foreach("#{tmp}/proofs/links.tsv") do |line|
   file, a, b, name = line.chomp.split("\t")
   ns = %w[pair ext kept].include?(name) ? 'Guards' : 'MathOrder'
   ref = "QuicksilverProofs.#{ns}.#{name}"
-  path = { 'mlx.zig' => 'src/mlx_compat/mlx.zig',
-           'rms_reference.zig' => 'src/rms_reference.zig' }.fetch(file, "src/metal/#{file}")
+  path = FRONTENDS.fetch(File.extname(file)).source_path(file)
   key = [path,Integer(a),Integer(b)]
   abort "duplicate proof span #{key}" if links.key?(key)
   abort "missing theorem for #{ref}" if proofs[ref].empty?
@@ -39,7 +37,7 @@ File.foreach("#{tmp}/proofs/links.tsv") do |line|
 end
 abort 'missing proof links' if links.empty?
 
-files = Dir['src/**/*.zig','src/metal/*.metal'].sort
+files = FRONTENDS.values.flat_map(&:sources).sort
 sites = {}
 seen = {}
 sources = {}

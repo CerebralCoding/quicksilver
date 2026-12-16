@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 
-DEFAULT_MLX_ROOT = pathlib.Path(os.environ.get("MLX_SRC", "../../mlx"))
+DEFAULT_MLX_ROOT = pathlib.Path(os.environ.get("MLX_SRC", "../../../mlx"))
 MLX_VERSION_LEAN = pathlib.Path(__file__).resolve().parent / "QuicksilverProofs" / "MlxVersion.lean"
 
 PINNED_COMMITS = {

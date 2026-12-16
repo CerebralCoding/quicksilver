@@ -8,7 +8,7 @@ toolchain:
   quicksilver: main
   repo: https://github.com/quicksilver-ai/quicksilver
 scripts:
-  build: lake build
+  build: cd quicksilver && lake build
   test: bash check.sh
   extract: bash extract.sh --check
   regenerate: bash extract.sh --write
@@ -17,3 +17,12 @@ scripts:
   test-plugins: ruby plugins/test.rb
   coverage: bash coverage/run.sh
   verify-receipt: ruby plugins/verify-receipt.rb
+libs:
+  ziglean:
+    source: github
+    repo: davidtai/ziglean
+    rev: 4fd21bc5418a48781d6bc29e267f233b9f372dde
+  metalean:
+    source: github
+    repo: davidtai/metalean
+    rev: fde8ce26f807b79c2ef2abdf13710e46c8a7fc47

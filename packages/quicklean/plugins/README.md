@@ -7,12 +7,31 @@ downloads plugins or looks for executable files in a project automatically.
 Run the [minimal example](example/pipeline.json) from the package directory.
 
 ```sh
-ruby plugins/run.rb plugins/example/pipeline.json . /tmp/quicklean-example
+work=$(mktemp -d)
+ruby plugins/run.rb plugins/example/pipeline.json . "$work/evidence" > "$work/receipt.json"
+cat "$work/evidence/Example.lean"
+cat "$work/receipt.json"
 ```
 
-The third argument is optional and must be a new directory. The same runner
-accepts any language or prover. The [default pipeline](../pipeline.json)
-contains the Quicksilver-specific source and proof checks.
+The example needs Ruby, Bash and Lean on PATH. Its [generator](example/generate.sh)
+writes a Lean example to `QL_OUTPUT/Example.lean`. The [verifier](example/verify.sh)
+checks the copy in `QL_INPUT`. The receipt records the same digest for the
+generator output and verifier input. Omit the third argument to discard the
+artifacts after the run, or pass a directory that does not yet exist.
+
+## Where language support belongs
+
+The runner invokes a command for each stage. A generator can import
+[ZigLean](https://github.com/davidtai/ziglean) or
+[MetaLean](https://github.com/davidtai/metalean) directly. Neither library
+requires a runner registration or a change to the manifest schema.
+
+In the [default pipeline](../pipeline.json), `source-contracts` runs
+`extract.sh --test` and publishes two Lean modules and `links.tsv`.
+`lean-audit` consumes the modules and produces `audit.log`. The two [Quickpack dependencies](../quickpack.yaml) own function selection, leaf bindings and cast handling. The [RMSNorm example](../README.md#follow-the-weighted-bf16-rmsnorm-proof)
+shows how one theorem compares the resulting terms. A different project can
+replace both commands and their artifacts while retaining the same runner
+and receipt format.
 
 ## Contract
 

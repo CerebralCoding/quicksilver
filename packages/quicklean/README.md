@@ -1,18 +1,50 @@
 # QuickLean
 
-QuickLean runs a versioned [generator and verifier pipeline](plugins/README.md). The [default manifest](pipeline.json) uses the [Zig and Metal libraries](ast/vendor/README.md) with Quicksilver-specific contracts. Run `qpk run test-plugins` to check the interface.
-Run `qpk run coverage` to generate the [source linkage report](coverage/README.md).
+QuickLean runs trusted commands in the order specified by a
+[versioned manifest](pipeline.json). The [plugin runner](plugins/README.md)
+validates the manifest, passes declared files between stages and records their
+digests and exit statuses in a receipt. Each project chooses the claims to check.
 
+| Component | Responsibility |
+| --- | --- |
+| [ZigLean](https://github.com/davidtai/ziglean) and [MetaLean](https://github.com/davidtai/metalean) | Own AST traversal, bindings, casts, ordered terms, inventory and language-specific mutation fixtures. |
+| [QuickLean](plugins/run.rb) | Run generators, verifiers and optional receivers. A verifier can use any prover. |
+| [Quicksilver adapter](quicksilver/extract.sh) and [proof suite](quicksilver/QuicksilverProofs/) | Compose the generated artifacts and check the project theorems. |
+
+From this package directory, try the runner with Ruby and Lean on PATH.
+The [example](plugins/example/pipeline.json) needs neither Zig nor Metal.
+
+```sh
+ruby plugins/run.rb plugins/example/pipeline.json .
+```
+
+The generator writes `Example.lean`. The verifier checks `0 + n = n` in Lean.
+A successful run prints a JSON receipt with `"phase":"final"` and
+`"status":"passed"`. This exercises the file handoff. To check the actual
+Quicksilver contracts, use the default pipeline below.
+
+## Quicksilver checks
+
+Run `qpk run test-plugins` to check the interface and `qpk run coverage` to
+generate the [source linkage report](quicksilver/coverage/README.md).
 
 Run `MLX_SRC=/path/to/mlx bash packages/quicklean/check.sh` from the Quicksilver root on a queued Mac. QuickLean looks for the repository sources under `../../src`. For a separate Quickpack installation, set `QUICKSILVER_ROOT` to the absolute path of the checkout being verified.
 
 ## Quickpack
+
+[The package manifest](quickpack.yaml) pins both engines by Git revision.
+Quickpack installs them once in its flat project store. The adapter uses
+`qpk path ziglean --from quicklean` and `qpk path metalean --from quicklean`
+to select the locked versions. Update the revisions in the manifest and
+run `qpk install` inside this package to refresh its standalone lock. Reinstall QuickLean from the consuming project to refresh its own lock.
 
 From the Quicksilver root, install the local package and run the installed copy against the checkout.
 
 ```sh
 zig build qpk
 ./zig-out/bin/qpk install quicklean
+./zig-out/bin/qpk scan
+./zig-out/bin/qpk verify
 MLX_SRC=/absolute/path/to/pinned/mlx ./zig-out/bin/qpk run quicklean
 ./zig-out/bin/qpk verify
 ```
@@ -20,25 +52,29 @@ MLX_SRC=/absolute/path/to/pinned/mlx ./zig-out/bin/qpk run quicklean
 Repeat the install after changing package files. For development, `zig build quicklean` uses the source directory directly. From the directory containing [this manifest](quickpack.yaml), use
 
 ```sh
+qpk install --frozen
+qpk scan
+qpk verify
 qpk list
 qpk run build
 qpk run extract
 MLX_SRC=/absolute/path/to/pinned/mlx qpk run test
 ```
 
-Use `qpk run regenerate` only when updating reviewed definitions. The optional `qpk run zean` requires the [separate compiler setup](zean/README.md).
+Use `qpk run regenerate` only when updating reviewed definitions. The optional `qpk run zean` requires the [separate compiler setup](quicksilver/zean/README.md).
 
 ## Direct commands
 
 - `bash extract.sh --check` compares fresh compiler output with both checked-in Lean modules. Use Zig 0.17.1, Xcode Metal and jq. Zig parses the host with std.zig.Ast. Apple’s Metal frontend supplies Clang JSON for the kernels. Python handles source integrity and upstream pins only.
-- `bash extract.sh --test` also checks two positive controls and the theorem named by each mutation in [the manifest](ast/mutations.txt).
+- `bash extract.sh --test` also checks two positive controls and the theorem named by each mutation in [the plugin fixtures](https://github.com/davidtai/ziglean/blob/main/quicksilver-mutations.txt).
 - `bash extract.sh --write` refreshes the definitions. Review changes in source spans, loop structure, indices and casts before accepting new hashes.
 - `bash check.sh --lean-only` skips extraction and negative cases. It cannot detect drift in Zig or Metal.
-- The optional [Zean pilot](zean/) has its own Lean toolchain.
+- The optional [Zean pilot](quicksilver/zean/) has its own Lean toolchain.
 
 ## What a passing proof means
 
-[Issue #135](https://github.com/quicksilver-ai/quicksilver/issues/135) tracks frontend ownership and paired extraction. QuickLean runs the generators and verifier, records source links and checks receipts. Quicksilver selects functions, binds named arguments and specifies the semantics of casts. The [frontend snapshots](ast/vendor/README.md) implement the language-specific AST operations.
+The default pipeline uses [Quickpack dependencies](quickpack.yaml).
+The strength of each claim depends on how the definitions reach Lean.
 
 | Evidence | Example | What Lean checks |
 | --- | --- | --- |
@@ -46,9 +82,47 @@ Use `qpk run regenerate` only when updating reviewed definitions. The optional `
 | One extracted source | RoPE, softmax, replay alias guards | The generated expression agrees with an independent Lean contract. |
 | Lean model | Expert row and KV append bounds | The stated assumptions imply the bound. Applicability to the implementation requires separate checks. |
 
-The RMSNorm test calls [the Zig reference](../../src/rms_reference.zig). The generator extracts its return expression and the weighted scalar and vector assignments in [the Metal kernel](../../src/metal/qs_ops.metal). The [rms_order theorem](QuicksilverProofs/MathOrder.lean) compares these terms for arbitrary weight, input and inverse RMS. It also checks the scalar formula independently. Numeric operators and the BF16 conversion are abstract. The proof covers expression order through the intermediate cast. It does not establish reduction accuracy, compiler behavior or final storage rounding.
+### Comparing with upstream MLX
 
-Run `zig build gpu-test -Dqs-filter="RMSNorm paired"` on an Apple Silicon GPU to exercise the rounding distinction. The test uses input 3, weight 1.5 and epsilon 16. Rounding before scaling gives BF16 bits `0x3f67`. Omitting the intermediate rounding gives `0x3f66`. See [the mutation list](ast/mutations.txt) for source changes that must fail Lean verification.
+With an absolute `MLX_SRC` pointing at the pinned checkout, the default
+pipeline also extracts MLX’s `rms_single_row` and `rms_looped` Metal
+templates. [The adapter](quicksilver/ast/stock-rms.sh) generates fresh
+definitions in scratch space. [The paired theorem](quicksilver/ast/stock-rms.lean.in)
+compares the inverse calculation and weighted output with Quicksilver Metal
+and the output with the Zig reference. MetaLean requires both full and tail
+writes in each template to produce the same ordered term. Two upstream
+mutations must compile, lower and fail the Lean comparison.
+
+The proof identifies corresponding lane values, width, total and epsilon.
+It treats the template conversion as the BF16 conversion for that
+instantiation. It leaves dispatch predicates, reduction order, memory
+mapping and machine instructions outside the claim. See [#138](https://github.com/quicksilver-ai/quicksilver/issues/138).
+Without `MLX_SRC`, or with `--lean-only`, only the local RMSNorm proof runs.
+The upstream theorem is present in the generated pipeline artifact and audit
+only for paired runs. MLX digests separately verify the reviewed source pin.
+
+### Follow the weighted BF16 RMSNorm proof
+
+1. ZigLean selects the single return in [`weighted`](../../src/rms_reference.zig).
+   ZigLean maps the nested BF16 conversion in
+   `w * types.bf16ToF32(types.f32ToBf16(x * inv))` to `op.T`.
+2. MetaLean selects the weighted assignments to `o_row[h]` and `ov[i]` in
+   [`qs_rms_norm_mlx_bf16`](../../src/metal/qs_ops.metal). MetaLean
+   requires references to `w` and `wv`, respectively, and restricts array
+   reads to reviewed spellings such as `cached_x[i]`.
+3. In [GeneratedMathOrder.lean](quicksilver/QuicksilverProofs/GeneratedMathOrder.lean),
+   `zigRmsScale`, `rmsScale` and `rmsVectorScale` reduce to
+   `op.mul w (op.T (op.mul x inv))` with the same arguments.
+   [`QuicksilverProofs.MathOrder.rms_order`](quicksilver/QuicksilverProofs/MathOrder.lean)
+   compares both Metal terms to the Zig term. It also checks the scalar
+   expression with the inverse RMS expanded against an independent formula.
+
+Moving the conversion after the weight multiplication changes the term.
+The operators are abstract. The theorem establishes expression order under
+these bindings. Reduction accuracy, compiler transformations and final
+storage rounding need separate evidence.
+
+Run `zig build gpu-test -Dqs-filter="RMSNorm paired"` on an Apple Silicon GPU to exercise the rounding distinction. The test uses input 3, weight 1.5 and epsilon 16. Rounding before scaling gives BF16 bits `0x3f67`. Omitting the intermediate rounding gives `0x3f66`. See [the Metal mutation list](https://github.com/davidtai/metalean/blob/main/quicksilver-mutations.txt) for source changes that must fail Lean verification.
 
 ## Pinned Stock MLX Targets (`QuicksilverProofs/MlxVersion.lean`)
 
@@ -66,7 +140,7 @@ Source pins identify the upstream files used to review the models. A matching di
 All **28** modeled Stock MLX C++ and Metal kernel files (including `dot.h`, `bf16_math.h`, `steel/gemm/gemm_nax.h`, and `steel/attn/nax.h`) are pinned by exact SHA-256 digest in `QuicksilverProofs/MlxVersion.lean`. Verify pins anytime via:
 
 ```bash
-python3 verify_mlx_pin.py --mlx-root /path/to/mlx
+python3 quicksilver/verify_mlx_pin.py --mlx-root /path/to/mlx
 ```
 
 ## Integrated verification
@@ -76,7 +150,7 @@ See the [Lean epic](../../docs/LEAN-EPIC.md) and [gate evidence](../../docs/LEAN
 ## Build & Verify
 
 ```bash
-cd packages/quicklean
+cd packages/quicklean/quicksilver
 lake build
 python3 verify_mlx_pin.py --mlx-root /path/to/mlx
 ```
@@ -85,7 +159,11 @@ python3 verify_mlx_pin.py --mlx-root /path/to/mlx
 
 This suite explicitly separates **what is machine-proved in Lean 4** from **what is assumed by the formal model and verified directly on Apple Silicon hardware**:
 
-### 1. Machine-Proved in Lean 4 (`0 sorry`, `0` custom FP axioms, `28/28` Stock MLX `0.33.0` SHA-256 pins)
+### 1. Properties proved for the Wave 11 Lean models
+
+The reported `0 sorry` and `0` custom FP axioms refer to the Lean proofs.
+The separate file check matched 28 of 28 Stock MLX 0.33.0 digests.
+
 - **Layout & Contiguity (`Layout.lean`)**: Unconditional equivalence of `isRowContiguous`, `isColContiguous`, and `mlx_contiguous(allow_col_major)` across ALL shapes (including 0D, 1D, singleton dims, zero-sized dims, and buffer slack `> 16384` bytes). *All 3 former Wave 10 discrepancies fixed & proved.*
 - **BF16 Matmul Dispatch (`MatmulDispatch.lean`)**: Unconditional route & tile equivalence across ALL Apple Silicon M5 NAX SKUs (`ultra`, `maxOrPro`, `base`), ALL `(M, N, K) ≥ 1`, 2D / unit-batch 3D+ / batched paths, `dot_product`, `gemv_wide`, `gemv`/`gemv_t`, `thin_nax`, `splitk_nax`, and `fused_nax`. *All 6 former Wave 10 discrepancies fixed & proved.*
 - **Q2/Q4-G64 QMM Dispatch (`QmmDispatch.lean`)**: Equivalence of `getQmvBatchLimitFor`, `useQmmIntNaxFor`, `qmmIntNaxKPartitionsFor`, `qmmNaxKPartitionsFor`, `dispatch_qmv` (`qmv_quad`, `qmv_general`, `qmv_fast`, `qmv_wide`), and `dispatch_qmm_t` across ALL 9 active NAX/QMV branches including unaligned `x_offset % 8 ≠ 0` (`copy_x`). *3 of 4 former Wave 10 discrepancies fixed & proved; 1 remaining non-64-aligned `N` SIMD split-K diff kept honest.*
@@ -93,7 +171,7 @@ This suite explicitly separates **what is machine-proved in Lean 4** from **what
 - **Homologous Kernel AST Equivalence (`HomologousKernels.lean`)**: Independent line-by-line `mlx*` vs `qs*` non-associative `ExprTree` models (zero `f = f := rfl` tautologies) across all 16+ Scalar/SIMD and NAX kernel families, including Wave 11 `dot_product`, `GEMVKernel` (all `K`, exact `load_safe` tail), `qs_rms_norm_mlx_f32`, `qs_log1p` (F32 & BF16), and `qs_logaddexp` (F32 & BF16). *4 former active-path discrepancies fixed & proved; remaining honest edge/non-MLX diffs retained as explicit counterexamples.*
 - **Concurrent Graph Barrier & Replay Soundness (`BarrierSoundness.lean`)**: Wave-scheduling RAW/WAR/WAW soundness (`wave(i) < wave(j)`), `compactGraphArena` liveness safety, Direct Output Binding conflict preservation, `SlabPool`-tracked QMM scratch soundness (global singleton `QmmScratchPool` deleted), and `hasUnmodeledReplayAlias` rejection of unmodeled dynamic-input / `ext_write_bufs` / writable-`retained_boxes` aliases. *All 3 former Wave 10 concurrency bugs fixed & proved sound.*
 
-### 2. Assumed in Lean 4 & Verified on M5 Ultra Silicon (Live 0-ULP Oracle)
+### 2. Model assumptions and measured M5 Ultra cases
 - **Hardware Instruction Semantics (`HwPrimitives.lean`)**: IEEE-754 binary32 / BF16 rounding, `simd_sum`, `simd_max`, `simd_shuffle_down`, `fast::exp`, `precise::rsqrt`, and Apple M5 NAX `matmul2d` cooperative tensor instructions are modeled as uninterpreted opaque functions (`evalExpr`) with zero algebraic axioms.
 - **Faithfulness of Transcription & Metal Compiler Codegen**: The correspondence between C++/Zig/MSL source text and Lean models, Metal shader compilation flags (`MTLMathModeSafe` / `.precise`), and host-device ABI struct layouts (`comptime` `@sizeOf`/`@offsetOf` checks) are outside Lean's TCB.
 - **Silicon Proof-of-Execution**: Verified directly on 80-core Apple M5 Ultra hardware by:

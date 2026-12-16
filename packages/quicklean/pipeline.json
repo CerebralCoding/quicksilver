@@ -4,14 +4,14 @@
     {
       "name": "source-contracts",
       "role": "generator",
-      "command": ["bash", "extract.sh", "--test"],
+      "command": ["bash", "quicksilver/extract.sh", "--test"],
       "inputs": [],
       "outputs": ["GeneratedAlias.lean", "GeneratedMathOrder.lean", "links.tsv"]
     },
     {
       "name": "lean-audit",
       "role": "verifier",
-      "command": ["bash", "verify.sh"],
+      "command": ["bash", "quicksilver/verify.sh"],
       "inputs": ["GeneratedAlias.lean", "GeneratedMathOrder.lean"],
       "outputs": ["audit.log"]
     }
