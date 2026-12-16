@@ -15,7 +15,7 @@ release="$work/staged release"
 mkdir -p "$release" "$QPK_INSTALL_DIR"
 name="qpk-$version-$target.tar.gz"
 cp "zig-out/packages/$name" "$release/"
-git archive --format=tar.gz HEAD > "$release/qpk-$version-source.tar.gz"
+git archive --format=tar.gz HEAD build.zig build.zig.zon packages/quickpack packages/quickdevice scripts/install-qpk.sh > "$release/qpk-$version-source.tar.gz"
 device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
 openssl genrsa -out "$work/private.pem" 2048
