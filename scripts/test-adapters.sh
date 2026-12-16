@@ -4,18 +4,16 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 export LC_ALL=C
 external=false
-plasm_sha=0a5e0404a11459947e997007fc6a9b57749ad80d
 mlx_sha=f988e354617dee7682d27f78a4eb4d4155428f89
 case ${1:-} in
   --checkout)
     if [[ $# == 3 ]]; then
       case $2 in
         metal) set -- "$@" "$mlx_sha" ;;
-        rdna4) set -- "$@" "$plasm_sha" ;;
       esac
     fi
-    if [[ $# != 4 || ! $2 =~ ^(metal|rdna4)$ || ! $4 =~ ^[0-9a-f]{40}$ ]]; then
-      echo "usage: $0 --checkout metal|rdna4 LOCAL_REPO [FULL_COMMIT]" >&2
+    if [[ $# != 4 || ! $2 =~ ^(metal)$ || ! $4 =~ ^[0-9a-f]{40}$ ]]; then
+      echo "usage: $0 --checkout metal LOCAL_REPO [FULL_COMMIT]" >&2
       exit 2
     fi
     external=true
@@ -25,9 +23,9 @@ case ${1:-} in
     [[ $(git -C "$checkout" rev-parse --verify "$commit^{commit}") = "$commit" ]]
     set -- "$2" ;;
   --pin)
-    if [[ $# == 1 ]]; then set -- --pin "$plasm_sha" "$mlx_sha"; fi
-    if [[ $# != 3 || ! $2 =~ ^[0-9a-f]{40}$ || ! $3 =~ ^[0-9a-f]{40}$ ]]; then
-      echo "usage: $0 --pin [PLASM_COMMIT MLX_SERVE_COMMIT] (40 lowercase hex each)" >&2
+    if [[ $# == 1 ]]; then set -- --pin "$mlx_sha"; fi
+    if [[ $# != 2 || ! $2 =~ ^[0-9a-f]{40}$ ]]; then
+      echo "usage: $0 --pin [MLX_SERVE_COMMIT] (40 lowercase hex each)" >&2
       exit 2
     fi
     cat <<YAML
@@ -35,26 +33,18 @@ package:
   name: external-adapters
   version: 0.1.0
   license: MIT
-kernels:
-  plasm:
-    source: github
-    repo: ROCm/plasm
-    files: [arch/gfx1201]
-    rev: "$2"
-    endpoints: [rdna4]
-    adapter: recipes/adapters/plasm-rdna4.yaml
 libs:
   mlx_serve_primitives:
     source: github
     repo: ddalcu/mlx-serve
     files: [src/mlx, src/kernels]
-    rev: "$3"
+    rev: "$2"
     endpoints: [metal]
     adapter: recipes/adapters/mlx-serve-primitives.yaml
 YAML
     exit 0 ;;
-  ''|metal|rdna4) ;;
-  *) echo "Unsupported adapter endpoint '$1'. Choose metal or rdna4." >&2; exit 2 ;;
+  ''|metal) ;;
+  *) echo "Unsupported adapter endpoint '$1'. Choose metal." >&2; exit 2 ;;
 esac
 if [[ -z ${QPK:-} && -x $root/zig-out/bin/qpk ]]; then QPK=$root/zig-out/bin/qpk; fi
 qpk=$(command -v "${QPK:-qpk}") || { echo "Set QPK to the qpk binary" >&2; exit 2; }
@@ -106,23 +96,14 @@ exercise() (
   cd "$tmp/$endpoint $2"
   mkdir -p recipes upstream
   cp -R "$root/recipes/adapters" recipes/
-  if [[ $endpoint = rdna4 ]]; then
-    name=plasm
-    selection=arch/gfx1201
-    section=kernels
-    overlay=recipes/adapters/plasm-rdna4.yaml
-  else
-    name=mlx_serve_primitives
-    selection="src/mlx, src/kernels"
-    section=libs
-    overlay=recipes/adapters/mlx-serve-primitives.yaml
-  fi
+  name=mlx_serve_primitives
+  selection="src/mlx, src/kernels"
+  section=libs
+  overlay=recipes/adapters/mlx-serve-primitives.yaml
   if "$external"; then
     git -C "$checkout" archive --format=tar "$commit" | tar -xf - -C upstream
     echo "$commit" > revision.txt
-    if [[ $endpoint = rdna4 && ! -d upstream/arch/gfx1201 ]]; then
-      echo "RDNA4 adapter requires arch/gfx1201/" >&2; exit 1
-    elif [[ $endpoint = metal && ! -d upstream/src ]]; then
+    if [[ $endpoint = metal && ! -d upstream/src ]]; then
       echo "Metal primitives adapter requires src/" >&2; exit 1
     fi
   else
@@ -130,16 +111,10 @@ exercise() (
     printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
     echo original > upstream/tune.txt
     echo patched > replacement.txt
-    if [[ $endpoint = rdna4 ]]; then
-      mkdir -p upstream/arch/gfx1201
-      echo '# synthetic kernel' > upstream/arch/gfx1201/fixture.s
-      echo '# unrelated developer target' > upstream/Makefile
-    else
-      echo 'pub const fixture = true;' > upstream/src/mlx/primitive.zig
-      "$qpk" adapt upstream --name "$name" > raw.yaml
-      grep -q 'adapter=raw_asset' raw.yaml
-      echo '# unrelated developer target' > upstream/Makefile
-    fi
+    echo 'pub const fixture = true;' > upstream/src/mlx/primitive.zig
+    "$qpk" adapt upstream --name "$name" > raw.yaml
+    grep -q 'adapter=raw_asset' raw.yaml
+    echo '# unrelated developer target' > upstream/Makefile
   fi
   cp -R upstream original
   cat > quickpack.yaml <<YAML
@@ -163,11 +138,7 @@ YAML
 YAML
   fi
   "$qpk" adapt upstream --name "$name" --overlay "$overlay" > preview.yaml
-  if [[ $endpoint = metal ]]; then
-    grep -q 'include=src' preview.yaml
-  else
-    grep -q 'include=arch/gfx1201' preview.yaml
-  fi
+  grep -q 'include=src' preview.yaml
   if grep -Eq 'entrypoints:|build:' preview.yaml; then
     echo "Unexpected plugin or build inferred for $endpoint sources" >&2
     exit 1
@@ -187,32 +158,12 @@ YAML
   "$qpk" verify
 )
 
-for endpoint in ${1:-metal rdna4}; do
+for endpoint in ${1:-metal}; do
   exercise "$endpoint" one
   exercise "$endpoint" two
   diff -r "$tmp/$endpoint one/first" "$tmp/$endpoint two/first"
 done
 
-# Exercise the shipped device override against the pinned local Git object store.
-if "$external" && [[ $1 == rdna4 && $commit == "$plasm_sha" ]]; then
-  mkdir "$tmp/override"
-  cd "$tmp/override"
-  "$qpk" init consumer
-  cp quickpack.yaml original
-  cp "$root/recipes/rdna4-gfx1201.yaml" profile.yaml
-  device="$root/packages/quickdevice/src/fixtures/gfx1201.yaml"
-  export GIT_CONFIG_COUNT=1 GIT_ALLOW_PROTOCOL=file
-  export GIT_CONFIG_KEY_0="url.file://$checkout.insteadOf"
-  export GIT_CONFIG_VALUE_0=https://github.com/ROCm/plasm.git
-  "$qpk" recipe apply profile.yaml --device "$device" --endpoint rdna4
-  cmp quickpack.yaml original
-  grep -Fq "$plasm_sha" quickpack.lock
-  test -d .quickpack/kernels/plasm/arch/gfx1201
-  test ! -e .quickpack/kernels/plasm/Makefile
-  test ! -e .quickpack/kernels/plasm/arch/gfx950
-  "$qpk" verify
-  GIT_ALLOW_PROTOCOL= "$qpk" install --offline --recipe profile.yaml --device "$device" --endpoint rdna4
-fi
 
 # Only execute the reviewed, installed primitive when explicitly requested.
 if [[ ${RUN_METAL_GPU:-0} == 1 ]]; then

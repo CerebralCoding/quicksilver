@@ -11,7 +11,6 @@ qpk adapt upstream --name mlx_serve_primitives --overlay recipes/adapters/mlx-se
 ```
 
 - [Metal primitives](../recipes/adapters/mlx-serve-primitives.yaml) keeps the repository root for attribution and exposes src as source metadata. Use this pattern for header trees, loose Zig files or other projects without a package manifest. Explicit raw_asset suppresses inferred commands and libraries even when a developer Makefile exists. Explicit entrypoints or consumer build overrides can still request execution.
-- [RDNA4](../recipes/adapters/plasm-rdna4.yaml) exposes arch/gfx1201 as source metadata. The pinned tree has a Makefile and lacks a root CMakeLists.txt. Keeping the repository root preserves LICENSE.
 - Generic overlay or omitted kind retains marker inference. A device recipe belongs in the device selection flow. Passing one as an adapter is rejected.
 
 ## Reproduce the source checks
@@ -28,19 +27,17 @@ The [pinned consumer manifest](../recipes/adapters/pinned-example.yaml) uses the
 
 | Target | Commit | Source directory |
 |---|---|---|
-| RDNA4 | [ROCm/plasm 0a5e0404a11459947e997007fc6a9b57749ad80d](https://github.com/ROCm/plasm/commit/0a5e0404a11459947e997007fc6a9b57749ad80d) | [arch/gfx1201](https://github.com/ROCm/plasm/tree/0a5e0404a11459947e997007fc6a9b57749ad80d/arch/gfx1201) |
 | Metal | [ddalcu/mlx-serve f988e354617dee7682d27f78a4eb4d4155428f89](https://github.com/ddalcu/mlx-serve/commit/f988e354617dee7682d27f78a4eb4d4155428f89) | [src](https://github.com/ddalcu/mlx-serve/tree/f988e354617dee7682d27f78a4eb4d4155428f89/src) |
 
 For approved local repositories containing these commits, checkout mode exports committed files with git archive, excluding working tree edits and submodule contents. It uses local path dependencies and records revision.txt separately from the path lock. Synthetic patches only apply to synthetic fixtures.
 
 ```sh
 export QPK_KEEP_EVIDENCE=1
-scripts/test-adapters.sh --checkout rdna4 "$PLASM_DIR"
 scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
 scripts/test-adapters.sh --pin > external-example.yaml
 ```
 
-Use the generated manifest as quickpack.yaml in a fresh consumer alongside recipes/adapters. To override both revisions, supply two full lowercase SHAs to --pin in plasm then mlx-serve order. Overrides receive syntax checks only. The shipped rdna4-gfx1201.yaml override selects the same pinned source tree. When using a custom revision, update the recipe too or omit it so the recipe cannot override that choice.
+Pass one full lowercase mlx-serve commit SHA to `--pin` to override the example. Quickpack checks its syntax only.
 
 For CI, run `bash scripts/test-adapters.sh` after building qpk. The default path compares --pin output against the checked-in example and uses synthetic sources without GitHub credentials. All harness installs request --no-build. Preserve the printed evidence directories. Record actual hardware, toolchain, compiled library hashes, exported symbols and execution results separately before claiming runtime support.
 
@@ -48,11 +45,10 @@ For CI, run `bash scripts/test-adapters.sh` after building qpk. The default path
 
 For Git, GitHub and local path sources, `files` is a list of literal root-relative paths. Directories retain their internal layout. Do not combine this list with `subdir`. Missing paths, overlaps, traversal and symlinked roots are rejected. Quickpack preserves root license and notice files and scans the entire installed selection. The adapter's include path only describes the consumer include root.
 
-On eigen-mac512-1 both revisions above passed two clean workspaces with two installs each. Each replay compared the synthesized manifest, lock, notices and complete inventory. A direct GitHub installation for each target also passed verification and offline replay.
+On eigen-mac512-1 the Metal revision passed two clean workspaces with two installs each. Each replay compared the synthesized manifest, lock, notices and complete inventory. A direct GitHub installation also passed verification and offline replay.
 
 | Target | Selection | Inventory entries | Installed SHA-256 |
 | --- | --- | ---: | --- |
-| RDNA4 | arch/gfx1201 | 292 | `46f9a706cf3dca30045be6beccbf01646496b1f266a076b67ca187e4855528c1` |
 | Metal | src/mlx, src/kernels | 246 | `2b8522b3119537482cc4644afc6e22448f931c8208e0163f0db78d33affa8dd8` |
 
 The inventory checks above operate on source packages. Hardware checks run separately.

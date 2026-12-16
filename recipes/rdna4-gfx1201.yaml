@@ -25,9 +25,10 @@ overrides:
     plasm:
       source: github
       repo: ROCm/plasm
-      rev: "0a5e0404a11459947e997007fc6a9b57749ad80d"
-      files: [arch/gfx1201]
+      rev: main
       endpoints: [rdna4, hip]
       adapter:
-        kind: raw_asset
-        include: arch/gfx1201
+        kind: cmake
+        language: cpp
+        include: include
+        build: "cmake -B build -DROCM_TARGET=gfx1201 && cmake --build build -j"
