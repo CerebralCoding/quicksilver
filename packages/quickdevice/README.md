@@ -26,4 +26,4 @@ Repeated `--recipe` arguments preserve caller order. JSON returns one object for
 
 Use `runtime_abi` and `driver_version` for exact string equality. The runtime ABI must be supplied by a declaration. A `min_driver_version` accepts one to four decimal components and an optional matching family prefix such as `ROCm 6.9`. Missing trailing components count as zero. The macOS Metal version string is inferred from OS support. It does not identify a vendor driver build.
 
-The CI workflow uses the same Zig distribution SHA256 repository variables as the qpk release workflow.
+The Quickdevice workflow is a manual three-host native probe matrix (`workflow_dispatch`). It pins the same literal Zig 0.17.1 distribution SHA-256 hashes as the qpk release workflow; if the `QPK_ZIG_*_SHA256` repository variables are configured, they must match those hashes. Pull-request CI in `.github/workflows/ci.yml` runs the headless tests: the unit tests, `zig build quickdevice-test` and `test-selection.py`.

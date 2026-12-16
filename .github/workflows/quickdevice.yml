@@ -1,5 +1,7 @@
 name: Quickdevice
 on:
+  # Manual three-host native probe matrix. Pull-request CI runs the headless
+  # Quickdevice tests in ci.yml.
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,9 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: macos-15, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos, pin: QPK_ZIG_MAC_ARM64_SHA256}
-          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, pin: QPK_ZIG_LINUX_X64_SHA256}
-          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, pin: QPK_ZIG_LINUX_ARM64_SHA256}
+          # Zig 0.17.1 distribution pins from https://ziglang.org/download/index.json
+          - {runner: macos-15, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos, pin: QPK_ZIG_MAC_ARM64_SHA256, sha256: "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"}
+          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, pin: QPK_ZIG_LINUX_X64_SHA256, sha256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, pin: QPK_ZIG_LINUX_ARM64_SHA256, sha256: "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -19,10 +22,15 @@ jobs:
           persist-credentials: false
       - name: Verify native host and pinned Zig 0.17.1 distribution
         env:
-          SHA256: ${{ vars[matrix.pin] }}
+          SHA256: ${{ matrix.sha256 }}
+          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
         run: |
           test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
           [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
+            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
+            exit 1
+          fi
           cd "$RUNNER_TEMP"
           dist=zig-${{ matrix.zig }}-0.17.1
           curl -fsSL --proto '=https' "https://ziglang.org/download/0.17.1/$dist.tar.xz" -o zig.tar.xz
