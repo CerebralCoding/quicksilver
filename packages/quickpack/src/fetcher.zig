@@ -1461,6 +1461,34 @@ const ResolvedNode = struct {
     }
 };
 
+fn selected(filter: []const []const u8, name: []const u8) bool {
+    for (filter) |item| if (std.mem.eql(u8, item, name)) return true;
+    return false;
+}
+
+fn detachRoots(a: Allocator, lf: *manifest.Lockfile, project: []const u8, filter: []const []const u8) Allocator.Error!void {
+    var keep: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer keep.deinit(a);
+    try keep.put(a, project, {});
+    var at: usize = 0;
+    while (at < keep.count()) : (at += 1) {
+        const parent = keep.keys()[at];
+        for (lf.entries.items) |*e| {
+            if (at == 0 and selected(filter, e.name)) continue;
+            if (e.hasRequester(parent)) try keep.put(a, e.name, {});
+        }
+    }
+    for (lf.entries.items) |*e| {
+        var i = e.required_by.items.len;
+        while (i != 0) {
+            i -= 1;
+            const parent = e.required_by.items[i];
+            if (!keep.contains(parent) or (std.mem.eql(u8, parent, project) and selected(filter, e.name)))
+                lf.allocator.free(e.required_by.orderedRemove(i));
+        }
+    }
+}
+
 const GraphResolver = struct {
     const Frame = struct { project: manifest.Manifest, parent: []const u8, next: usize = 0 };
 
@@ -1535,9 +1563,51 @@ const GraphResolver = struct {
 
     // Never replace a materialized node when a later branch needs a different
     // version. Its outgoing edges describe the version already on disk.
-    fn slot(self: *GraphResolver, dep: *const manifest.DepSpec, identity: [32]u8, requester: []const u8, buf: *[128]u8) FetchError![]const u8 {
+    // Reserve every slot still reachable from an untouched root. Discard
+    // stale requester edges but keep unreachable entries as Git pin candidates.
+    fn retainOthers(self: *GraphResolver, project: []const u8, filter: []const []const u8) FetchError!void {
+        const a = self.allocator;
+        try detachRoots(a, self.lockfile, project, filter);
+        for (self.lockfile.entries.items) |*e| {
+            if (e.required_by.items.len == 0) continue;
+            const digest = e.identity_sha256 orelse {
+                std.debug.print("qpk: run a full install to refresh legacy dependency identities\n", .{});
+                return FetchError.DependencyVersionConflict;
+            };
+            const key = try a.dupe(u8, e.name);
+            errdefer a.free(key);
+            var identity: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&identity, &digest) catch return FetchError.HashMismatch;
+            const name = try a.dupe(u8, e.name);
+            var node: ResolvedNode = .{
+                .name = name, .identity = identity, .kind = e.kind, .source = e.source,
+                .install_path = a.dupe(u8, e.install_path) catch |err| {
+                    a.free(name);
+                    return err;
+                },
+            };
+            errdefer node.deinit(a);
+            if (e.version) |v| node.resolved_version = try a.dupe(u8, v);
+            for (e.required_by.items) |parent| try node.appendRequirement(a, parent, null);
+            try self.resolved_nodes.put(a, key, node);
+        }
+    }
+
+    fn slot(self: *GraphResolver, dep: *const manifest.DepSpec, identity: [32]u8, requester: []const u8, transitive: bool, buf: *[128]u8) FetchError![]const u8 {
         const marker = "__qpk_";
         if (std.mem.indexOf(u8, dep.name, marker) != null) return FetchError.MissingSourceField;
+        // After removing a major version the only compatible slot can be
+        // a suffixed one. Direct roots always own their unsuffixed name.
+        if (transitive and dep.version != null) {
+            var it = self.resolved_nodes.iterator();
+            while (it.next()) |item| {
+                const n = item.value_ptr;
+                if (!std.mem.eql(u8, &identity, &n.identity)) continue;
+                const version = n.resolved_version orelse continue;
+                if (semver.satisfies(self.allocator, version, dep.version.?) catch return FetchError.InvalidVersion)
+                    return item.key_ptr.*;
+            }
+        }
         const first = self.resolved_nodes.getPtr(dep.name) orelse return dep.name;
         const same = std.mem.eql(u8, &identity, &first.identity);
         const range = dep.version;
@@ -1548,15 +1618,6 @@ const GraphResolver = struct {
             (dep.kind == .lib or dep.kind == .asset or dep.kind == .model or dep.kind == .weight) and
             (dep.source == .git or dep.source == .github or !same))
         {
-            // Reuse a compatible alternate before creating another flat sibling.
-            var it = self.resolved_nodes.iterator();
-            while (it.next()) |item| {
-                const n = item.value_ptr;
-                if (!std.mem.eql(u8, &identity, &n.identity)) continue;
-                const version = n.resolved_version orelse continue;
-                if (semver.satisfies(self.allocator, version, range.?) catch return FetchError.InvalidVersion)
-                    return item.key_ptr.*;
-            }
             var h = std.crypto.hash.sha2.Sha256.init(.{});
             h.update(&identity);
             h.update(range.?);
@@ -1596,7 +1657,7 @@ const GraphResolver = struct {
 
         const identity = try installIdentity(self.allocator, dep);
         var buf: [128]u8 = undefined;
-        const key = try self.slot(dep, identity, requester_name, &buf);
+        const key = try self.slot(dep, identity, requester_name, is_transitive, &buf);
         if (self.resolved_nodes.getPtr(key)) |existing| {
             try existing.appendRequirement(self.allocator, requester_name, dep.version);
             const locked = self.lockfile.findEntryMut(key) orelse return FetchError.IoFailed;
@@ -1648,6 +1709,7 @@ const GraphResolver = struct {
         errdefer if (lock_owned) lock_ent.deinit(self.allocator);
 
         lock_ent.transitive = is_transitive;
+        lock_ent.identity_sha256 = std.fmt.bytesToHex(identity, .lower);
         if (!is_transitive) lock_ent.request_sha256 = try requestDigest(self.allocator, dep, self.active_endpoint, self.options);
         try lock_ent.addRequester(self.allocator, requester_name);
 
@@ -1760,17 +1822,9 @@ pub fn installManifestDeps(
     };
     defer resolver.deinit();
 
+    if (filter_names.len > 0) try resolver.retainOthers(root_manifest.name, filter_names);
     for (root_manifest.deps.items) |*d| {
-        if (filter_names.len > 0) {
-            var want = false;
-            for (filter_names) |fnm| {
-                if (std.mem.eql(u8, fnm, d.name)) {
-                    want = true;
-                    break;
-                }
-            }
-            if (!want) continue;
-        }
+        if (filter_names.len > 0 and !selected(filter_names, d.name)) continue;
         try resolver.visitDep(d, root_manifest.name, false);
     }
     std.mem.reverse(GraphResolver.Frame, resolver.frames.items);
@@ -1932,26 +1986,10 @@ fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile
 
 // Compute reachability from project edges, not reference counts. An orphaned
 // cycle can still have positive inbound counts at every node.
-fn removeRoot(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const u8, removed: []const u8, stage: []const u8) !usize {
-    var reachable: std.StringArrayHashMapUnmanaged(void) = .empty;
-    try reachable.put(a, project, {});
-    var at: usize = 0;
-    while (at < reachable.count()) : (at += 1) {
-        const parent = reachable.keys()[at];
-        for (lf.entries.items) |*e| {
-            if (std.mem.eql(u8, parent, project) and std.mem.eql(u8, e.name, removed)) continue;
-            if (e.hasRequester(parent)) try reachable.put(a, e.name, {});
-        }
-    }
+fn pruneStore(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const u8, removed: []const []const u8, stage: []const u8) !usize {
+    try detachRoots(a, lf, project, removed);
     const cwd = std.Io.Dir.cwd();
     for (lf.entries.items) |*e| {
-        var i = e.required_by.items.len;
-        while (i != 0) {
-            i -= 1;
-            const parent = e.required_by.items[i];
-            const drop = std.mem.eql(u8, parent, project) and std.mem.eql(u8, e.name, removed);
-            if (drop or !reachable.contains(parent)) lf.allocator.free(e.required_by.orderedRemove(i));
-        }
         if (e.required_by.items.len == 0) {
             const path = try childPath(a, try childPath(a, stage, e.kind.storeSubdir()), e.name);
             if (!manifest.isSafeName(e.name)) return error.InvalidPath;
@@ -2025,10 +2063,14 @@ pub fn installTransactional(
     opts.store_root = stage;
     opts.enforce_approval = true;
     const count = if (options.remove_root) |name|
-        try removeRoot(a, io, lf, m.name, name, stage)
+        try pruneStore(a, io, lf, m.name, &.{name}, stage)
     else
         try installManifestDeps(allocator, io, m, lf, filter, endpoint, opts);
-    if (filter.len == 0) lf.pruneUnvisited();
+    if (filter.len == 0) {
+        lf.pruneUnvisited();
+    } else if (options.remove_root == null) {
+        _ = try pruneStore(a, io, lf, m.name, &.{}, stage);
+    }
     try verifyGeneration(allocator, stage, lf);
 
     if (options.request) |request| {
@@ -2050,7 +2092,12 @@ pub fn installTransactional(
         e.install_path = logical;
     }
     // A filtered operation can still cover the entire active project.
-    const complete = for (m.deps.items) |*d| {
+    const no_extra_roots = for (lf.entries.items) |*entry| {
+        if (!entry.hasRequester(m.name)) continue;
+        const root = m.findDepConst(entry.name) orelse break false;
+        if (!root.matchesEndpoint(endpoint)) break false;
+    } else true;
+    const complete = no_extra_roots and for (m.deps.items) |*d| {
         if (!d.matchesEndpoint(endpoint)) continue;
         const e = lf.findEntry(d.name) orelse break false;
         const request = e.request_sha256 orelse break false;

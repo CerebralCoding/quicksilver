@@ -49,6 +49,16 @@ cp quickpack.lock before
 cmp before quickpack.lock
 "$qpk" verify
 echo 'Flat versions, deduplication, deep chain, cycle and lock replay passed'
+# A named install cannot steal another branch's shared slot.
+"$qpk" install a2
+cmp before quickpack.lock
+"$qpk" install --offline
+"$qpk" update b1
+for major in 1 2; do
+  slot=$("$qpk" path shared --from a$major)
+  test "$slot" = "$("$qpk" path shared --from b$major)"
+  cmp "$slot/quickpack.yaml" v$major/quickpack.yaml
+done
 # A shared child survives its first parent. Removing the last parent drops
 # its slot and removing the only root of a cycle drops the entire cycle.
 one=$("$qpk" path shared --from a1)
@@ -63,3 +73,7 @@ test "$two" = "$("$qpk" path shared --from a2)"
 test ! -d .quickpack/libs/chain70
 "$qpk" install --offline
 "$qpk" verify
+"$qpk" install a2
+test "$two" = "$("$qpk" path shared --from a2)"
+test "$two" = "$("$qpk" path shared --from b2)"
+test "$(find .quickpack/libs -name 'shared*' -type d | wc -l)" -eq 1

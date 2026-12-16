@@ -11,3 +11,11 @@ For example, if a and b use the same shared 1.x release and c requires 2.x, a an
 The resolver considers the requested source, subdirectory, build and patch inputs before sharing an installed version. It reuses already selected compatible versions. It does not globally minimize versions by downgrading earlier selections. A single path containing only 1.x cannot supply 2.x. Provide separate versioned sources or use versioned Git tags. Backend and kernel slots remain singletons. A distinct library directory does not guarantee that a native loader can mix incompatible ABIs in one process.
 
 The graph walk uses a heap stack and has no fixed 32-level recursion limit. The 4 MiB lockfile limit still applies.
+
+## Partial installs and updates
+
+Run `qpk install ../math ../codec` to add both sources in one generation. A missing source or rejected license aborts the batch. Use `qpk add ../codec --name codec_v2` for a second source with the same inferred name.
+
+A named install reserves slots reachable from untouched project roots. Reinstalling a parent reuses compatible shared children even when only a suffixed slot remains. The lock records the installation identity for sharing and each root's request digest for frozen replay. Run an unfiltered `qpk install` to migrate older locks missing identities or reconcile changes to unrelated roots before offline use.
+
+For Git branches and tags, a regular install reuses the recorded commit while the repository, subdirectory and selector match. Run `qpk update` to follow a moved ref. Changing the selector explicitly also requests a fresh resolution.
