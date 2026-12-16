@@ -6,11 +6,25 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
+  route:
+    uses: ./.github/workflows/darkbloom-route.yml
+    permissions: {}
+    with:
+      lanes: |
+        build-and-test-macos macos_arm64 macos-15
+        lean-proofs macos_arm64 macos-15
+
   build-and-test-macos:
-    runs-on: macos-15
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['build-and-test-macos'] }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
         run: |
@@ -81,9 +95,12 @@ jobs:
 
   lean-proofs:
     name: Lean 4 formal proofs (MLX 0.33.0 pin)
-    runs-on: macos-15
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['lean-proofs'] }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Zig and verify Metal frontend
         run: |
