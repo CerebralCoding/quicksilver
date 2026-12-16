@@ -22,7 +22,7 @@ Flatness applies to package roots. Preserve upstream layouts within each package
 | linux-x86_64 | Cross-build, archive extraction and binary comparison | Native CLI, profile, installer and recovery tests |
 | linux-arm64 | Cross-build, archive extraction and binary comparison | Native CLI, profile, installer and recovery tests |
 
-The release workflow builds qpk 0.6.0 and Quickdevice 0.1.0 with Zig 0.17.1. Before release, provision independently verified toolchain hashes in QPK_ZIG_MAC_ARM64_SHA256, QPK_ZIG_LINUX_X64_SHA256 and QPK_ZIG_LINUX_ARM64_SHA256. Configure the protected qpk-release environment with QPK_SIGNING_KEY_PEM and QPK_RELEASE_PUBLIC_PEM. Dispatch a staging rehearsal first. Public publishing is a separate tag operation.
+The release workflow builds qpk 0.6.0 and Quickdevice 0.1.0 with Zig 0.17.1. The release workflow pins the three distribution hashes. If configured, QPK_ZIG_MAC_ARM64_SHA256, QPK_ZIG_LINUX_X64_SHA256 and QPK_ZIG_LINUX_ARM64_SHA256 must match them. Configure the protected qpk-release environment with QPK_SIGNING_KEY_PEM and QPK_RELEASE_PUBLIC_PEM. Dispatch a staging rehearsal first. Public publishing is a separate tag operation.
 
 After a signed release is available, obtain the publisher key independently and use the installer from a reviewed checkout.
 
@@ -54,3 +54,9 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 ```
 
 Use a known digest from the publisher. A direct file needs license evidence, for example an SPDX header in a supported text file. The archive form extracts the named subdirectory. Local directories are copied, so edits to the installed copy do not edit the source. Use a full install before frozen replay when only some roots have been installed.
+
+## Reproduce acceptance
+
+Run `bash scripts/test-qpk-acceptance.sh` after building both tools. To test an unpacked pair, set QPK and QUICKDEVICE to their absolute paths. The script uses a temporary home and project, prints the evidence directory, and records executable digests, versions, source inventories, manifest and lock hashes, build decisions, failed operations and rollback. The CI rehearsal uploads a separate receipt per platform. Staging uses throwaway signing keys and never publishes a release.
+
+Use `qpk gc --dry-run` to inspect unreachable history before `qpk gc`. An active rollback chain remains protected. To keep an unrelated history generation, place a `.pin` marker in that slot. Test crash and disk-full handling with `bash scripts/check-qpk-recovery.sh`, which builds a separate executable with fault injection.

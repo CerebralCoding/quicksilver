@@ -3,11 +3,11 @@
 # Obtain the RSA public key independently from the release administrator.
 # --release-dir DIR uses an offline copy of the same signed release.
 set -euo pipefail
-exec python3 - "$@" <<'PY'
+exec python3 -I - "$@" <<'PY'
 import argparse, fcntl, hashlib, json, os, platform, re, shutil, subprocess, tarfile, tempfile
 from pathlib import Path
 
-parser = argparse.ArgumentParser()
+parser = argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--version', required=True)
 parser.add_argument('--release-dir', type=Path)
 parser.add_argument('--from-source', action='store_true')
@@ -65,6 +65,21 @@ def unpack(archive, root):
             else:
                 raise SystemExit('unsupported archive entry ' + member.name)
 
+def require_native(path):
+    # Reject foreign binaries even on hosts with transparent emulation.
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit('missing regular executable ' + path.name)
+    with path.open('rb') as stream:
+        header = stream.read(20)
+    if target == 'darwin-arm64':
+        valid = header[:8] == bytes.fromhex('cffaedfe 0c000001')
+    else:
+        machine = 183 if target == 'linux-arm64' else 62
+        valid = (header[:6] == bytes.fromhex('7f454c46 0201') and
+                 header[18:20] == machine.to_bytes(2, 'little'))
+    if not valid:
+        raise SystemExit('wrong architecture for ' + path.name + ', expected ' + target)
+
 def activate():
     # Serialize writers and retain the previous pair until both renames succeed.
     with (dest/'.qpk-install.lock').open('a') as lock:
@@ -119,12 +134,18 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
     else:
         unpack(archive, binaries)
     for tool in tools:
+        require_native(binaries/tool)
+    for tool in tools:
         result = subprocess.check_output([binaries/tool,'--version'], stderr=subprocess.STDOUT, text=True)
         expected = version if tool == 'qpk' else proof['quickdevice']
         if result.split()[:2] != [tool, expected]:
             raise SystemExit('wrong version for ' + tool)
     profile = subprocess.check_output([binaries/'quickdevice','probe','--no-overlay','--no-metal','--json'])
-    if not isinstance(json.loads(profile), dict):
+    data = json.loads(profile)
+    host_os, arch = target.split('-')
+    if (not isinstance(data, dict) or data.get('schema_version') != 1 or
+            data.get('os') != {'darwin':'macos', 'linux':'linux'}[host_os] or
+            data.get('arch') != arch or data.get('provenance', {}).get('arch') != 'host'):
         raise SystemExit('invalid device profile')
     activate()
 print(f'Installed qpk {version} and quickdevice in {dest}')

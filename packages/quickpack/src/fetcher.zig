@@ -875,14 +875,17 @@ pub fn installDepWithOptions(
                 computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}//{s}", .{ src_p, subdir });
             } else {
+                const src_z = try allocator.dupeSentinel(u8, src_p, 0);
+                defer allocator.free(src_z);
+                const kind = lstatFileTypeZ(src_z.ptr) orelse {
+                    std.debug.print("qpk: local dependency '{s}' not found or inaccessible at '{s}'\n", .{dep.name, src_p});
+                    return FetchError.MissingSourceField;
+                };
                 const source_real = try realpathAlloc(allocator, src_p);
                 defer allocator.free(source_real);
                 const parent_real = try realpathAlloc(allocator, parent_dir);
                 defer allocator.free(parent_real);
                 if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
-                const src_z = try allocator.dupeSentinel(u8, src_p, 0);
-                defer allocator.free(src_z);
-                const kind = lstatFileTypeZ(src_z.ptr) orelse return FetchError.MissingSourceField;
                 cwd.deleteTree(io, install_rel) catch return FetchError.IoFailed;
                 if (kind == std.c.S.IFREG) {
                     cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;

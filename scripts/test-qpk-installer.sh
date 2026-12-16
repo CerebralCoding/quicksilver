@@ -4,6 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version=${1:?version}
 target=${2:?target}
+case "$(uname -s)-$(uname -m)/$target" in
+  Darwin-arm64/darwin-arm64|Linux-aarch64/linux-arm64|Linux-x86_64/linux-x86_64) ;;
+  *) echo "Native host required for $target" >&2; exit 1 ;;
+esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export QPK_INSTALL_DIR="$work/bin with spaces" QPK_RELEASE_KEY="$work/public.pem"
@@ -41,10 +45,20 @@ if install_staged; then echo 'expected activation failure' >&2; exit 1; fi
 cmp "$work/quickdevice" "$QPK_INSTALL_DIR/quickdevice"
 rmdir "$QPK_INSTALL_DIR/qpk"
 cp "$work/qpk" "$QPK_INSTALL_DIR/qpk"
+case_name=untrusted-publisher
+openssl genrsa -out "$work/other.pem" 2048
+openssl dgst -sha256 -sign "$work/other.pem" -out "$release/SHA256SUMS.sig" "$release/SHA256SUMS"
+expect_failure
 case_name=signature
 printf bad > "$release/SHA256SUMS.sig"
 expect_failure
 sign_release
+case_name=tampered-source
+source_archive="$release/qpk-$version-source.tar.gz"
+mv "$source_archive" "$work/original.tar.gz"
+head -c 40 "$work/original.tar.gz" > "$source_archive"
+expect_failure --from-source
+mv "$work/original.tar.gz" "$source_archive"
 case_name=partial
 head -c 40 "zig-out/packages/$name" > "$release/$name"
 expect_failure
@@ -54,6 +68,17 @@ mkdir "$work/wrong"
 tar -xzf "zig-out/packages/$name" -C "$work/wrong" quickdevice
 printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\363\000' > "$work/wrong/qpk"
 chmod +x "$work/wrong/qpk"
+COPYFILE_DISABLE=1 tar -czf "$release/$name" -C "$work/wrong" qpk quickdevice
+sign_release
+expect_failure
+case_name=script-masquerading-as-cli
+printf '#!/bin/sh\necho "qpk %s"\n' "$version" > "$work/wrong/qpk"
+COPYFILE_DISABLE=1 tar -czf "$release/$name" -C "$work/wrong" qpk quickdevice
+sign_release
+expect_failure
+case_name=unsafe-archive
+rm "$work/wrong/qpk"
+ln -s /bin/sh "$work/wrong/qpk"
 COPYFILE_DISABLE=1 tar -czf "$release/$name" -C "$work/wrong" qpk quickdevice
 sign_release
 expect_failure

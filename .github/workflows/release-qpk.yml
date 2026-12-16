@@ -1,5 +1,13 @@
 name: Release Quickpack
 on:
+  pull_request:
+    paths:
+      - 'packages/quickpack/**'
+      - 'packages/quickdevice/**'
+      - 'scripts/*qpk*'
+      - 'scripts/test-adapters.sh'
+      - 'recipes/adapters/**'
+      - '.github/workflows/release-qpk.yml'
   push:
     tags: ['qpk-v*']
   workflow_dispatch: {} # rehearsal only
@@ -8,43 +16,77 @@ permissions:
   contents: read
 
 jobs:
+  route:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/darkbloom-route.yml
+    permissions: {}
+    with:
+      lanes: |
+        darwin-arm64 macos_arm64 macos-15
+        linux-arm64 linux_arm64 ubuntu-24.04-arm
+
   stage:
+    needs: route
+    timeout-minutes: 45
+    # Zig 0.17.1 distribution pins from https://ziglang.org/download/index.json
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {runner: macos-15, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos, pin: QPK_ZIG_MAC_ARM64_SHA256}
-          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, pin: QPK_ZIG_LINUX_X64_SHA256}
-          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, pin: QPK_ZIG_LINUX_ARM64_SHA256}
-    runs-on: ${{ matrix.runner }}
+          - {runner: macos-15, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos, pin: QPK_ZIG_MAC_ARM64_SHA256, sha256: "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"}
+          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, pin: QPK_ZIG_LINUX_X64_SHA256, sha256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, pin: QPK_ZIG_LINUX_ARM64_SHA256, sha256: "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - name: Verify native host and pinned Zig 0.17.1 distribution
         env:
-          SHA256: ${{ vars[matrix.pin] }}
+          SHA256: ${{ matrix.sha256 }}
+          CONFIGURED_PIN: ${{ vars[matrix.pin] }}
         run: |
           test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
           [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
-          cd "$RUNNER_TEMP"
+          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
+            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
+            exit 1
+          fi
+          cd "$(mktemp -d "$RUNNER_TEMP/qpk.XXXXXX")"
           dist=zig-${{ matrix.zig }}-0.17.1
           curl -fsSL --proto '=https' "https://ziglang.org/download/0.17.1/$dist.tar.xz" -o zig.tar.xz
           echo "$SHA256  zig.tar.xz" | shasum -a 256 -c -
           tar -xf zig.tar.xz
           echo "$PWD/$dist" >> "$GITHUB_PATH"
+      - name: Run native Quickpack and Quickdevice tests
+        run: |
+          test "$(zig version)" = 0.17.1
+          zig test packages/quickpack/src/tests.zig -lc
+          zig build quickdevice-test
       - name: Rehearse binary and source installation
         run: |
           version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             test "$GITHUB_REF_NAME" = "qpk-v$version"
           fi
+          echo "QPK_VERSION=$version" >> "$GITHUB_ENV"
           scripts/package-qpk.sh ${{ matrix.target }}
           scripts/test-qpk-installer.sh "$version" ${{ matrix.target }}
+      - name: Verify the packaged CLIs in an isolated project
+        run: |
+          mkdir -p "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cd "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tar -xzf "$GITHUB_WORKSPACE/zig-out/packages/qpk-$QPK_VERSION-${{ matrix.target }}.tar.gz"
+          QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice" bash "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/qpk-evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: acceptance-${{ matrix.target }}
+          path: qpk-evidence
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qpk-${{ matrix.target }}
-          path: zig-out/packages/*.tar.gz
+          path: zig-out/packages/qpk-${{ env.QPK_VERSION }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   publish:
@@ -75,6 +117,9 @@ jobs:
             --arg commit "$(git rev-parse HEAD)" --arg quickdevice "$device" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
             '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1"}' > provenance.json
+          for target in darwin-arm64 linux-arm64 linux-x86_64; do
+            test -s "qpk-$version-$target.tar.gz"
+          done
           sha256sum qpk-"$version"-{darwin-arm64,linux-arm64,linux-x86_64,source}.tar.gz provenance.json > SHA256SUMS
       - name: Sign with protected RSA key and verify publisher pin
         env:
@@ -90,6 +135,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
+          version=${GITHUB_REF_NAME#qpk-v}
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Quickpack $GITHUB_REF_NAME" --generate-notes \
-            SHA256SUMS SHA256SUMS.sig provenance.json qpk-*.tar.gz
+            SHA256SUMS SHA256SUMS.sig provenance.json qpk-"$version"-{darwin-arm64,linux-arm64,linux-x86_64,source}.tar.gz
