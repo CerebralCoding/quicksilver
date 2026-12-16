@@ -36,6 +36,7 @@ QS_HIDDEN const char* qs_metal_last_error(void);
 QS_HIDDEN void* qs_device_default(void);
 QS_HIDDEN void qs_device_release(void* dev);
 QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info);
+QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap);
 
 QS_HIDDEN void* qs_queue_create(void* dev);
 QS_HIDDEN void qs_queue_release(void* queue);
@@ -49,6 +50,14 @@ QS_HIDDEN void* qs_buffer_retain(void* buf);
 QS_HIDDEN void qs_buffer_release(void* buf);
 QS_HIDDEN void* qs_buffer_contents(void* buf);
 QS_HIDDEN size_t qs_buffer_length(void* buf);
+
+QS_HIDDEN int qs_library_register_precompiled(
+    const uint8_t source_sha256[32],
+    uint32_t lang_ver,
+    int math_mode,
+    const void* metallib_bytes,
+    size_t metallib_len);
+QS_HIDDEN int qs_library_precompiled_count(void);
 
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,
@@ -68,6 +77,8 @@ QS_HIDDEN void qs_shared_event_signal_cpu(void* ev, uint64_t value);
 QS_HIDDEN void* qs_cmdbuf_begin(void* queue, int unretained);
 QS_HIDDEN int qs_cmdbuf_wait_shared_event(void* cb, void* shared_event, uint64_t value);
 QS_HIDDEN int qs_cmdbuf_signal_shared_event(void* cb, void* shared_event, uint64_t value);
+QS_HIDDEN int qs_cmdbuf_blit_copy(void* cb, void* src_buf, size_t src_off, void* dst_buf, size_t dst_off, size_t len);
+QS_HIDDEN int qs_cmdbuf_blit_fill(void* cb, void* dst_buf, size_t dst_off, size_t len, uint8_t value);
 
 QS_HIDDEN void* qs_cmdbuf_begin_compute(void* cb);
 QS_HIDDEN void* qs_cmdbuf_begin_compute_concurrent(void* cb);

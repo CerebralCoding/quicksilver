@@ -1,0 +1,48 @@
+package:
+  name: quickbatch
+  version: 0.1.0
+  kind: lib
+  header: include/quickbatch.h
+  description: "Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache (libquickbatch) for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquickbatch.dylib
+    symbol: qb_version
+    build: zig build -Doptimize=ReleaseFast
+  macos-arm64:
+    library: zig-out/lib/libquickbatch.dylib
+    symbol: qb_version
+    build: zig build -Doptimize=ReleaseFast
+  metal:
+    library: zig-out/lib/libquickbatch.dylib
+    symbol: qb_version
+    build: zig build -Doptimize=ReleaseFast
+  linux-x86_64:
+    library: zig-out/lib/libquickbatch.so
+    symbol: qb_version
+    build: zig build -Doptimize=ReleaseFast
+  linux-arm64:
+    library: zig-out/lib/libquickbatch.so
+    symbol: qb_version
+    build: zig build -Doptimize=ReleaseFast
+  cuda:
+    library: zig-out/lib/libquickbatch.so
+    symbol: qb_version
+    build: zig build -Doptimize=ReleaseFast
+  rdna4:
+    library: zig-out/lib/libquickbatch.so
+    symbol: qb_version
+    build: zig build -Doptimize=ReleaseFast
+  hip:
+    library: zig-out/lib/libquickbatch.so
+    symbol: qb_version
+    build: zig build -Doptimize=ReleaseFast
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+  test: zig build test

@@ -4,6 +4,10 @@
 
 ---
 
+## Reading guide
+
+This document preserves the original Metal migration rationale and benchmark context. For new work use the [engineering roadmap](EPIC.md), [Lean verification epic](LEAN-EPIC.md), [Metal execution design](METAL-DESIGN.md) and [Quickpack installation design](QUICKPACK-DESIGN.md). The execution design governs asynchronous lifetime and replay safety where the original walkthrough omits details.
+
 ## Summary
 
 Quicksilver is a standalone Zig GPU compute runtime built as a drop-in alternative to MLX for large language model (LLM) inference. MLX rebuilds a C++ computation graph and allocates scratch buffers on every decode step, which adds CPU dispatch overhead during high-batch serving. Quicksilver removes the lazy graph layer and encodes compute dispatches directly into GPU streams using static scratch arenas and a replayable command list. It exposes two public namespaces: `quicksilver.mlx` matches the `mlx-c` C ABI for easy swapping, while `quicksilver.ext` adds static arenas, graph replay, GPU events, and fused LLM ops. A hardware abstraction layer (`backend.VTable`) separates high-level code from vendor runtimes so the same engine can target Apple Metal, NVIDIA CUDA, AMD HIP, and direct AMD RDNA 4 (GFX12) HSA-AQL queues. We have built the Phase 1 core runtime, 22 deterministic GPU kernels, 56 drop-in `mlx_*` C ABI functions, and unit and GPU test suites. Remote Apple M5 Ultra GPU verification, full model migration (Phases 2 through 4), and live CUDA/AMD backends remain pending.

@@ -1,0 +1,11 @@
+namespace QuicksilverProofs.MathOrder
+structure Arithmetic (α : Type) where
+  add : α → α → α
+  sub : α → α → α
+  mul : α → α → α
+  div : α → α → α
+  T : α → α
+  rsqrt : α → α
+  ex : α → α
+
+variable {α : Type}

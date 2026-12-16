@@ -1,0 +1,37 @@
+recipe:
+  name: m5-ultra-512
+  version: 1
+  description: "Apple M5 Ultra 512 GB (80-core Metal 4.1 NAX) Zero-MLX recipe override"
+
+target:
+  vendor: apple
+  arch: arm64
+  os: macos
+  endpoint: metal
+  gpu_family: "apple10*"
+  min_vram_gb: 256
+  min_gpu_cores: 64
+  unified_memory: true
+  required_features:
+    - metal4
+    - nax_int8
+
+env:
+  MLX_SERVE_QWEN4_ZERO_MLX: "1"
+  MLX_SERVE_QWEN4_PRECOMPILED_GRAPH: "1"
+  MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2: "1"
+  MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH: "1"
+  MLX_SERVE_QWEN4_NGRAM_RESIDENT: "1"
+
+settings:
+  prefill_chunk: "18432"
+  pool_cap_mb: "16384"
+  nax_math_mode: "precise"
+
+overrides:
+  kernels:
+    turbonax:
+      source: github
+      repo: davidtai/turbonax
+      rev: 9392872688c4f6f79f021165c8f8227e6983b8bc
+      endpoints: [metal]

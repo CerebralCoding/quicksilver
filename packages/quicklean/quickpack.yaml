@@ -1,0 +1,19 @@
+package:
+  name: quicklean
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  description: Compiler-backed extraction and Lean contracts for Quicksilver
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+scripts:
+  build: lake build
+  test: bash check.sh
+  extract: bash extract.sh --check
+  regenerate: bash extract.sh --write
+  zean: bash zean/check.sh
+  plugins: ruby plugins/run.rb
+  test-plugins: ruby plugins/test.rb
+  coverage: bash coverage/run.sh
+  verify-receipt: ruby plugins/verify-receipt.rb

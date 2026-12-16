@@ -8,10 +8,50 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
+const arena_mod = @import("arena.zig");
 const Error = types.Error;
 const Pipeline = device.Pipeline;
 const Tensor = types.Tensor;
 const Encoder = encoder.Encoder;
+const Arena = arena_mod.Arena;
+
+pub const ArenaAlloc = struct {
+    old_off: usize,
+    size: usize,
+    first_cmd: u32 = std.math.maxInt(u32),
+    last_cmd: u32 = 0,
+    new_off: usize = 0,
+    used: bool = false,
+};
+
+pub const ScheduleResult = struct {
+    cmd_waves: []u32,
+    n_waves: u32,
+
+    pub fn deinit(self: *ScheduleResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.cmd_waves);
+        self.cmd_waves = &.{};
+        self.n_waves = 0;
+    }
+};
+
+/// Binary search sorted non-overlapping `allocs` for the allocation covering `off`.
+pub fn findArenaAlloc(allocs: []const ArenaAlloc, off: usize) ?usize {
+    var lo: usize = 0;
+    var hi: usize = allocs.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const al = allocs[mid];
+        if (off < al.old_off) {
+            hi = mid;
+        } else if (off >= al.old_off + al.size) {
+            lo = mid + 1;
+        } else {
+            return mid;
+        }
+    }
+    return null;
+}
 
 pub const BindingKind = enum(u8) {
     buffer = 0,
@@ -163,12 +203,36 @@ pub const ReplayGraph = struct {
         };
     }
 
+    pub const BarrierMode = enum(u8) {
+        /// Emit `memoryBarrierBuffers()` only on scheduled wave transitions (`cmd.barrier_before`).
+        scheduled,
+        /// Emit zero barriers (caller owns a serial compute encoder).
+        none,
+        /// Emit a barrier before every dispatch `ci > 0` (conservative fallback for unmodeled aliasing).
+        every_cmd,
+    };
+
     /// Replay every recorded dispatch onto `enc` with zero allocations.
     pub fn replay(self: *const ReplayGraph, enc: *Encoder, patch_tensors: []const Tensor) Error!void {
+        return self.replayWithMode(enc, patch_tensors, .scheduled);
+    }
+
+    /// Replay every recorded dispatch onto `enc` using the requested barrier emission policy.
+    pub fn replayWithMode(
+        self: *const ReplayGraph,
+        enc: *Encoder,
+        patch_tensors: []const Tensor,
+        barrier_mode: BarrierMode,
+    ) Error!void {
         var last_pso_raw: ?*anyopaque = null;
-        for (self.cmds.items) |cmd| {
+        for (self.cmds.items, 0..) |cmd, ci| {
             if (cmd.pso.vt != enc.vt) return Error.UnsupportedOperation;
-            if (cmd.barrier_before) enc.memoryBarrierBuffers();
+            const do_barrier = switch (barrier_mode) {
+                .scheduled => cmd.barrier_before,
+                .none => false,
+                .every_cmd => ci > 0,
+            };
+            if (do_barrier) enc.memoryBarrierBuffers();
             if (last_pso_raw != cmd.pso.raw) {
                 enc.setPipeline(cmd.pso);
                 last_pso_raw = cmd.pso.raw;
@@ -206,5 +270,349 @@ pub const ReplayGraph = struct {
                 try enc.dispatchThreads(cmd.grid, cmd.tg);
             }
         }
+    }
+
+    /// Optimal deterministic BFS level-order concurrent scheduler with exact RAW/WAW/WAR barriers.
+    /// - `cap_raw` arena allocations use recorded read (`!b.is_write`) vs write (`b.is_write`) edges.
+    /// - Dynamic `.patch_tensor` slots (`0..in_count-1`) and mutable external `.buffer` bindings track
+    ///   hazards on the base `mtl_buf` handle so aliased sub-slices (`byte_offset != 0`) never miss a barrier.
+    /// - Static model weights / `const_arena` / `inline_bytes` are immutable read-only (zero barriers).
+    /// Stably reorders `self.cmds` by wave level, sets `barrier_before` ONLY on wave transitions,
+    /// and returns `cmd_waves` (allocated with `self.allocator`) + `n_waves` for arena compaction.
+    pub fn scheduleConcurrentGraph(
+        self: *ReplayGraph,
+        allocs: []const ArenaAlloc,
+        cap_raw: *anyopaque,
+        in_count: usize,
+        enable_concurrent: bool,
+    ) Error!ScheduleResult {
+        return self.scheduleConcurrentGraphWithPatchBufs(allocs, cap_raw, in_count, &.{}, enable_concurrent);
+    }
+
+    pub fn scheduleConcurrentGraphWithPatchBufs(
+        self: *ReplayGraph,
+        allocs: []const ArenaAlloc,
+        cap_raw: *anyopaque,
+        in_count: usize,
+        patch_bufs: []const ?*anyopaque,
+        enable_concurrent: bool,
+    ) Error!ScheduleResult {
+        const a_mem = self.allocator;
+        const n_cmds = self.cmds.items.len;
+        const cmd_waves = a_mem.alloc(u32, n_cmds) catch return Error.OutOfMemory;
+        errdefer a_mem.free(cmd_waves);
+        if (n_cmds == 0) return .{ .cmd_waves = cmd_waves, .n_waves = 0 };
+
+        if (!enable_concurrent) {
+            for (0..n_cmds) |ci| {
+                cmd_waves[ci] = @intCast(ci);
+                self.cmds.items[ci].barrier_before = (ci > 0);
+            }
+            return .{ .cmd_waves = cmd_waves, .n_waves = @intCast(n_cmds) };
+        }
+
+        // Collect unique external (non-cap_raw) base Metal buffer handles that are either:
+        // (1) written by at least one `.buffer` binding, or
+        // (2) backing any `.patch_tensor` slot (`patch_bufs`).
+        // Unifying on base `mtl_buf` guarantees exact RAW/WAW/WAR barriers for aliased views/slices
+        // (`byte_offset != 0`) across patch slots and external buffers while keeping immutable weights zero-barrier.
+        var ext_bufs: std.ArrayListUnmanaged(*anyopaque) = .empty;
+        defer ext_bufs.deinit(a_mem);
+        for (self.bindings.items) |b| {
+            if (b.kind == .buffer and b.is_write) {
+                if (b.mtl_buf) |mb| {
+                    if (mb != cap_raw) {
+                        var already_seen = false;
+                        for (ext_bufs.items) |existing| {
+                            if (existing == mb) {
+                                already_seen = true;
+                                break;
+                            }
+                        }
+                        if (!already_seen) {
+                            ext_bufs.append(a_mem, mb) catch return Error.OutOfMemory;
+                        }
+                    }
+                }
+            }
+        }
+        for (patch_bufs) |pb_opt| {
+            if (pb_opt) |mb| {
+                if (mb != cap_raw) {
+                    var already_seen = false;
+                    for (ext_bufs.items) |existing| {
+                        if (existing == mb) {
+                            already_seen = true;
+                            break;
+                        }
+                    }
+                    if (!already_seen) {
+                        ext_bufs.append(a_mem, mb) catch return Error.OutOfMemory;
+                    }
+                }
+            }
+        }
+
+        const patch_res = a_mem.alloc(usize, in_count) catch return Error.OutOfMemory;
+        defer a_mem.free(patch_res);
+        for (0..in_count) |pi| {
+            var mapped: usize = allocs.len + pi;
+            if (pi < patch_bufs.len) {
+                if (patch_bufs[pi]) |mb| {
+                    if (mb != cap_raw) {
+                        for (ext_bufs.items, 0..) |existing, ei| {
+                            if (existing == mb) {
+                                mapped = allocs.len + in_count + ei;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            patch_res[pi] = mapped;
+        }
+
+        const n_res = allocs.len + in_count + ext_bufs.items.len;
+        const last_write_lvl = a_mem.alloc(i32, n_res) catch return Error.OutOfMemory;
+        defer a_mem.free(last_write_lvl);
+        @memset(last_write_lvl, -1);
+
+        const max_read_lvl = a_mem.alloc(i32, n_res) catch return Error.OutOfMemory;
+        defer a_mem.free(max_read_lvl);
+        @memset(max_read_lvl, -1);
+
+        const orig_lvl = a_mem.alloc(i32, n_cmds) catch return Error.OutOfMemory;
+        defer a_mem.free(orig_lvl);
+
+        var max_lvl_so_far: i32 = -1;
+        for (self.cmds.items, 0..) |cmd, ci| {
+            var lvl: i32 = 0;
+            if (cmd.barrier_before and max_lvl_so_far >= 0) {
+                lvl = @max(lvl, max_lvl_so_far + 1);
+            }
+            const start = cmd.binding_start;
+            const end = start + cmd.binding_count;
+            for (self.bindings.items[start..end]) |b| {
+                var res_id: usize = undefined;
+                var is_w: bool = true;
+                if (b.kind == .buffer and b.mtl_buf == cap_raw) {
+                    res_id = findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape;
+                    is_w = b.is_write;
+                } else if (b.kind == .patch_tensor) {
+                    if (b.patch_id >= in_count) return Error.InvalidShape;
+                    res_id = patch_res[b.patch_id];
+                    is_w = b.is_write;
+                } else if (b.kind == .buffer and ext_bufs.items.len > 0) {
+                    const mb = b.mtl_buf orelse continue;
+                    var ext_idx: ?usize = null;
+                    for (ext_bufs.items, 0..) |existing, ei| {
+                        if (existing == mb) {
+                            ext_idx = ei;
+                            break;
+                        }
+                    }
+                    if (ext_idx) |ei| {
+                        res_id = allocs.len + in_count + ei;
+                        is_w = b.is_write;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                if (is_w) {
+                    if (last_write_lvl[res_id] >= 0) lvl = @max(lvl, last_write_lvl[res_id] + 1);
+                    if (max_read_lvl[res_id] >= 0) lvl = @max(lvl, max_read_lvl[res_id] + 1);
+                } else {
+                    if (last_write_lvl[res_id] >= 0) lvl = @max(lvl, last_write_lvl[res_id] + 1);
+                }
+            }
+            orig_lvl[ci] = lvl;
+            if (lvl > max_lvl_so_far) max_lvl_so_far = lvl;
+            for (self.bindings.items[start..end]) |b| {
+                var res_id: usize = undefined;
+                var is_w: bool = true;
+                if (b.kind == .buffer and b.mtl_buf == cap_raw) {
+                    res_id = findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape;
+                    is_w = b.is_write;
+                } else if (b.kind == .patch_tensor) {
+                    res_id = patch_res[b.patch_id];
+                    is_w = b.is_write;
+                } else if (b.kind == .buffer and ext_bufs.items.len > 0) {
+                    const mb = b.mtl_buf orelse continue;
+                    var ext_idx: ?usize = null;
+                    for (ext_bufs.items, 0..) |existing, ei| {
+                        if (existing == mb) {
+                            ext_idx = ei;
+                            break;
+                        }
+                    }
+                    if (ext_idx) |ei| {
+                        res_id = allocs.len + in_count + ei;
+                        is_w = b.is_write;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                if (is_w) {
+                    if (lvl > last_write_lvl[res_id]) last_write_lvl[res_id] = lvl;
+                } else {
+                    if (lvl > max_read_lvl[res_id]) max_read_lvl[res_id] = lvl;
+                }
+            }
+        }
+
+        // Stably sort commands by `(orig_lvl[idx], idx)` (BFS level order, 100% deterministic).
+        const perm = a_mem.alloc(usize, n_cmds) catch return Error.OutOfMemory;
+        defer a_mem.free(perm);
+        for (0..n_cmds) |i| perm[i] = i;
+        const PermSort = struct {
+            lvls: []const i32,
+            pub fn lessThan(ctx: @This(), lhs: usize, rhs: usize) bool {
+                if (ctx.lvls[lhs] != ctx.lvls[rhs]) return ctx.lvls[lhs] < ctx.lvls[rhs];
+                return lhs < rhs;
+            }
+        };
+        std.mem.sort(usize, perm, PermSort{ .lvls = orig_lvl }, PermSort.lessThan);
+
+        const sorted_cmds = a_mem.alloc(DispatchCmd, n_cmds) catch return Error.OutOfMemory;
+        defer a_mem.free(sorted_cmds);
+        var max_wave: u32 = 0;
+        for (perm, 0..) |orig_i, k| {
+            var c = self.cmds.items[orig_i];
+            const w: u32 = @intCast(orig_lvl[orig_i]);
+            c.barrier_before = (k > 0 and orig_lvl[orig_i] > orig_lvl[perm[k - 1]]);
+            sorted_cmds[k] = c;
+            cmd_waves[k] = w;
+            if (w > max_wave) max_wave = w;
+        }
+        @memcpy(self.cmds.items, sorted_cmds);
+        return .{ .cmd_waves = cmd_waves, .n_waves = max_wave + 1 };
+    }
+
+    /// Wave-aware first-fit buffer compaction onto a tight resident `target_arena`.
+    /// Computes exact `[first_wave, last_wave]` liveness intervals for every `cap_raw` allocation,
+    /// packs non-overlapping intervals onto 256-byte-aligned offsets in `target_arena`, and remaps
+    /// every matching `ReplayGraph` binding and `out_specs` entry. Returns compacted high-water bytes.
+    pub fn compactGraphArena(
+        self: *ReplayGraph,
+        out_specs: []Tensor,
+        allocs: []ArenaAlloc,
+        cmd_waves: []const u32,
+        cap_raw: *anyopaque,
+        target_arena: *Arena,
+    ) Error!usize {
+        if (cmd_waves.len < self.cmds.items.len) return Error.InvalidShape;
+        const a_mem = self.allocator;
+        // 1. Compute exact [first_wave, last_wave] liveness interval for every allocation in `cap_raw`.
+        for (self.cmds.items, 0..) |cmd, ci| {
+            const w_u32: u32 = cmd_waves[ci];
+            const start = cmd.binding_start;
+            const end = start + cmd.binding_count;
+            for (self.bindings.items[start..end]) |b| {
+                if (b.kind == .buffer and b.mtl_buf == cap_raw) {
+                    const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape;
+                    allocs[ai].used = true;
+                    if (w_u32 < allocs[ai].first_cmd) allocs[ai].first_cmd = w_u32;
+                    if (w_u32 > allocs[ai].last_cmd) allocs[ai].last_cmd = w_u32;
+                }
+            }
+        }
+        for (out_specs) |os| {
+            if (os.mtl_buf == cap_raw) {
+                const ai = findArenaAlloc(allocs, os.byte_offset) orelse return Error.InvalidShape;
+                allocs[ai].used = true;
+                if (allocs[ai].first_cmd == std.math.maxInt(u32)) allocs[ai].first_cmd = 0;
+                allocs[ai].last_cmd = std.math.maxInt(u32);
+            }
+        }
+
+        // 2. Sort used allocation indices by (first_cmd, old_off) for greedy first-fit interval packing.
+        var order: std.ArrayListUnmanaged(usize) = .empty;
+        defer order.deinit(a_mem);
+        for (allocs, 0..) |al, i| {
+            if (al.used) order.append(a_mem, i) catch return Error.OutOfMemory;
+        }
+        const SortCtx = struct {
+            items: []const ArenaAlloc,
+            pub fn lessThan(ctx: @This(), lhs: usize, rhs: usize) bool {
+                const la = ctx.items[lhs];
+                const rb = ctx.items[rhs];
+                if (la.first_cmd != rb.first_cmd) return la.first_cmd < rb.first_cmd;
+                return la.old_off < rb.old_off;
+            }
+        };
+        std.mem.sort(usize, order.items, SortCtx{ .items = allocs }, SortCtx.lessThan);
+
+        const LiveBlock = struct {
+            start: usize,
+            end: usize,
+            last_cmd: u32,
+        };
+        var active: std.ArrayListUnmanaged(LiveBlock) = .empty;
+        defer active.deinit(a_mem);
+
+        const target_cap = target_arena.capacity();
+        var compacted_hw: usize = 0;
+        for (order.items) |ai| {
+            const cur = &allocs[ai];
+            // Expire any block strictly dead BEFORE `cur.first_cmd` (strict `<` prevents aliasing
+            // an input and output of the same wave/dispatch).
+            var w_idx: usize = 0;
+            for (active.items) |blk| {
+                if (blk.last_cmd >= cur.first_cmd) {
+                    active.items[w_idx] = blk;
+                    w_idx += 1;
+                }
+            }
+            active.items.len = w_idx;
+
+            // Find lowest 256-byte-aligned gap `[cand, cand + cur.size)` (active is kept sorted by `start`).
+            var cand: usize = 0;
+            var insert_pos: usize = active.items.len;
+            for (active.items, 0..) |blk, bi| {
+                const check_end = std.math.add(usize, cand, cur.size) catch return Error.ArenaOutOfMemory;
+                if (check_end <= blk.start) {
+                    insert_pos = bi;
+                    break;
+                }
+                if (blk.end > cand) {
+                    cand = types.alignUp(blk.end, arena_mod.ARENA_ALIGN);
+                }
+            }
+            const cand_end = std.math.add(usize, cand, cur.size) catch return Error.ArenaOutOfMemory;
+            if (cand_end > target_cap) return Error.ArenaOutOfMemory;
+            cur.new_off = cand;
+            if (cand_end > compacted_hw) compacted_hw = cand_end;
+            active.insert(a_mem, insert_pos, .{
+                .start = cand,
+                .end = cand_end,
+                .last_cmd = cur.last_cmd,
+            }) catch return Error.OutOfMemory;
+        }
+
+        // 3. Remap every ReplayGraph binding + out_spec from `cap_raw` -> `target_arena.buf.raw`.
+        const dst_raw = target_arena.buf.raw;
+        const dst_ptr = target_arena.buf.ptr;
+        for (self.bindings.items) |*b| {
+            if (b.kind == .buffer and b.mtl_buf == cap_raw) {
+                const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape;
+                const delta = b.offset_or_len - allocs[ai].old_off;
+                b.mtl_buf = dst_raw;
+                b.offset_or_len = allocs[ai].new_off + delta;
+            }
+        }
+        for (out_specs) |*os| {
+            if (os.mtl_buf == cap_raw) {
+                const ai = findArenaAlloc(allocs, os.byte_offset) orelse return Error.InvalidShape;
+                const delta = os.byte_offset - allocs[ai].old_off;
+                os.mtl_buf = dst_raw;
+                os.byte_offset = allocs[ai].new_off + delta;
+                os.host_ptr = if (dst_ptr) |p| p + os.byte_offset else null;
+            }
+        }
+        return compacted_hw;
     }
 };

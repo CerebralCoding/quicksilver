@@ -21,13 +21,15 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | Command | Purpose |
 | --- | --- |
 | `qpk init [name]` | Initialize `quickpack.yaml` (with commented `entrypoints:` template) and `.quickpack/{backends,plugins,bin}/` |
-| `qpk add backend:<metal\|cuda\|rdna4\|hip>[@ref]` | Add a modular Quicksilver GPU backend extension (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`; generic `backend:rdna` is rejected) |
-| `qpk add hf://<org>/<repo>[@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
-| `qpk add github:<owner>/<repo>[@commit_sha][#sha256=<hex>]` | Add a GitHub kernel plugin or library |
-| `qpk add git+https://<host>/<repo>.git[@rev]` | Add a custom Git server package (HTTPS or SSH) |
-| `qpk add https://<host>/<file>[#sha256=<hex>]` | Add a direct URL asset (always pin `#sha256=`) |
-| `qpk add path:<../local-pkg>` | Add a local package directory |
-| `qpk install [name...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/`, run endpoint-matched build if audited, and write deterministic YAML `quickpack.lock` |
+| `qpk add backend:<metal\|cuda\|rdna4\|hip>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`; generic `backend:rdna` is rejected) |
+| `qpk add hf://<org>/<repo>[//subdir][@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
+| `qpk add github:<owner>/<repo>[//subdir][@ref\|^range] [--subdir <p>] [--version <r>]` | Add a GitHub kernel plugin, backend, or monorepo subdir (supports SemVer ranges & sparse-checkout) |
+| `qpk add git:https://<host>/<repo>.git[//subdir][@ref\|^range]` | Add a custom Git server package (also accepts `git+https://` / `git+ssh://`) |
+| `qpk add https://<host>/<file>[//subdir][#sha256=<hex>]` | Add a direct URL asset or archive/tarball subdir (always pin `#sha256=`) |
+| `qpk add path:<../local-pkg>[//subdir]` | Add a local package directory or monorepo subdir |
+| `qpk install [name\|spec...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/` (honoring pinned `quickpack.lock`, sparse-checkout + paranoid scan on subdirs), run audited build, and write deterministic YAML `quickpack.lock` |
+| `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
+| `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
 | `qpk resolve [dep] [--endpoint <metal\|cuda\|rdna4\|hip\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
 | `qpk scan [path]` | **MANDATORY**: Run the built-in paranoid static supply-chain scanner over `.quickpack/` or a target path |
 | `qpk verify` | Verify every file in `.quickpack/` against `quickpack.lock` SHA-256 digests |
@@ -35,6 +37,38 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk runtime <install\|use\|update\|list\|which> [ver]` | Manage Quicksilver runtime versions (`~/.quickpack/toolchains/quicksilver/`) |
 | `qpk skill [print\|install [--global\|--local]]` | Print or install this `quickpack` agent skill |
 | `qpk remove <name>` / `qpk clean` | Remove a dependency or wipe `.quickpack/` |
+
+### Monorepo Subpaths (`//subdir` / `subdir:`) & npm-Like SemVer Ranges (`version:`)
+
+`qpk` supports first-class monorepo package extraction and npm-style SemVer 2.0 version ranges across `qpk add`, `qpk install`, `qpk update`, `qpk list`/`qpk status`, `quickpack.yaml`, and `quickpack.lock`:
+
+- **Monorepo `//` shorthand & `--subdir` / `subdir:`**:
+  - `qpk add github:quicksilver-ai/quicksilver//packages/backends/quickmetal@^0.2.0`
+  - `qpk add github:davidtai/plugins//plugins/qwen4_hint8@feat/quicksilver-metal`
+  - `qpk add git:https://host/org/repo.git//sub/pkg@v1.0`
+  - `qpk add https://releases.example/monorepo.tar.gz//packages/pkg#sha256=<hex>`
+  - Or pass explicit `--subdir <path>` and `--version <range>` flags to `qpk add`.
+  - Strict traversal guard rejects `..`, leading `/`, `\`, NUL/control bytes, `:`, `.` escapes, and `.git` paths.
+  - Git sources use blobless cone sparse-checkout (`--filter=blob:none --no-checkout` + `git sparse-checkout`, falling back to shallow clone), verify `realpath` containment with zero escaping symlinks, run the **paranoid security scanner** on `<staging>/<subdir>`, compute deterministic SHA-256 over `<staging>/<subdir>`, and install ONLY that subdir into `.quickpack/<kind>/<name>/`.
+- **npm-like SemVer 2.0 Ranges**:
+  - Exact (`1.2.3`, `=1.2.3`), Caret (`^1.2.3`, `^0.2.3`, `^0.0.3`), Tilde (`~1.2.3`, `~1.2`), Comparators & AND/OR (`>=1.0.0 <2.0.0`, `^1.2.0 || ^2.0.0`), Hyphen (`1.2.3 - 2.3.4`), Wildcards (`*`, `1.x`, `1.2.x`, `1.*`), and npm prerelease tuple matching (`^1.2.3-beta.2`).
+  - Queries `git ls-remote --tags` and matches both root tags (`v1.2.3`, `1.2.3`) and monorepo package-scoped tags (`<pkg>@1.2.3`, `<pkg>-v1.2.3`, `<pkg>/v1.2.3`), deterministically selecting the highest satisfying tag and locking `version` + `commit` + `subdir` + `sha256` in `quickpack.lock`.
+  - `qpk install` honors already-locked `quickpack.lock` commits when still within the manifest range; `qpk update [pkg]` re-resolves the highest satisfying tag within range and refreshes `quickpack.lock` after paranoid scanning.
+- **Recursive Transitive Dependency Resolution**:
+  - After installing each package into `.quickpack/<kind>/<name>/`, `qpk` inspects `<installed_dir>/quickpack.yaml` and recursively resolves & installs transitive dependencies (`backends`, `weights`, `kernels`, `models`, `libs`, `assets`) with the same paranoid security scan, containment checks, and SemVer range resolution.
+  - Handles cycles cleanly without infinite recursion and verifies diamond dependencies satisfy all requesters' SemVer ranges (returning `DependencyVersionConflict` naming both requesters and ranges on conflict).
+  - Records `transitive: true` and `required_by: [...]` deterministically in `quickpack.lock` so `qpk list` / `qpk status` displays the dependency tree and `qpk verify` verifies every direct and transitive package bit-for-bit.
+- **Package Adapter Layer (`adapter:` / `endpoints:` / `qpk adapt`)**:
+  - Pull in, adapt, build, and expose non-Quicksilver upstream repos (Cargo/Rust, CMake/C/C++/HIP/CUDA, Zig `build.zig`/`build.zig.zon`, Make, HuggingFace models, or raw C-ABI libs) without forking upstream repos.
+  - Supports inline `adapter:` maps (fields: `kind`, `language`, `build`, `library`, `symbol`, `shutdown_symbol`, `include`, `header`, `shim`, `env:`, `entrypoints:`, `extra_deps:`) or external recipe files (`adapter: adapters/foo.yaml`), plus `endpoints: [rdna4, hip]` filtering so platform-specific external deps are skipped cleanly on non-matching endpoints.
+  - Synthesizes `.quickpack-adapted.yaml` (read automatically by `qpk resolve`, `qpk list`, `qpk run`, `qpk verify`, and transitive resolution) and records `adapter:` in `quickpack.lock`.
+  - Use `qpk adapt <dir> [--write]` to inspect and emit a synthesized `quickpack.yaml` for any upstream repository.
+  - Paranoid scanner (`qpk scan` & install gate) flags hostile Cargo `build.rs` (network/shell/env exfil), `CMakeLists.txt` (`file(DOWNLOAD)` / `execute_process` with curl/wget/sh), and `Makefile` (`curl`/`wget`/`bash -c`) BEFORE any adapter `build:` executes.
+- **Mandatory License Compliance & Automated Attribution (`licenses:` / `qpk licenses` / `qpk notices` / `qpk publish`)**:
+  - Runs unconditionally on **ALL** packages (native Quicksilver, adapted third-party, monorepo subdirs, direct, and transitive) during `qpk install`, `qpk add`, `qpk update`, `qpk adapt`, `qpk scan`, and `qpk publish`.
+  - Simple top-level `licenses:` config in `quickpack.yaml` (alias `license_policy:`): `allow: [...]`, `deny: [...]`, `check: true | false` (default `true`; default allowlist = permissive SPDX licenses; `check: false` or `allow: ["*"]` disables blocking while STILL detecting SPDX, recording `license:` in `quickpack.lock`, preserving `LICENSE`/`NOTICE`, and generating attribution).
+  - Detects SPDX from `package.license`, `LICENSE*`/`COPYING*`/`UNLICENSE*` fingerprinting, `Cargo.toml`/`package.json`/`pyproject.toml`, AND per-file `SPDX-License-Identifier:` source headers (catches GPL-infected files inside an otherwise MIT repo!).
+  - Automatically preserves monorepo root `LICENSE` & `NOTICE` files when extracting subdirs, records `license:` in `quickpack.lock`, generates deterministic `THIRD_PARTY_NOTICES.md` (`qpk notices --write` / `qpk licenses --write-notices`), and runs fail-closed security + license + notices checks before creating annotated SemVer tags in `qpk publish` (`<pkg>@<ver>` in monorepo subdirs, `v<ver>` at repo root; dry-run by default; never auto-pushes).
 
 ### Per-Endpoint Module Entrypoints (`entrypoints:` in `quickpack.yaml`)
 
@@ -78,6 +112,27 @@ Environment variables automatically injected by `qpk run`:
 - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>`
 - `QPK_ENTRY_<UPPER_NAME>_LIB=<cwd>/.quickpack/<kind>/<name>/<resolved_library>` (when resolvable)
 - `QPK_ENTRY_<UPPER_NAME>_SYMBOL=<resolved_symbol>` (when resolvable)
+- `QPK_DEVICE=<active_device>` (when set via `--device`, `QPK_DEVICE`, or `quickdevice.yaml`)
+- Recipe `env:` variables and `QPK_SETTING_<UPPER_KEY>=<val>` from matched external device recipes
+
+### External Device Recipes & Safe Dependency Patching
+
+Keep hardware-specific tuning, dependency overrides, and patches **outside** the repo's base `quickpack.yaml` using external recipe files (e.g. `recipes/m5-ultra-512gb.recipe.yaml`):
+
+```sh
+qpk recipe inspect recipes/m5-ultra-512gb.recipe.yaml --device quickdevice.yaml
+qpk recipe apply recipes/m5-ultra-512gb.recipe.yaml --device quickdevice.yaml
+qpk install --recipe recipes/base.recipe.yaml --recipe recipes/m5-ultra-512gb.recipe.yaml --device quickdevice.yaml
+qpk run --recipe recipes/m5-ultra-512gb.recipe.yaml --device quickdevice.yaml bench
+qpk verify --recipe recipes/m5-ultra-512gb.recipe.yaml
+```
+
+- **Device capability matching (`quickdevice.yaml`)**: `--device <path/to/quickdevice.yaml>` (or auto-loaded `./quickdevice.yaml` / `~/.quickdevice/device.yaml`, or `--device <name>`) evaluates recipe `target:` predicates: `device_id` / `chip` / `devices` (glob `*`), `vendor`, `arch`, `os`, `endpoint` / `endpoints` / `endpoints_any`, `gpu_family` (glob `*`), `min_vram_gb` (`min_memory_gib`), `max_vram_gb`, `min_gpu_cores`, `unified_memory`, `features` / `required_features`, and `tags` / `required_tags`. Non-matching recipes are skipped cleanly; ordered recipes (`QPK_RECIPES` + repeatable `--recipe`) merge deterministically (later wins) without modifying `quickpack.yaml`.
+- **Safe dependency patching (`patches:`)**: Supports pure-Zig unified diff `.patch` files (strict context matching, create/modify/delete, zero shell invocation) and file overlays (`{ replace: target/file.c, path: patches/file.c }`). Fail-closed security invariants:
+  1. Rejects path traversal (`..`, leading `/`, `.git/`, symlink escape via `lstat`/`realpath`).
+  2. Runs the paranoid security scanner on every `.patch` / overlay file **before** applying.
+  3. Re-runs the paranoid security scanner AND fail-closed license compliance check on the **post-patch** dependency tree **after** applying.
+  4. Computes the post-patch SHA-256 and locks `recipe:` + every patch's `{ path, sha256 }` in `quickpack.lock` so `qpk verify` catches tampered patches or modified files bit-for-bit.
 
 ---
 

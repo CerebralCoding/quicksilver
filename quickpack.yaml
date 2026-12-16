@@ -1,0 +1,168 @@
+package:
+  name: quicksilver
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  header: include/quicksilver.h
+  description: "Standalone Multi-Backend Zig GPU Compute Runtime & Modular quick* LLM Ecosystem"
+
+licenses:
+  check: true
+  allow:
+    - Apache-2.0
+    - MIT
+    - BSD-2-Clause
+    - BSD-3-Clause
+    - ISC
+    - Zlib
+    - 0BSD
+    - Unlicense
+  deny:
+    - GPL-2.0
+    - GPL-3.0
+    - AGPL-3.0
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquicksilver.dylib
+    symbol: qs_ext_init_backend
+    shutdown_symbol: qs_ext_shutdown
+    build: zig build lib -Doptimize=ReleaseFast
+  macos-arm64:
+    library: zig-out/lib/libquicksilver.dylib
+    symbol: qs_ext_init_backend
+    shutdown_symbol: qs_ext_shutdown
+    build: zig build lib -Doptimize=ReleaseFast
+  metal:
+    library: zig-out/lib/libquicksilver.dylib
+    symbol: qs_ext_init_backend
+    shutdown_symbol: qs_ext_shutdown
+    build: zig build lib -Doptimize=ReleaseFast
+  linux-x86_64:
+    library: zig-out/lib/libquicksilver.so
+    symbol: qs_ext_init_backend
+    shutdown_symbol: qs_ext_shutdown
+    build: zig build lib -Doptimize=ReleaseFast
+  linux-arm64:
+    library: zig-out/lib/libquicksilver.so
+    symbol: qs_ext_init_backend
+    shutdown_symbol: qs_ext_shutdown
+    build: zig build lib -Doptimize=ReleaseFast
+  cuda:
+    library: zig-out/lib/libquicksilver.so
+    symbol: qs_ext_init_backend
+    shutdown_symbol: qs_ext_shutdown
+    build: zig build lib -Doptimize=ReleaseFast
+  rdna4:
+    library: zig-out/lib/libquicksilver.so
+    symbol: qs_ext_init_backend
+    shutdown_symbol: qs_ext_shutdown
+    build: zig build lib -Doptimize=ReleaseFast
+  hip:
+    library: zig-out/lib/libquicksilver.so
+    symbol: qs_ext_init_backend
+    shutdown_symbol: qs_ext_shutdown
+    build: zig build lib -Doptimize=ReleaseFast
+
+scripts:
+  backends: zig build backends -Doptimize=ReleaseFast
+  build: zig build lib -Doptimize=ReleaseFast
+  gpu-test: zig build gpu-test
+  qpk: zig build qpk -Doptimize=ReleaseFast
+  quicklean: 'QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quicklean/check.sh'
+  qquant: zig build qquant -Doptimize=ReleaseFast
+  quickdevice: zig build quickdevice -Doptimize=ReleaseFast
+  test: zig build test
+
+backends:
+  quickcuda:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/backends/quickcuda
+    version: "^0.1.0"
+    build: zig build quickcuda -Doptimize=ReleaseFast
+  quickhip:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/backends/quickhip
+    version: "^0.1.0"
+    build: zig build quickhip -Doptimize=ReleaseFast
+  quickmetal:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/backends/quickmetal
+    version: "^0.1.0"
+    build: zig build quickmetal -Doptimize=ReleaseFast
+  quickrdna4:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/backends/quickrdna4
+    version: "^0.1.0"
+    build: zig build quickrdna4 -Doptimize=ReleaseFast
+
+libs:
+  quickbatch:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickbatch
+    version: "^0.1.0"
+  quickdevice:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdevice
+    version: "^0.1.0"
+  quickdraft:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdraft
+    version: "^0.1.0"
+  quickengine:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickengine
+    version: "^0.1.0"
+  quicklean:
+    source: path
+    path: packages/quicklean
+  quickpack:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickpack
+    version: "^0.1.0"
+  quickquant:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickquant
+    version: "^0.1.0"
+  quickstream:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickstream
+    version: "^0.1.0"
+  mlx_serve_primitives:
+    source: github
+    repo: ddalcu/mlx-serve
+    rev: main
+    subdir: src
+    endpoints: [metal, cuda, rdna4, hip, cpu]
+    adapter:
+      kind: zig_pkg
+      language: zig
+      include: src
+      env:
+        MLX_SERVE_QWEN4_ZERO_MLX: "1"
+
+kernels:
+  turbonax:
+    source: github
+    repo: davidtai/turbonax
+    rev: 9392872688c4f6f79f021165c8f8227e6983b8bc
+    endpoints: [metal]
+    adapter:
+      kind: zig_pkg
+      language: zig
+      include: src

@@ -69,6 +69,23 @@ pub fn runScript(
     script_name: []const u8,
     extra_args: []const []const u8,
 ) !u8 {
+    return runScriptWithOverrides(allocator, io, base_env, m, script_name, extra_args, null, null, null, null);
+}
+
+/// Runs `script_name` with optional external device recipe `env:` and `settings:` (`QPK_SETTING_<KEY>`)
+/// plus optional explicit endpoint/device overrides injected into the child process environment.
+pub fn runScriptWithOverrides(
+    allocator: Allocator,
+    io: std.Io,
+    base_env: *const std.process.Environ.Map,
+    m: *const manifest.Manifest,
+    script_name: []const u8,
+    extra_args: []const []const u8,
+    explicit_endpoint: ?[]const u8,
+    explicit_device: ?[]const u8,
+    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
+    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
+) !u8 {
     const main_cmd = m.findScript(script_name) orelse return error.ScriptNotFound;
 
     var env = try base_env.clone(allocator);
@@ -117,10 +134,31 @@ pub fn runScript(
     defer allocator.free(new_path);
     try env.put("PATH", new_path);
 
-    const active_endpoint = manifest.detectActiveEndpointAlloc(allocator, null, &env) catch
+    const active_endpoint = manifest.detectActiveEndpointAlloc(allocator, explicit_endpoint, &env) catch
         try allocator.dupe(u8, manifest.defaultHostEndpoint());
     defer allocator.free(active_endpoint);
     try env.put("QPK_ENDPOINT", active_endpoint);
+    if (explicit_device) |dev| {
+        if (dev.len > 0) try env.put("QPK_DEVICE", dev);
+    }
+
+    // Export external recipe `env:` and `settings:` (`QPK_SETTING_<UPPER_KEY>`).
+    if (recipe_env) |rmap| {
+        var eit = rmap.iterator();
+        while (eit.next()) |kv| {
+            try env.put(kv.key_ptr.*, kv.value_ptr.*);
+        }
+    }
+    if (recipe_settings) |smap| {
+        var sit = smap.iterator();
+        while (sit.next()) |kv| {
+            const up = try toEnvIdent(allocator, kv.key_ptr.*);
+            defer allocator.free(up);
+            const skey = try std.fmt.allocPrint(allocator, "QPK_SETTING_{s}", .{up});
+            defer allocator.free(skey);
+            try env.put(skey, kv.value_ptr.*);
+        }
+    }
 
     for (m.deps.items) |*d| {
         const up = try toEnvIdent(allocator, d.name);

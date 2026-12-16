@@ -6,11 +6,25 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
+  route:
+    uses: ./.github/workflows/darkbloom-route.yml
+    permissions: {}
+    with:
+      lanes: |
+        build-and-test-macos macos_arm64 macos-15
+        lean-proofs macos_arm64 macos-15
+
   build-and-test-macos:
-    runs-on: macos-15
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['build-and-test-macos'] }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
         run: |
@@ -39,10 +53,20 @@ jobs:
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
           DYLD_LIBRARY_PATH="$PWD/zig-out/lib" swift test --package-path bindings/swift -Xlinker -L"$PWD/zig-out/lib" -Xlinker -rpath -Xlinker "$PWD/zig-out/lib"
 
-      - name: Build drop-in MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
+      - name: Build and check partial MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
-          nm -gU zig-out/lib/libquicksilver.dylib | grep -E "(_qs_ext_|_mlx_)" | head -n 40
+          git init -q "$RUNNER_TEMP/mlx-c"
+          git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
+          git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
+          bash scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
+          clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
+          python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
+
+      - name: Quickdevice tests and native package smoke
+        run: |
+          zig build quickdevice-test
+          bash scripts/package-qpk.sh darwin-arm64
 
       - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
         run: |
@@ -68,3 +92,63 @@ jobs:
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast
+
+  lean-proofs:
+    name: Lean 4 formal proofs (MLX 0.33.0 pin)
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['lean-proofs'] }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Zig and verify Metal frontend
+        run: |
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz -o zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          jq --version
+
+      - name: Install pinned Lean 4 release
+        run: |
+          pin=$(cat packages/quicklean/lean-toolchain)
+          [[ "$pin" == "leanprover/lean4:v4.32.2" ]] || { echo "Update the Lean release and digest together"; exit 1; }
+          archive=lean-4.32.2-darwin_aarch64
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v4.32.2/$archive.zip" -o "$archive.zip"
+          echo "fb62ba1a932ac2266c91d0f14ab5620a7e13823a751eae79bb9a776c707a9cdc  $archive.zip" | shasum -a 256 -c -
+          unzip -q "$archive.zip"
+          echo "$RUNNER_TEMP/$archive/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/$archive/bin/lean" --version
+
+      - name: Sparse checkout pinned Stock MLX 0.33.0 (266a9bd01)
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/ml-explore/mlx.git /tmp/mlx-pin
+          cd /tmp/mlx-pin
+          git sparse-checkout set --no-cone \
+            mlx/array.cpp mlx/random.cpp mlx/fast.cpp mlx/backend/metal/normalization.cpp \
+            mlx/backend/metal/copy.cpp \
+            mlx/backend/metal/matmul.cpp \
+            mlx/backend/metal/quantized.cpp \
+            mlx/backend/metal/scaled_dot_product_attention.cpp \
+            mlx/backend/metal/kernels/ \
+            mlx/backend/common/utils.h \
+            mlx/backend/gpu/primitives.cpp
+          git fetch --depth 1 origin 266a9bd0145351e3c5f95b8341a576ca1d61f1b9
+          git checkout FETCH_HEAD
+
+      - name: Run Lean 4 formal verification & MLX SHA-256 pin checks
+        env:
+          MLX_SRC: /tmp/mlx-pin
+        run: |
+          zig build qpk
+          zig test packages/quicklean/ast/vendor/ziglean/tests.zig
+          zig test packages/quicklean/ast/vendor/metalean/tests.zig
+          (cd packages/quicklean && ruby plugins/test.rb)
+          bash packages/quicklean/coverage/test.sh
+          ./zig-out/bin/qpk install quicklean
+          ./zig-out/bin/qpk run quicklean
+          ./zig-out/bin/qpk verify

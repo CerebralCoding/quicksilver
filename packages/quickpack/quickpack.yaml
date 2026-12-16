@@ -1,0 +1,14 @@
+package:
+  name: quickpack
+  version: 0.6.0
+  license: Apache-2.0
+  kind: lib
+  description: "YAML-configured Package Manager, Per-Endpoint Module Resolver, Script Runner & Supply-Chain Scanner (qpk) for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+scripts:
+  build: zig build qpk -Doptimize=ReleaseFast
+  test: zig build test

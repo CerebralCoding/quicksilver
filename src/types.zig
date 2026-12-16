@@ -40,6 +40,48 @@ pub const MathMode = enum(c_int) {
     relaxed = 2,
 };
 
+/// Reduction-order policy for deterministic kernels:
+/// - `fast_lossless` (0, default): native Quicksilver fixed-order reductions (fastest, 0-ULP repeatable).
+/// - `mlx` (1): MLX-matching reduction order for cross-engine parity verification.
+pub const MathOrder = enum(u8) {
+    fast_lossless = 0,
+    mlx = 1,
+};
+
+var g_math_order_override: std.atomic.Value(i8) = .init(-1);
+var g_math_order_env: std.atomic.Value(i8) = .init(-1);
+
+/// Runtime override for `MathOrder` (`null` restores the `QUICKSILVER_MATH_ORDER` env default).
+pub fn setMathOrder(opt: ?MathOrder) void {
+    const v: i8 = if (opt) |m| @intCast(@intFromEnum(m)) else -1;
+    g_math_order_override.store(v, .release);
+}
+
+/// Returns the active `MathOrder`: runtime override if set, else lazily cached `QUICKSILVER_MATH_ORDER`
+/// (`"mlx"` -> `.mlx`; `"fast_lossless"`, `"fast"`, or unset -> `.fast_lossless`).
+pub fn getMathOrder() MathOrder {
+    const ov = g_math_order_override.load(.acquire);
+    if (ov >= 0) return if (ov == @intFromEnum(MathOrder.mlx)) .mlx else .fast_lossless;
+    const cached = g_math_order_env.load(.acquire);
+    if (cached >= 0) return if (cached == @intFromEnum(MathOrder.mlx)) .mlx else .fast_lossless;
+    var order: MathOrder = .fast_lossless;
+    if (std.c.getenv("QUICKSILVER_MATH_ORDER")) |p| {
+        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "mlx")) {
+            order = .mlx;
+        } else if (std.ascii.eqlIgnoreCase(s, "fast_lossless") or std.ascii.eqlIgnoreCase(s, "fast")) {
+            order = .fast_lossless;
+        }
+    }
+    g_math_order_env.store(@intCast(@intFromEnum(order)), .release);
+    return order;
+}
+
+/// Convenience predicate: true when `getMathOrder() == .mlx`.
+pub fn isMlxMathOrder() bool {
+    return getMathOrder() == .mlx;
+}
+
 pub const DType = enum(u8) {
     bool_ = 0,
     uint8 = 1,
@@ -171,8 +213,8 @@ pub const Tensor = struct {
         var i: usize = self.ndim;
         while (i > 0) {
             i -= 1;
-            if (self.shape[i] > 1 and self.strides[i] != expected) return false;
-            expected *= self.shape[i];
+            if (self.shape[i] != 1 and self.strides[i] != expected) return false;
+            expected *%= @as(i64, self.shape[i]);
         }
         return true;
     }

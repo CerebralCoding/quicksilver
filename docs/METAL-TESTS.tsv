@@ -1,0 +1,258 @@
+symbol	test_sources
+mlx_abs	stock comparison
+mlx_add	stock comparison
+mlx_addmm	stock comparison
+mlx_all	stock comparison
+mlx_any_axes	stock comparison
+mlx_arange	stock comparison
+mlx_argmax_axis	stock comparison
+mlx_argpartition_axis	stock comparison
+mlx_argsort_axis	stock comparison
+mlx_array_data_bfloat16	stock comparison, ABI smoke
+mlx_array_data_bool	stock comparison, ABI smoke
+mlx_array_data_float16	stock comparison, ABI smoke
+mlx_array_data_float32	stock comparison, ABI smoke, Metal checks
+mlx_array_data_int16	stock comparison, ABI smoke
+mlx_array_data_int32	stock comparison, ABI smoke
+mlx_array_data_int64	stock comparison, ABI smoke
+mlx_array_data_int8	stock comparison, ABI smoke
+mlx_array_data_uint16	stock comparison, ABI smoke
+mlx_array_data_uint32	Metal checks, stock comparison, ABI smoke
+mlx_array_data_uint64	stock comparison, ABI smoke
+mlx_array_data_uint8	Metal checks, stock comparison, ABI smoke
+mlx_array_dim	stock comparison, Metal checks
+mlx_array_dtype	stock comparison, Metal checks
+mlx_array_equal	stock comparison
+mlx_array_eval	stock comparison, Metal checks
+mlx_array_free	stock comparison, ABI smoke, Metal checks
+mlx_array_item_bfloat16	stock comparison, ABI smoke
+mlx_array_item_bool	stock comparison, ABI smoke
+mlx_array_item_float16	stock comparison, ABI smoke
+mlx_array_item_float32	stock comparison, ABI smoke
+mlx_array_item_int16	stock comparison, ABI smoke
+mlx_array_item_int32	stock comparison, ABI smoke
+mlx_array_item_int64	stock comparison, ABI smoke
+mlx_array_item_int8	stock comparison, ABI smoke
+mlx_array_item_uint16	stock comparison, ABI smoke
+mlx_array_item_uint32	stock comparison, ABI smoke
+mlx_array_item_uint64	stock comparison, ABI smoke
+mlx_array_item_uint8	stock comparison, ABI smoke
+mlx_array_itemsize	stock comparison, ABI smoke
+mlx_array_nbytes	stock comparison, ABI smoke
+mlx_array_ndim	stock comparison, ABI smoke
+mlx_array_new	stock comparison, ABI smoke, Metal checks
+mlx_array_new_bool	stock comparison, ABI smoke
+mlx_array_new_data	stock comparison, ABI smoke, Metal checks
+mlx_array_new_data_managed	stock comparison, ABI smoke
+mlx_array_new_data_managed_payload	stock comparison, ABI smoke
+mlx_array_new_float	stock comparison
+mlx_array_new_float32	stock comparison, ABI smoke
+mlx_array_new_int	stock comparison
+mlx_array_set	stock comparison, ABI smoke
+mlx_array_set_bool	stock comparison, ABI smoke
+mlx_array_set_data	stock comparison, ABI smoke
+mlx_array_set_float	stock comparison, ABI smoke
+mlx_array_set_float32	stock comparison, ABI smoke
+mlx_array_set_int	stock comparison, ABI smoke
+mlx_array_shape	stock comparison, ABI smoke
+mlx_array_size	stock comparison, ABI smoke, Metal checks
+mlx_array_strides	stock comparison, ABI smoke
+mlx_as_strided	stock comparison
+mlx_astype	stock comparison
+mlx_async_eval	stock comparison, Metal checks
+mlx_bitwise_and	stock comparison
+mlx_bitwise_xor	stock comparison
+mlx_block_masked_mm	stock comparison, Metal checks
+mlx_broadcast_to	stock comparison
+mlx_ceil	stock comparison
+mlx_clear_cache	Metal checks
+mlx_clip	stock comparison
+mlx_closure_apply	Metal checks
+mlx_closure_free	Metal checks
+mlx_closure_new_func_payload	Metal checks
+mlx_compile	Metal checks
+mlx_concatenate_axis	stock comparison
+mlx_contiguous	stock comparison
+mlx_conv1d	stock comparison
+mlx_copy	stock comparison
+mlx_cos	stock comparison
+mlx_cummax_axis	stock comparison
+mlx_cumsum_axis	stock comparison
+mlx_default_cpu_stream_new	stock comparison, Metal checks
+mlx_default_gpu_stream_new	stock comparison, Metal checks
+mlx_depends	Metal checks
+mlx_dequantize	stock comparison
+mlx_detail_compile_clear_cache	Metal checks
+mlx_device_count	stock comparison, Metal checks
+mlx_device_equal	stock comparison, Metal checks
+mlx_device_free	stock comparison, Metal checks
+mlx_device_get_index	stock comparison, Metal checks
+mlx_device_get_type	stock comparison, Metal checks
+mlx_device_info_free	stock comparison, Metal checks
+mlx_device_info_get	stock comparison, Metal checks
+mlx_device_info_get_size	stock comparison, Metal checks
+mlx_device_info_get_string	stock comparison, Metal checks
+mlx_device_info_new	stock comparison, Metal checks
+mlx_device_is_available	stock comparison, Metal checks
+mlx_device_new	stock comparison, Metal checks
+mlx_device_new_type	stock comparison, Metal checks
+mlx_device_set	stock comparison, Metal checks
+mlx_divide	stock comparison
+mlx_dtype_size	stock comparison, ABI smoke
+mlx_equal	stock comparison
+mlx_erf	stock comparison
+mlx_eval	stock comparison, Metal checks
+mlx_exp	stock comparison
+mlx_expand_dims	stock comparison
+mlx_fast_gated_delta_update	stock comparison, Metal checks
+mlx_fast_layer_norm	stock comparison, Metal checks
+mlx_fast_metal_kernel_apply	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_add_output_arg	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_add_template_arg_bool	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_add_template_arg_dtype	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_add_template_arg_int	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_free	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_new	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_set_grid	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_set_init_value	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_set_thread_group	stock comparison, Metal checks
+mlx_fast_metal_kernel_config_set_verbose	stock comparison, Metal checks
+mlx_fast_metal_kernel_free	stock comparison, Metal checks
+mlx_fast_metal_kernel_new	stock comparison, Metal checks
+mlx_fast_rms_norm	stock comparison
+mlx_fast_rope	stock comparison
+mlx_fast_rope_dynamic	stock comparison
+mlx_fast_scaled_dot_product_attention	stock comparison
+mlx_floor	stock comparison
+mlx_floor_divide	stock comparison
+mlx_from_fp8	stock comparison, Metal checks
+mlx_full	stock comparison
+mlx_gather_mm	stock comparison
+mlx_gather_qmm	stock comparison
+mlx_gather_qqmm	stock comparison, Metal checks
+mlx_get_active_memory	Metal checks
+mlx_get_cache_memory	Metal checks
+mlx_get_default_device	stock comparison, Metal checks
+mlx_get_default_stream	stock comparison, Metal checks
+mlx_get_peak_memory	Metal checks
+mlx_greater	stock comparison
+mlx_greater_equal	stock comparison
+mlx_isfinite	stock comparison
+mlx_left_shift	stock comparison
+mlx_less	stock comparison
+mlx_less_equal	stock comparison
+mlx_log	stock comparison
+mlx_log1p	stock comparison
+mlx_log2	stock comparison
+mlx_logaddexp	stock comparison
+mlx_logical_and	stock comparison
+mlx_logical_not	stock comparison
+mlx_logical_or	stock comparison
+mlx_logsumexp_axis	stock comparison
+mlx_map_string_to_array_free	stock comparison, ABI smoke
+mlx_map_string_to_array_get	stock comparison, ABI smoke
+mlx_map_string_to_array_insert	stock comparison, ABI smoke
+mlx_map_string_to_array_new	stock comparison, ABI smoke
+mlx_map_string_to_string_free	stock comparison, ABI smoke
+mlx_map_string_to_string_new	stock comparison, ABI smoke
+mlx_matmul	stock comparison
+mlx_max	stock comparison
+mlx_max_axis	stock comparison
+mlx_maximum	stock comparison
+mlx_mean	stock comparison
+mlx_mean_axes	stock comparison
+mlx_mean_axis	stock comparison
+mlx_metal_is_available	stock comparison, Metal checks
+mlx_metal_is_nax_available	Metal checks
+mlx_min_axis	stock comparison
+mlx_minimum	stock comparison
+mlx_multiply	stock comparison
+mlx_negative	stock comparison
+mlx_ones	stock comparison
+mlx_pad	stock comparison
+mlx_power	stock comparison
+mlx_put_along_axis	stock comparison
+mlx_qqmm	stock comparison, Metal checks
+mlx_quantize	stock comparison
+mlx_quantized_matmul	stock comparison
+mlx_random_bits	stock comparison
+mlx_random_categorical	stock comparison
+mlx_random_categorical_num_samples	stock comparison, Metal checks
+mlx_random_categorical_shape	stock comparison, Metal checks
+mlx_random_key	stock comparison, Metal checks
+mlx_random_normal	stock comparison
+mlx_random_randint	stock comparison
+mlx_random_seed	stock comparison
+mlx_random_split	stock comparison
+mlx_random_uniform	stock comparison
+mlx_remainder	stock comparison
+mlx_repeat_axis	stock comparison
+mlx_reset_peak_memory	Metal checks
+mlx_reshape	stock comparison
+mlx_right_shift	stock comparison
+mlx_round	stock comparison
+mlx_rsqrt	stock comparison
+mlx_scatter_add_axis	stock comparison
+mlx_segmented_mm	stock comparison, Metal checks
+mlx_set_cache_limit	Metal checks
+mlx_set_default_device	stock comparison, Metal checks
+mlx_set_error_handler	Metal checks
+mlx_set_memory_limit	Metal checks
+mlx_set_wired_limit	Metal checks
+mlx_sigmoid	stock comparison
+mlx_sign	stock comparison
+mlx_sin	stock comparison
+mlx_slice	stock comparison
+mlx_slice_update	stock comparison
+mlx_slice_update_dynamic	stock comparison
+mlx_slice_update_inplace	Metal checks
+mlx_softmax	stock comparison, Metal checks
+mlx_softmax_axes	stock comparison, Metal checks
+mlx_softmax_axis	stock comparison
+mlx_sort_axis	stock comparison
+mlx_split	stock comparison
+mlx_sqrt	stock comparison
+mlx_square	stock comparison
+mlx_squeeze	stock comparison
+mlx_stack_axis	stock comparison
+mlx_stream_equal	stock comparison, Metal checks
+mlx_stream_free	stock comparison, Metal checks
+mlx_stream_get_device	stock comparison, Metal checks
+mlx_stream_new	stock comparison, Metal checks
+mlx_stream_new_device	stock comparison, Metal checks
+mlx_stream_set	stock comparison, Metal checks
+mlx_string_data	stock comparison, ABI smoke
+mlx_string_free	stock comparison, ABI smoke
+mlx_string_new	stock comparison, ABI smoke
+mlx_string_new_data	stock comparison, ABI smoke
+mlx_string_set	stock comparison, ABI smoke
+mlx_subtract	stock comparison
+mlx_sum	stock comparison
+mlx_sum_axis	stock comparison
+mlx_swapaxes	stock comparison
+mlx_synchronize	stock comparison, Metal checks
+mlx_synchronize_default	stock comparison, Metal checks
+mlx_take	stock comparison
+mlx_take_along_axis	stock comparison
+mlx_take_axis	stock comparison
+mlx_tanh	stock comparison
+mlx_tile	stock comparison
+mlx_to_fp8	stock comparison, Metal checks
+mlx_topk	stock comparison
+mlx_topk_axis	stock comparison
+mlx_transpose	stock comparison
+mlx_transpose_axes	stock comparison
+mlx_vector_array_append_value	stock comparison, ABI smoke
+mlx_vector_array_free	stock comparison, ABI smoke, Metal checks
+mlx_vector_array_get	stock comparison, Metal checks
+mlx_vector_array_new	stock comparison, Metal checks
+mlx_vector_array_new_data	stock comparison, ABI smoke
+mlx_vector_array_new_value	stock comparison, ABI smoke, Metal checks
+mlx_vector_array_size	stock comparison, ABI smoke, Metal checks
+mlx_vector_string_free	stock comparison, ABI smoke, Metal checks
+mlx_vector_string_new	stock comparison, ABI smoke
+mlx_vector_string_new_data	stock comparison, ABI smoke, Metal checks
+mlx_version	stock comparison, ABI smoke
+mlx_view	stock comparison
+mlx_where	stock comparison
+mlx_zeros	stock comparison

@@ -1,0 +1,56 @@
+import Lean
+import QuicksilverProofs
+
+open Lean in
+run_cmd do
+  let env ← getEnv
+  let allowed := [`propext, `Classical.choice, `Quot.sound]
+  let mut count : Nat := 0
+  for name in [`QuicksilverProofs.MathOrder.threefry_schedule,
+               `QuicksilverProofs.MathOrder.counter_pair,
+               `QuicksilverProofs.MathOrder.rms_order,
+               `QuicksilverProofs.MathOrder.rope_order,
+               `QuicksilverProofs.MathOrder.softmax_order,
+               `QuicksilverProofs.MathOrder.attention_order,
+               `QuicksilverProofs.MathOrder.gemv_order,
+               `QuicksilverProofs.MathOrder.qmm_order,
+               `QuicksilverProofs.MathOrder.layer_order,
+               `QuicksilverProofs.MathOrder.gated_order,
+               `QuicksilverProofs.MathOrder.fp8_nearest_even,
+               `QuicksilverProofs.MathOrder.thread_count,
+               `QuicksilverProofs.MathOrder.variance_order,
+               `QuicksilverProofs.MathOrder.segment_order,
+               `QuicksilverProofs.MathOrder.masked_order,
+               `QuicksilverProofs.MathOrder.quant_order,
+               `QuicksilverProofs.MathOrder.dense_decode_order,
+               `QuicksilverProofs.Guards.pair_correct,
+               `QuicksilverProofs.Guards.ext_correct,
+               `QuicksilverProofs.Guards.kept_correct,
+               `QuicksilverProofs.BarrierSoundness.retained_write_rejected,
+               `QuicksilverProofs.BarrierSoundness.pair_write_rejected,
+               `QuicksilverProofs.BarrierSoundness.unmodeled_in_ext_alias_rejected_sound,
+               `QuicksilverProofs.Protocols.frozen_preserves,
+               `QuicksilverProofs.Protocols.leases_survive,
+               `QuicksilverProofs.Protocols.incomplete_preserves,
+               `QuicksilverProofs.Protocols.build_requires_exact_approval,
+               `QuicksilverProofs.Protocols.signals_increase,
+               `QuicksilverProofs.Protocols.retire_after_completion,
+               `QuicksilverProofs.Protocols.abort_preserves,
+               `QuicksilverProofs.Protocols.activation_safe,
+               `QuicksilverProofs.Protocols.no_double_commit,
+               `QuicksilverProofs.Protocols.nibble_roundtrip] do
+    unless (env.find? name).any (fun c => c.isTheorem) do
+      throwError "missing theorem {name}"
+    if let some info := env.find? name then
+      for ref in info.type.getUsedConstants do
+        if ref.getPrefix == name.getPrefix then
+          IO.println s!"QUICKLEAN_LINK {ref} {name}"
+  for (name, info) in env.constants do
+    if !(`QuicksilverProofs).isPrefixOf name then continue
+    if let .axiomInfo _ := info then throwError "custom axiom {name}"
+    if let .thmInfo _ := info then
+      count := count + 1
+      for ax in ← collectAxioms name do
+        unless allowed.contains ax do throwError "{name} depends on forbidden axiom {ax}"
+  if count == 0 then throwError "empty proof audit"
+  logInfo m!"Audited {count} declarations in QuicksilverProofs"

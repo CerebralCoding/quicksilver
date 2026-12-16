@@ -1,0 +1,34 @@
+recipe:
+  name: rdna4-gfx1201
+  version: 1
+  description: "AMD RDNA 4 (gfx1200/gfx1201) recipe override pulling ROCm/plasm via package adapter"
+
+target:
+  vendor: amd
+  os: linux
+  endpoint: rdna4
+  gpu_family: "gfx120*"
+  min_vram_gb: 16
+  required_features:
+    - wmma_bf16
+
+env:
+  QUICKSILVER_BACKEND: "rdna4"
+  ROCM_TARGET_GFX: "gfx1201"
+
+settings:
+  wave_size: "32"
+  wmma_mode: "fp8_bf16"
+
+overrides:
+  kernels:
+    plasm:
+      source: github
+      repo: ROCm/plasm
+      rev: main
+      endpoints: [rdna4, hip]
+      adapter:
+        kind: cmake
+        language: cpp
+        include: include
+        build: "cmake -B build -DROCM_TARGET=gfx1201 && cmake --build build -j"
