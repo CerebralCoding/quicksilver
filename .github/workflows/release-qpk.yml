@@ -1,0 +1,95 @@
+name: Release Quickpack
+on:
+  push:
+    tags: ['qpk-v*']
+  workflow_dispatch: {} # rehearsal only
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos, pin: QPK_ZIG_MAC_ARM64_SHA256}
+          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, pin: QPK_ZIG_LINUX_X64_SHA256}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, pin: QPK_ZIG_LINUX_ARM64_SHA256}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify native host and pinned Zig 0.17.1 distribution
+        env:
+          SHA256: ${{ vars[matrix.pin] }}
+        run: |
+          test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          cd "$RUNNER_TEMP"
+          dist=zig-${{ matrix.zig }}-0.17.1
+          curl -fsSL --proto '=https' "https://ziglang.org/download/0.17.1/$dist.tar.xz" -o zig.tar.xz
+          echo "$SHA256  zig.tar.xz" | shasum -a 256 -c -
+          tar -xf zig.tar.xz
+          echo "$PWD/$dist" >> "$GITHUB_PATH"
+      - name: Rehearse binary and source installation
+        run: |
+          version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "qpk-v$version"
+          fi
+          scripts/package-qpk.sh ${{ matrix.target }}
+          scripts/test-qpk-installer.sh "$version" ${{ matrix.target }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qpk-${{ matrix.target }}
+          path: zig-out/packages/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.repository == 'quicksilver-ai/quicksilver'
+    needs: stage
+    runs-on: ubuntu-24.04
+    # Restrict this environment to protected qpk-v* tags and require reviewer approval.
+    environment: qpk-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: qpk-*
+          merge-multiple: true
+          path: dist
+      - name: Bind artifacts to source and native build run
+        run: |
+          version=${GITHUB_REF_NAME#qpk-v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
+          git archive --format=tar.gz HEAD > "dist/qpk-$version-source.tar.gz"
+          cd dist
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" \
+            --arg commit "$(git rev-parse HEAD)" --arg quickdevice "$device" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
+            '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1"}' > provenance.json
+          sha256sum qpk-"$version"-{darwin-arm64,linux-arm64,linux-x86_64,source}.tar.gz provenance.json > SHA256SUMS
+      - name: Sign with protected RSA key and verify publisher pin
+        env:
+          PRIVATE_PEM: ${{ secrets.QPK_SIGNING_KEY_PEM }}
+          PUBLIC_PEM: ${{ vars.QPK_RELEASE_PUBLIC_PEM }}
+        run: |
+          cd dist
+          openssl dgst -sha256 -sign <(printf '%s\n' "$PRIVATE_PEM") -out SHA256SUMS.sig SHA256SUMS
+          openssl dgst -sha256 -verify <(printf '%s\n' "$PUBLIC_PEM") -signature SHA256SUMS.sig SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish complete signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Quickpack $GITHUB_REF_NAME" --generate-notes \
+            SHA256SUMS SHA256SUMS.sig provenance.json qpk-*.tar.gz

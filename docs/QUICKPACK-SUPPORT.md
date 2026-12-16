@@ -1,0 +1,42 @@
+# Quickpack support and layout
+
+[Roadmap](QUICKPACK-EPIC.md) · [Dependency graph](QUICKPACK-GRAPH.md) · [Patching](QUICKPACK-PATCHES.md) · [Adapters](QUICKPACK-ADAPTERS.md) · [Profiles](../packages/quickdevice/README.md) · [Lean contracts](QUICKPACK-VERIFICATION.md)
+
+## Why keep a flat project store?
+
+| Reference | How dependencies are located | Consequence for native packages |
+| --- | --- | --- |
+| [npm default](https://docs.npmjs.com/cli/v11/commands/npm-install/#install-strategy) | Hoist shared versions and nest duplicates when required | Physical depth can grow with conflicting versions |
+| [pnpm isolated layout](https://pnpm.io/symlinked-node-modules-structure) | Share content through hard links and express the graph with symbolic links | Bounded physical depth with link handling required for copying and archiving |
+| [Yarn Plug’n’Play](https://yarnpkg.com/features/pnp) | A loader maps each requester to its dependencies | Explicit selection, but native compilers need a filesystem path |
+| [Yarn node-modules mode](https://yarnpkg.com/features/linkers) | Conventional directory tree with hoisting | Broad compatibility with tools expecting that tree |
+| Quickpack | Real sibling directories under each project-local package kind. Lock records parent edges. | No loader or dependency symlink forest. Use qpk path for a specific requester's files. |
+
+Flatness applies to package roots. Preserve upstream layouts within each package. Keep `quickpack.yaml` and `quickpack.lock` in source control. Ignore `.quickpack/` and the local rollback directory `.qpk-history/`. Shared nodes are reused within a resolution. Different projects do not share a global content store. A directory layout alone does not isolate untrusted build scripts.
+
+## Support matrix
+
+| Target | Evidence | Remaining release gate |
+| --- | --- | --- |
+| darwin-arm64 | Local source fixtures, graph replay, install and rollback, Quickdevice CLI and profile replay | Protected publisher credentials and tagged release |
+| linux-x86_64 | Cross-build, archive extraction and binary comparison | Native CLI, profile, installer and recovery tests |
+| linux-arm64 | Cross-build, archive extraction and binary comparison | Native CLI, profile, installer and recovery tests |
+
+The release workflow builds qpk 0.6.0 and Quickdevice 0.1.0 with Zig 0.17.1. Before release, provision independently verified toolchain hashes in QPK_ZIG_MAC_ARM64_SHA256, QPK_ZIG_LINUX_X64_SHA256 and QPK_ZIG_LINUX_ARM64_SHA256. Configure the protected qpk-release environment with QPK_SIGNING_KEY_PEM and QPK_RELEASE_PUBLIC_PEM. Dispatch a staging rehearsal first. Public publishing is a separate tag operation.
+
+After a signed release is available, obtain the publisher key independently and use the installer from a reviewed checkout.
+
+```sh
+QPK_RELEASE_KEY=/trusted/publisher.pem bash scripts/install-qpk.sh --version 0.6.0
+```
+
+Use `QPK_INSTALL_DIR` to override the default ~/.local/bin. Source builds require `--from-source` and Zig 0.17.1. The installer verifies the signature and digest before unpacking. It requires Python 3 and OpenSSL, plus curl for remote downloads.
+
+## Upgrade and recover
+
+1. Back up or commit the manifest and lock. Use a full `qpk install` to migrate a v1 lock to v2. Review the diff. A named installation may leave a partial lock. Run a full installation before committing it.
+2. Run `qpk update` for an intentional refresh. Dependency builds are disabled by default. Review all affected scripts and patches before passing `--allow-builds`. This is invocation-wide permission.
+3. Check `qpk tree` and `qpk verify`. Use `qpk install --frozen` to reproduce a complete lock. Use `qpk install --offline` to verify a populated store without fetching. A cache miss fails offline.
+4. If a replacement fails, inspect the current store before taking action. Use `qpk rollback` to restore a previous complete install and lock without network access. Restore matching manifest, recipe and patch sources from version control and verify again. Runtime versions have a separate `qpk runtime rollback <version>` command.
+
+These checks do not certify execution of arbitrary upstream builds, native AMD or NVIDIA hardware, or isolation between incompatible native libraries in the same process.
