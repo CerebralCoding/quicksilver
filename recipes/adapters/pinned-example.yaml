@@ -1,0 +1,18 @@
+package:
+  name: external-adapters
+  version: 0.1.0
+  license: MIT
+kernels:
+  plasm:
+    source: github
+    repo: ROCm/plasm
+    rev: "0a5e0404a11459947e997007fc6a9b57749ad80d"
+    endpoints: [rdna4]
+    adapter: recipes/adapters/plasm-rdna4.yaml
+libs:
+  mlx_serve_primitives:
+    source: github
+    repo: ddalcu/mlx-serve
+    rev: "f988e354617dee7682d27f78a4eb4d4155428f89"
+    endpoints: [metal]
+    adapter: recipes/adapters/mlx-serve-primitives.yaml
