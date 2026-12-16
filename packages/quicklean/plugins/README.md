@@ -84,5 +84,32 @@ failure fails the pipeline and cannot turn a failed check into a pass.
 
 `qpk run test-plugins` runs success and failure fixtures for both roles.
 Ruby's Coverage module combines executed line numbers across the runner
-processes and fails below 95% of executable lines in run.rb. This excludes
+processes and fails below 95% of executable lines in each of run.rb, pipeline.rb and receipt.rb. This excludes
 the individual plugin scripts and does not measure branch coverage.
+
+## Verification receipts
+
+[QuickLean::Receipt](receipt.rb) defines the shared `quicklean/receipt/v1`
+record. It contains the manifest SHA-256, phase, overall status and ordered
+plugin entries. Each entry records the role, name, status, exit code when
+available, and SHA-256 digests of the declared input and output files.
+A verification snapshot omits result receivers. A final receipt includes
+them. Failed receipts are diagnostic evidence and cannot be reused as passes.
+
+Run from this package with an empty destination path and a trusted manifest.
+
+```sh
+ruby plugins/run.rb pipeline.json ../.. evidence > receipt.json
+qpk run verify-receipt -- receipt.json pipeline.json evidence
+```
+
+The verifier reconstructs the expected successful record from the exact
+manifest bytes and saved files. It rejects missing or changed evidence,
+failed or incomplete checks, different schema versions, and snapshots
+submitted as final receipts. The coverage command keeps these files in
+`quicklean-coverage/proofs` alongside the receipt in the report directory.
+
+This check establishes consistency. A receipt is unsigned. It cannot
+authenticate the producer, establish freshness of the source checkout,
+or replace running the proof gate. The report summary and site inventory
+are derived after verification and are outside the receipt.
