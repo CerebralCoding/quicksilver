@@ -1268,7 +1268,7 @@ fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_
 
 /// Parses npm/cargo/terraform-style shorthand package specs (with optional `//<subdir>` monorepo subpath
 /// and `@<ref_or_semver_range>`):
-/// - `backend:<metal|cuda|rdna4|hip>[@rev|^range]` -> Quicksilver GPU backend extension
+/// - `backend:<metal|cuda>[@rev|^range]` -> Quicksilver GPU backend extension
 /// - `hf://org/model[//subdir][@rev]` -> Hugging Face weight package
 /// - `github:owner/repo[//subdir][@ref|^range]` -> GitHub kernel/lib/backend package
 /// - `git+https://host/org/repo.git[//subdir][@rev|^range]` or `git:https://...` or `git+ssh://...` -> custom Git server
@@ -1299,9 +1299,7 @@ pub fn parseShorthandSpec(
         if (std.mem.eql(u8, bname, "rdna")) {
             return error.UnsupportedBackendRdna;
         }
-        if (!(std.mem.eql(u8, bname, "metal") or std.mem.eql(u8, bname, "cuda") or
-            std.mem.eql(u8, bname, "rdna4") or std.mem.eql(u8, bname, "hip")))
-        {
+        if (!(std.mem.eql(u8, bname, "metal") or std.mem.eql(u8, bname, "cuda"))) {
             return error.InvalidSpec;
         }
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quick{s}", .{bname});
