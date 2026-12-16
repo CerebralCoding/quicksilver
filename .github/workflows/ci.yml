@@ -101,6 +101,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           cd packages/quicklean
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+          echo "ELAN_TOOLCHAIN=$(cat lean-toolchain)" >> "$GITHUB_ENV"
 
       - name: Sparse checkout pinned Stock MLX 0.33.0 (266a9bd01)
         run: |
