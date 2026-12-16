@@ -58,7 +58,9 @@ pub const InstallOptions = struct {
     allow_update: bool = false,
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
     store_root: []const u8 = manifest.STORE_DIR,
-    /// Additional SemVer range constraints (used for diamond intersection re-resolution on git sources).
+    /// Preferences for fresh resolutions only. Compatible pins still win.
+    peer_ranges: []const semver.Range = &.{},
+    /// Mandatory constraints on Git tag resolution.
     extra_version_ranges: []const []const u8 = &.{},
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
     run_builds: bool = false,
@@ -995,11 +997,12 @@ pub fn installDepWithOptions(
                     const ls_out = try runCmdCapture(allocator, io, &.{ "git", "ls-remote", "--tags", "--", git_url });
                     defer allocator.free(ls_out);
 
-                    var match_opt = semver.selectBestTagSatisfyingAll(
+                    var match_opt = semver.selectSharedTag(
                         allocator,
                         ls_out,
                         all_ranges.items,
                         scope_buf[0..scope_len],
+                        options.peer_ranges,
                     ) catch |err| switch (err) {
                         error.OutOfMemory => return FetchError.OutOfMemory,
                         else => return FetchError.InvalidVersion,
@@ -1683,10 +1686,30 @@ const GraphResolver = struct {
             });
         }
 
+        // Parent manifests already staged in this walk expose pending
+        // diamond edges. Only identical install inputs can share a pin.
+        var peers: std.ArrayListUnmanaged(semver.Range) = .empty;
+        defer {
+            for (peers.items) |*range| range.deinit(self.allocator);
+            peers.deinit(self.allocator);
+        }
+        if (dep.version != null and (dep.source == .git or dep.source == .github)) {
+            for (self.frames.items) |frame| {
+                for (frame.project.deps.items[frame.next..]) |*other| {
+                    if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
+                    const range = other.version orelse continue;
+                    if (!std.mem.eql(u8, &identity, &try installIdentity(self.allocator, other))) continue;
+                    try peers.ensureUnusedCapacity(self.allocator, 1);
+                    peers.appendAssumeCapacity(semver.Range.parse(self.allocator, range) catch return FetchError.InvalidVersion);
+                }
+            }
+        }
+
         const pinned = if (self.options.allow_update) null else self.lockfile.findEntry(key);
         var lock_ent = try installDepWithOptions(self.allocator, self.io, dep, self.active_endpoint, .{
             .store_name = key,
             .pinned_lock = pinned,
+            .peer_ranges = peers.items,
             .allow_update = self.options.allow_update,
             .store_root = self.options.store_root,
             .run_builds = self.options.run_builds,
