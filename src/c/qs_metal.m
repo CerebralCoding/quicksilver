@@ -4,6 +4,7 @@
 // - Strictly lazy MTLCreateSystemDefaultDevice() (never runs at load / headless CI).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
 #include <unistd.h>
@@ -1099,6 +1100,205 @@ QS_HIDDEN void qs_encoder_set_buffers(void* enc, void* const* bufs, const size_t
     [e setBuffers:tmp
           offsets:(const NSUInteger*)offsets
         withRange:NSMakeRange((NSUInteger)start_index, (NSUInteger)count)];
+}
+
+QS_HIDDEN int qs_encoder_replay_batch(
+    void* enc,
+    const QsMetalReplayCmd* cmds,
+    uint32_t n_cmds,
+    const QsMetalReplayBind* binds,
+    uint32_t n_binds,
+    const uint8_t* bytes_pool,
+    size_t bytes_pool_len,
+    const QsMetalPatchTensor* patches,
+    uint32_t n_patches,
+    uint8_t barrier_mode) {
+    _Static_assert(sizeof(NSUInteger) == sizeof(size_t), "NSUInteger and size_t must match");
+    _Static_assert(sizeof(QsMetalReplayCmd) == 56, "QsMetalReplayCmd size must match Zig hal.ReplayCmd");
+    _Static_assert(offsetof(QsMetalReplayCmd, pso) == 0, "ReplayCmd.pso offset");
+    _Static_assert(offsetof(QsMetalReplayCmd, binding_start) == 8, "ReplayCmd.binding_start offset");
+    _Static_assert(offsetof(QsMetalReplayCmd, binding_count) == 12, "ReplayCmd.binding_count offset");
+    _Static_assert(offsetof(QsMetalReplayCmd, barrier_before) == 13, "ReplayCmd.barrier_before offset");
+    _Static_assert(offsetof(QsMetalReplayCmd, use_threadgroups) == 14, "ReplayCmd.use_threadgroups offset");
+    _Static_assert(offsetof(QsMetalReplayCmd, grid) == 16, "ReplayCmd.grid offset");
+    _Static_assert(offsetof(QsMetalReplayCmd, tg) == 28, "ReplayCmd.tg offset");
+    _Static_assert(offsetof(QsMetalReplayCmd, tgmem_len) == 40, "ReplayCmd.tgmem_len offset");
+    _Static_assert(offsetof(QsMetalReplayCmd, tgmem_idx) == 48, "ReplayCmd.tgmem_idx offset");
+    _Static_assert(sizeof(QsMetalReplayBind) == 24, "QsMetalReplayBind size must match Zig hal.ReplayBind");
+    _Static_assert(offsetof(QsMetalReplayBind, mtl_buf) == 0, "ReplayBind.mtl_buf offset");
+    _Static_assert(offsetof(QsMetalReplayBind, offset_or_len) == 8, "ReplayBind.offset_or_len offset");
+    _Static_assert(offsetof(QsMetalReplayBind, bytes_pool_off) == 16, "ReplayBind.bytes_pool_off offset");
+    _Static_assert(offsetof(QsMetalReplayBind, patch_id) == 20, "ReplayBind.patch_id offset");
+    _Static_assert(offsetof(QsMetalReplayBind, slot) == 22, "ReplayBind.slot offset");
+    _Static_assert(offsetof(QsMetalReplayBind, kind) == 23, "ReplayBind.kind offset");
+    _Static_assert(sizeof(QsMetalPatchTensor) == 16, "QsMetalPatchTensor size must match Zig hal.ReplayPatchTensor");
+    _Static_assert(offsetof(QsMetalPatchTensor, mtl_buf) == 0, "PatchTensor.mtl_buf offset");
+    _Static_assert(offsetof(QsMetalPatchTensor, byte_offset) == 8, "PatchTensor.byte_offset offset");
+    if (barrier_mode > 2u) return -3;
+    if (n_cmds == 0u) return 0;
+    if (enc == NULL || cmds == NULL) return -1;
+    if (n_binds > 0u && binds == NULL) return -1;
+    if (n_patches > 0u && patches == NULL) return -1;
+
+    __unsafe_unretained id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
+    Class cls = object_getClass(e);
+    if (cls == Nil) return -1;
+
+    typedef void (*QsBarrierImp)(__unsafe_unretained id, SEL, MTLBarrierScope);
+    typedef void (*QsSetPsoImp)(__unsafe_unretained id, SEL, __unsafe_unretained id);
+    typedef void (*QsSetTgMemImp)(__unsafe_unretained id, SEL, NSUInteger, NSUInteger);
+    typedef void (*QsSetBufImp)(__unsafe_unretained id, SEL, __unsafe_unretained id, NSUInteger, NSUInteger);
+    typedef void (*QsSetBufsImp)(__unsafe_unretained id, SEL, const __unsafe_unretained id*, const NSUInteger*, NSRange);
+    typedef void (*QsSetBytesImp)(__unsafe_unretained id, SEL, const void*, NSUInteger, NSUInteger);
+    typedef void (*QsDispatchImp)(__unsafe_unretained id, SEL, MTLSize, MTLSize);
+
+    const SEL sel_barrier = @selector(memoryBarrierWithScope:);
+    const SEL sel_set_pso = @selector(setComputePipelineState:);
+    const SEL sel_set_tgmem = @selector(setThreadgroupMemoryLength:atIndex:);
+    const SEL sel_set_buf = @selector(setBuffer:offset:atIndex:);
+    const SEL sel_set_bufs = @selector(setBuffers:offsets:withRange:);
+    const SEL sel_set_bytes = @selector(setBytes:length:atIndex:);
+    const SEL sel_disp_tg = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
+    const SEL sel_disp_th = @selector(dispatchThreads:threadsPerThreadgroup:);
+
+    Method m_barrier = class_getInstanceMethod(cls, sel_barrier);
+    Method m_set_pso = class_getInstanceMethod(cls, sel_set_pso);
+    Method m_set_tgmem = class_getInstanceMethod(cls, sel_set_tgmem);
+    Method m_set_buf = class_getInstanceMethod(cls, sel_set_buf);
+    Method m_set_bufs = class_getInstanceMethod(cls, sel_set_bufs);
+    Method m_set_bytes = class_getInstanceMethod(cls, sel_set_bytes);
+    Method m_disp_tg = class_getInstanceMethod(cls, sel_disp_tg);
+    Method m_disp_th = class_getInstanceMethod(cls, sel_disp_th);
+
+    if (m_barrier == NULL || m_set_pso == NULL || m_set_tgmem == NULL ||
+        m_set_buf == NULL || m_set_bufs == NULL || m_set_bytes == NULL ||
+        m_disp_tg == NULL || m_disp_th == NULL) {
+        return -1;
+    }
+
+    const QsBarrierImp fn_barrier = (QsBarrierImp)method_getImplementation(m_barrier);
+    const QsSetPsoImp fn_set_pso = (QsSetPsoImp)method_getImplementation(m_set_pso);
+    const QsSetTgMemImp fn_set_tgmem = (QsSetTgMemImp)method_getImplementation(m_set_tgmem);
+    const QsSetBufImp fn_set_buf = (QsSetBufImp)method_getImplementation(m_set_buf);
+    const QsSetBufsImp fn_set_bufs = (QsSetBufsImp)method_getImplementation(m_set_bufs);
+    const QsSetBytesImp fn_set_bytes = (QsSetBytesImp)method_getImplementation(m_set_bytes);
+    const QsDispatchImp fn_disp_tg = (QsDispatchImp)method_getImplementation(m_disp_tg);
+    const QsDispatchImp fn_disp_th = (QsDispatchImp)method_getImplementation(m_disp_th);
+
+    if (fn_barrier == NULL || fn_set_pso == NULL || fn_set_tgmem == NULL ||
+        fn_set_buf == NULL || fn_set_bufs == NULL || fn_set_bytes == NULL ||
+        fn_disp_tg == NULL || fn_disp_th == NULL) {
+        return -1;
+    }
+
+    void* last_pso = NULL;
+    __unsafe_unretained id run_bufs[31];
+    NSUInteger run_offs[31];
+
+    for (uint32_t ci = 0u; ci < n_cmds; ++ci) {
+        const QsMetalReplayCmd* cmd = &cmds[ci];
+        if (cmd->pso == NULL) return -1;
+        if (cmd->grid[0] == 0u || cmd->grid[1] == 0u || cmd->grid[2] == 0u ||
+            cmd->tg[0] == 0u || cmd->tg[1] == 0u || cmd->tg[2] == 0u) {
+            return -3;
+        }
+
+        int do_barrier = 0;
+        if (barrier_mode == 0u) {
+            do_barrier = (cmd->barrier_before != 0u);
+        } else if (barrier_mode == 2u) {
+            do_barrier = (ci > 0u);
+        }
+        if (do_barrier) {
+            fn_barrier(e, sel_barrier, MTLBarrierScopeBuffers);
+        }
+
+        if (last_pso != cmd->pso) {
+            __unsafe_unretained id p = (__bridge id)cmd->pso;
+            fn_set_pso(e, sel_set_pso, p);
+            last_pso = cmd->pso;
+        }
+
+        if (cmd->tgmem_len > 0u) {
+            fn_set_tgmem(e, sel_set_tgmem, (NSUInteger)cmd->tgmem_len, (NSUInteger)cmd->tgmem_idx);
+        }
+
+        const uint64_t b_start = (uint64_t)cmd->binding_start;
+        const uint64_t b_end = b_start + (uint64_t)cmd->binding_count;
+        if (b_end > (uint64_t)n_binds) return -3;
+
+        uint32_t run_start = 0u;
+        uint32_t run_len = 0u;
+
+        for (uint64_t bi = b_start; bi < b_end; ++bi) {
+            const QsMetalReplayBind* b = &binds[bi];
+            if (b->slot >= 31u) return -2;
+
+            void* resolved_buf = NULL;
+            size_t resolved_off = 0u;
+
+            if (b->kind == 0u) {
+                if (b->mtl_buf == NULL) return -3;
+                resolved_buf = b->mtl_buf;
+                resolved_off = b->offset_or_len;
+            } else if (b->kind == 1u) {
+                if (run_len == 1u) {
+                    fn_set_buf(e, sel_set_buf, run_bufs[0], run_offs[0], (NSUInteger)run_start);
+                    run_len = 0u;
+                } else if (run_len > 1u) {
+                    fn_set_bufs(e, sel_set_bufs, run_bufs, run_offs, NSMakeRange((NSUInteger)run_start, (NSUInteger)run_len));
+                    run_len = 0u;
+                }
+                const size_t len = b->offset_or_len;
+                const size_t off = (size_t)b->bytes_pool_off;
+                if (bytes_pool == NULL || len == 0u || len > 4096u || off > bytes_pool_len || len > bytes_pool_len - off) {
+                    return -3;
+                }
+                fn_set_bytes(e, sel_set_bytes, bytes_pool + off, (NSUInteger)len, (NSUInteger)b->slot);
+                continue;
+            } else if (b->kind == 2u) {
+                if ((uint32_t)b->patch_id >= n_patches) return -3;
+                const QsMetalPatchTensor* pt = &patches[b->patch_id];
+                if (pt->mtl_buf == NULL) return -3;
+                if (b->offset_or_len > SIZE_MAX - pt->byte_offset) return -3;
+                resolved_buf = pt->mtl_buf;
+                resolved_off = pt->byte_offset + b->offset_or_len;
+            } else {
+                return -3;
+            }
+
+            if (run_len > 0u && (uint32_t)b->slot == run_start + run_len && run_len < 31u) {
+                run_bufs[run_len] = (__bridge id)resolved_buf;
+                run_offs[run_len] = (NSUInteger)resolved_off;
+                run_len += 1u;
+            } else {
+                if (run_len == 1u) {
+                    fn_set_buf(e, sel_set_buf, run_bufs[0], run_offs[0], (NSUInteger)run_start);
+                } else if (run_len > 1u) {
+                    fn_set_bufs(e, sel_set_bufs, run_bufs, run_offs, NSMakeRange((NSUInteger)run_start, (NSUInteger)run_len));
+                }
+                run_start = (uint32_t)b->slot;
+                run_bufs[0] = (__bridge id)resolved_buf;
+                run_offs[0] = (NSUInteger)resolved_off;
+                run_len = 1u;
+            }
+        }
+
+        if (run_len == 1u) {
+            fn_set_buf(e, sel_set_buf, run_bufs[0], run_offs[0], (NSUInteger)run_start);
+        } else if (run_len > 1u) {
+            fn_set_bufs(e, sel_set_bufs, run_bufs, run_offs, NSMakeRange((NSUInteger)run_start, (NSUInteger)run_len));
+        }
+
+        const MTLSize grid_sz = MTLSizeMake((NSUInteger)cmd->grid[0], (NSUInteger)cmd->grid[1], (NSUInteger)cmd->grid[2]);
+        const MTLSize tg_sz = MTLSizeMake((NSUInteger)cmd->tg[0], (NSUInteger)cmd->tg[1], (NSUInteger)cmd->tg[2]);
+        if (cmd->use_threadgroups != 0u) {
+            fn_disp_tg(e, sel_disp_tg, grid_sz, tg_sz);
+        } else {
+            fn_disp_th(e, sel_disp_th, grid_sz, tg_sz);
+        }
+    }
+    return 0;
 }
 
 QS_HIDDEN void qs_encoder_set_bytes(void* enc, const void* bytes, size_t length, uint32_t index) {

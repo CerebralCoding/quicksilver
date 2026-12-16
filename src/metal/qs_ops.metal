@@ -1639,17 +1639,21 @@ template <int VECS_PER_TG, int K_LANES>
         }
 
         for (int base = 0; base < n_main; base += K_LANES * UNROLL) {
-            float4 wf[UNROLL];
+            // Stage weights in BF16 (64 B = 16 regs vs 128 B float4) to eliminate 64 B private stack spill
+            // while executing the exact 0-ULP identical bf16->fp32 dot & accumulation order.
+            vec<bfloat16_t, 4> wb[UNROLL];
+            const device vec<bfloat16_t, 4>* wbase = w4 + base + int(k_lane);
             #pragma clang loop unroll(full)
             for (int i = 0; i < UNROLL; ++i) {
-                wf[i] = float4(w4[base + i * K_LANES + int(k_lane)]);
+                wb[i] = wbase[i * K_LANES];
             }
             #pragma clang loop unroll(full)
             for (int v = 0; v < VECS_PER_TG; ++v) {
+                const device vec<bfloat16_t, 4>* xv = x4 + x_off4[v] + int64_t(base + int(k_lane));
                 float acc = 0.0f;
                 #pragma clang loop unroll(full)
                 for (int i = 0; i < UNROLL; ++i) {
-                    acc += metal::dot(wf[i], float4(x4[x_off4[v] + int64_t(base + i * K_LANES + int(k_lane))]));
+                    acc += metal::dot(float4(wb[i]), float4(xv[i * K_LANES]));
                 }
                 result[v] += acc;
             }
