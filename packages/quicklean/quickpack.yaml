@@ -13,3 +13,7 @@ scripts:
   extract: bash extract.sh --check
   regenerate: bash extract.sh --write
   zean: bash zean/check.sh
+  plugins: ruby plugins/run.rb
+  test-plugins: ruby plugins/test.rb
+  coverage: bash coverage/run.sh
+  verify-receipt: ruby plugins/verify-receipt.rb

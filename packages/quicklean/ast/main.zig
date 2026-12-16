@@ -11,6 +11,15 @@ const eq = struct {
 var mem: std.mem.Allocator = undefined;
 var io: std.Io = undefined;
 var tree: Ast = undefined;
+var sites: std.Io.Writer.Allocating = undefined;
+var unit: S = undefined;
+fn record(start: usize, stop: usize, name: S) void {
+    sites.writer.print("{s}\t{d}\t{d}\t{s}\n", .{ std.fs.path.basename(unit), start, stop, name }) catch @panic("site output");
+}
+fn hostSite(n: Id, name: S) void {
+    const start = tree.tokens.items(.start)[tree.firstToken(n)];
+    record(start, start + tree.getNodeSource(n).len, name);
+}
 var lock = std.crypto.hash.sha2.Sha256.init(.{});
 fn fmt(comptime f: S, args: anytype) S {
     return std.fmt.allocPrint(mem, f, args) catch @panic("allocation");
@@ -67,14 +76,9 @@ fn initializer(parent: Id, name: S) Id {
     return found orelse fail("missing initializer {s}", .{name});
 }
 fn guard(n: Id) S {
-    switch (tree.nodeTag(n)) {
-        .grouped_expression => return guard(tree.nodeData(n).node_and_token[0]),
-        .bool_and, .bool_or => {
-            const pair = tree.nodeData(n).node_and_node;
-            return fmt("({s} {s} {s})", .{ guard(pair[0]), if (tree.nodeTag(n) == .bool_and) @as(S, "&&") else "||", guard(pair[1]) });
-        },
-        else => {},
-    }
+    return @import("vendor/ziglean/root.zig").predicate(mem, &tree, n, guardAtom) catch @panic("guard extraction failed");
+}
+fn guardAtom(n: Id) S {
     const atom = spelling(n);
     for ([_][2]S{ .{ "bi==bj", "same" }, .{ "wi", "writeI" }, .{ "self.input_is_write.items[j]", "writeJ" }, .{ "self.in_alias_id.items[i]!=self.in_alias_id.items[j]", "different" }, .{ "bi==eb", "external" }, .{ "cap_ext!=bi", "uncaptured" }, .{ "bi==rb_buf", "retained" } }) |p| if (eq(atom, p[0])) return p[1];
     fail("unknown guard atom {s}", .{atom});
@@ -94,6 +98,7 @@ fn alias(out: *std.Io.Writer) !void {
         if (stmts.len != 1 or !eq(spelling(stmts[0]), "returntrue")) continue;
         if (count >= 3 or branch.ast.else_expr.unwrap() != null) fail("unexpected alias branch", .{});
         conditions[count] = branch.ast.cond_expr;
+        hostSite(conditions[count], ([_]S{ "pair", "ext", "kept" })[count]);
         var cond = guard(branch.ast.cond_expr);
         for (0..tree.nodes.len) |j| {
             const parent = index(j);
@@ -142,6 +147,7 @@ fn number(n: Id) u32 {
 fn dispatch(out: *std.Io.Writer) !void {
     const decl = initializer(function("dispatchInference"), "size");
     const branch = tree.fullIf(decl) orelse fail("missing dispatch branch", .{});
+    hostSite(decl, "threads");
     const cond = binary(branch.ast.cond_expr, "<=");
     const mul = binary(branch.ast.then_expr, "*");
     var buf: [1]Id = undefined;
@@ -152,6 +158,7 @@ fn dispatch(out: *std.Io.Writer) !void {
     try out.print("def threads (w : Nat) := if w ≤ {d} then (w + {d}) / {d} * {d} else {d}\n", .{ number(cond[1]), divisor - 1, divisor, number(mul[1]), number(branch.ast.else_expr.unwrap().?) });
     const rotations = initializer(function("splitRandomKey"), "rotations");
     var tmp: [2]Id = undefined;
+    hostSite(rotations, "hostRotations");
     const list = tree.fullArrayInit(&tmp, rotations).?;
     try out.writeAll("def hostRotations : List Nat := [");
     for (list.ast.elements, 0..) |v, i| try out.print("{s}{d}", .{ if (i == 0) @as(S, "") else ", ", number(v) });
@@ -172,6 +179,8 @@ pub fn main(init: std.process.Init) !void {
         try save(args[2], "pilot.zig", fmt("export fn {s}\n", .{body[prefix.len..]}));
         return;
     }
+    sites = std.Io.Writer.Allocating.init(mem);
+    unit = args[1];
     var a = std.Io.Writer.Allocating.init(mem);
     try alias(&a.writer);
     try save(args[2], "GeneratedAlias.lean", a.written());
@@ -181,7 +190,8 @@ pub fn main(init: std.process.Init) !void {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var i: usize = 3;
     while (i < args.len) : (i += 2) {
-        source = try read(args[i]);
+        unit = args[i];
+        source = try read(unit);
         var rows = std.mem.tokenizeScalar(u8, try read(args[i + 1]), 10);
         while (rows.next()) |row| {
             const root = try std.json.parseFromSliceLeaky(Node, mem, row, .{});
@@ -191,6 +201,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (seen.count() != 24) fail("expected 24 Metal declarations, got {d}", .{seen.count()});
     try m.writer.print("-- Audited source spans SHA-256 {x}\nend QuicksilverProofs.MathOrder\n", .{lock.finalResult()});
+    try save(args[2], "links.tsv", sites.written());
     try save(args[2], "GeneratedMathOrder.lean", m.written());
 }
 
@@ -279,13 +290,7 @@ const Node = struct {
             }
         }
         if (n.is("BinaryOperator") or n.is("CXXOperatorCallExpr")) {
-            const special = n.is("CXXOperatorCallExpr");
-            const args = n.children[@intFromBool(special)..];
-            const sym = if (special) n.children[0].name else n.op;
-            if (args.len != 2) n.reject();
-            for ([_][3]S{ .{ "+", "operator+", "add" }, .{ "-", "operator-", "sub" }, .{ "*", "operator*", "mul" }, .{ "/", "operator/", "div" } }) |p| {
-                if (eq(sym, p[0]) or eq(sym, p[1])) return fmt("(op.{s} {s} {s})", .{ p[2], args[0].expr(), args[1].expr() });
-            }
+            return @import("vendor/metalean/root.zig").arithmetic(mem, n, Node.expr) catch n.reject();
         }
         n.reject();
     }
@@ -315,6 +320,8 @@ const Rule = struct {
             result = fmt("(op.{s} {s} {s})", .{ op, n.children[0].expr(), result });
         }
         if (r.result) |old| if (!eq(old, result)) n.reject();
+        const site = if (eq(r.op, "+=") or eq(r.op, "*=")) n else rhs.strip();
+        record(site.start, site.stop, r.name);
         r.result = result;
         r.seen += 1;
     }
@@ -354,6 +361,8 @@ fn lower(out: *std.Io.Writer, n: Node) !void {
     if (eq(current, "qs_pack_e4")) {
         var rounded: ?Node = null;
         findInit(n, "rounded", &rounded);
+        const rounding = (rounded orelse n).strip();
+        record(rounding.start, rounding.stop, "roundMantissa");
         const shift = (rounded orelse n).sides(">>");
         const plus = shift[0].sides("+");
         const bias = plus[0].sides("+");
@@ -364,6 +373,7 @@ fn lower(out: *std.Io.Writer, n: Node) !void {
         const divisor = @as(u32, 1) << @intCast(bits);
         try out.print("def roundMantissa (x : Nat) := (x + {d} + x / {d} % 2) / {d}\n", .{ bias[1].int(), divisor, divisor });
     } else if (eq(current, "qs_rotations")) {
+        record(n.only().start, n.only().stop, "metalRotations");
         try out.writeAll("def metalRotations : List Nat := [");
         for (n.only().children, 0..) |v, i| try out.print("{s}{d}", .{ if (i == 0) @as(S, "") else ", ", v.int() });
         try out.writeAll("]\n");
