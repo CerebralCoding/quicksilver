@@ -112,13 +112,17 @@ jobs:
           fi
           jq --version
 
-      - name: Install elan & Lean 4 toolchain
+      - name: Install pinned Lean 4 release
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          cd packages/quicklean
-          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
-          echo "ELAN_TOOLCHAIN=$(cat lean-toolchain)" >> "$GITHUB_ENV"
+          pin=$(cat packages/quicklean/lean-toolchain)
+          [[ "$pin" == "leanprover/lean4:v4.32.2" ]] || { echo "Update the Lean release and digest together"; exit 1; }
+          archive=lean-4.32.2-darwin_aarch64
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v4.32.2/$archive.zip" -o "$archive.zip"
+          echo "fb62ba1a932ac2266c91d0f14ab5620a7e13823a751eae79bb9a776c707a9cdc  $archive.zip" | shasum -a 256 -c -
+          unzip -q "$archive.zip"
+          echo "$RUNNER_TEMP/$archive/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/$archive/bin/lean" --version
 
       - name: Sparse checkout pinned Stock MLX 0.33.0 (266a9bd01)
         run: |
