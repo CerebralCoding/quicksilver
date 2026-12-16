@@ -15,7 +15,7 @@ struct QsGemmParams {
     uint M;
     uint N;
     uint K;
-    uint _pad;
+    uint swizzle_log;
 };
 
 // ---------------------------------------------------------------------------
@@ -33,8 +33,16 @@ kernel void qs_bf16_gemm_nt_nax(
     const int M = int(p.M);
     const int N = int(p.N);
     const int K = int(p.K);
-    const int m0 = int(tgid.x) * 64;
-    const int n0 = int(tgid.y) * 64;
+    int m_tile = int(tgid.x);
+    int n_tile = int(tgid.y);
+    if (p.swizzle_log > 0u) {
+        const uint s = p.swizzle_log;
+        const uint tile = 1u << s;
+        n_tile = int(tgid.x >> s);
+        m_tile = int((tgid.y << s) + (tgid.x & (tile - 1u)));
+    }
+    const int m0 = m_tile * 64;
+    const int n0 = n_tile * 64;
     if (m0 >= M || n0 >= N) return;
 
     const int m_len = min(64, M - m0);
@@ -108,8 +116,16 @@ kernel void qs_q4_g64_gemm_nax_bf16(
     const int M = int(p.M);
     const int N = int(p.N);
     const int K = int(p.K);
-    const int m0 = int(tgid.x) * 64;
-    const int n0 = int(tgid.y) * 64;
+    int m_tile = int(tgid.x);
+    int n_tile = int(tgid.y);
+    if (p.swizzle_log > 0u) {
+        const uint s = p.swizzle_log;
+        const uint tile = 1u << s;
+        n_tile = int(tgid.x >> s);
+        m_tile = int((tgid.y << s) + (tgid.x & (tile - 1u)));
+    }
+    const int m0 = m_tile * 64;
+    const int n0 = n_tile * 64;
     if (m0 >= M || n0 >= N) return;
 
     const int m_len = min(64, M - m0);
@@ -458,8 +474,16 @@ kernel void qs_bf16_gemm_nn_nax(
     const int M = int(p.M);
     const int N = int(p.N);
     const int K = int(p.K);
-    const int m0 = int(tgid.x) * 64;
-    const int n0 = int(tgid.y) * 64;
+    int m_tile = int(tgid.x);
+    int n_tile = int(tgid.y);
+    if (p.swizzle_log > 0u) {
+        const uint s = p.swizzle_log;
+        const uint tile = 1u << s;
+        n_tile = int(tgid.x >> s);
+        m_tile = int((tgid.y << s) + (tgid.x & (tile - 1u)));
+    }
+    const int m0 = m_tile * 64;
+    const int n0 = n_tile * 64;
     if (m0 >= M || n0 >= N) return;
 
     const int m_len = min(64, M - m0);

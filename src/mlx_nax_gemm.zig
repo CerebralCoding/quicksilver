@@ -654,9 +654,26 @@ fn dispatchFusedCore(
 
     const tn = ceilDiv(N, bn);
     const tm = ceilDiv(M, bm);
+    const ultra_mn_swz: u32 = blk_swz: {
+        const S = struct {
+            var cached: std.atomic.Value(i8) = .init(-1);
+        };
+        var v = S.cached.load(.acquire);
+        if (v < 0) {
+            v = 0;
+            if (std.c.getenv("QUICKSILVER_GEMM_SWIZZLE_ULTRA_MN")) |p| {
+                const sp = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+                if (std.fmt.parseInt(u32, sp, 10)) |parsed| {
+                    v = @intCast(@min(parsed, 3));
+                } else |_| {}
+            }
+            S.cached.store(v, .release);
+        }
+        break :blk_swz @intCast(v);
+    };
     const swizzle_log: u32 = if (tm <= 1) 0 else switch (dev_class) {
         .max_or_pro => 2,
-        .ultra => if (M > N) 0 else 2,
+        .ultra => if (M > N) ultra_mn_swz else 2,
         .base => if (tm <= 3) 0 else 1,
     };
 
