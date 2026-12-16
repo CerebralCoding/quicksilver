@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Q4. Default mode uses only synthetic local sources. Never executes package builds.
+# Q4. Default mode exercises synthetic + deterministic local Git mirror fixtures,
+# checks docs/evidence/qpk-adapters.json for drift, and never executes package builds.
+# Regenerate evidence: bash scripts/test-adapters.sh --write-evidence
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 export LC_ALL=C
 external=false
+write_evidence=false
+evidence_path="$root/docs/evidence/qpk-adapters.json"
 mlx_sha=f988e354617dee7682d27f78a4eb4d4155428f89
 case ${1:-} in
   --checkout)
@@ -22,6 +26,16 @@ case ${1:-} in
     export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
     [[ $(git -C "$checkout" rev-parse --verify "$commit^{commit}") = "$commit" ]]
     set -- "$2" ;;
+  --write-evidence)
+    if [[ $# -gt 2 ]]; then
+      echo "usage: $0 --write-evidence [EVIDENCE_JSON_PATH]" >&2
+      exit 2
+    fi
+    write_evidence=true
+    if [[ $# == 2 ]]; then
+      evidence_path=$2
+    fi
+    set -- metal ;;
   --pin)
     if [[ $# == 1 ]]; then set -- --pin "$mlx_sha"; fi
     if [[ $# != 2 || ! $2 =~ ^[0-9a-f]{40}$ ]]; then
@@ -163,6 +177,182 @@ for endpoint in ${1:-metal}; do
   exercise "$endpoint" two
   diff -r "$tmp/$endpoint one/first" "$tmp/$endpoint two/first"
 done
+
+if ! "$external"; then
+  # Exercise the --checkout archive path against a deterministic local Git mirror
+  # and validate (or regenerate) docs/evidence/qpk-adapters.json.
+  mirror="$tmp/mirror"
+  mkdir -p "$mirror/src/mlx" "$mirror/src/kernels/mlp" "$mirror/docs"
+  printf 'MIT License\nCopyright (c) 2026 Mirror Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > "$mirror/LICENSE"
+  printf 'pub const mirror_primitive = true;\n' > "$mirror/src/mlx/primitive.zig"
+  printf '// Deterministic Metal fixture kernel\nkernel void noop() {}\n' > "$mirror/src/kernels/mlp/swiglu.metal"
+  printf '# Unselected upstream note\n' > "$mirror/docs/README.md"
+  printf '# unrelated developer target\n' > "$mirror/Makefile"
+  chmod 0644 "$mirror/LICENSE" "$mirror/Makefile" "$mirror/docs/README.md" "$mirror/src/mlx/primitive.zig" "$mirror/src/kernels/mlp/swiglu.metal"
+  (
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    export GIT_AUTHOR_NAME="Quickpack Fixture" GIT_AUTHOR_EMAIL="fixture@example.invalid" GIT_AUTHOR_DATE="2026-01-01T00:00:00Z"
+    export GIT_COMMITTER_NAME="Quickpack Fixture" GIT_COMMITTER_EMAIL="fixture@example.invalid" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z"
+    git -C "$mirror" init -q -b main
+    git -C "$mirror" add LICENSE Makefile docs/README.md src/mlx/primitive.zig src/kernels/mlp/swiglu.metal
+    git -C "$mirror" -c commit.gpgsign=false -c core.autocrlf=false commit -q -m "fixture: deterministic metal primitives mirror"
+  )
+  mirror_commit=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$mirror" rev-parse HEAD)
+  (
+    export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+    external=true
+    checkout=$mirror
+    commit=$mirror_commit
+    exercise metal mirror-one
+    exercise metal mirror-two
+  )
+  diff -r "$tmp/metal mirror-one/first" "$tmp/metal mirror-two/first"
+  test ! -e "$tmp/metal mirror-one/.quickpack/libs/mlx_serve_primitives/docs"
+
+  python3 - "$tmp/metal one/first" "$tmp/metal mirror-one/first" "$tmp/metal mirror-one/revision.txt" "$mlx_sha" "$evidence_path" "$write_evidence" <<'PYTHON'
+import copy, difflib, hashlib, json, sys
+from pathlib import Path
+
+syn_dir, mir_dir, rev_path, mlx_sha, evidence_file, write_mode = sys.argv[1:7]
+
+def sha256_file(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def unquote_yaml(raw):
+    raw = raw.strip()
+    if raw.startswith('"'):
+        return json.loads(raw)
+    if raw.startswith("'") and raw.endswith("'") and len(raw) >= 2:
+        return raw[1:-1].replace("''", "'")
+    return raw
+
+def parse_lock_package(lock_text, pkg_name):
+    in_packages = False
+    in_pkg = False
+    in_patches = False
+    pkg = {}
+    patches = []
+    for line in lock_text.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if not line.startswith(' '):
+            in_packages = line.strip() == 'packages:'
+            in_pkg = False
+            in_patches = False
+            continue
+        if not in_packages:
+            continue
+        if line.startswith('  ') and not line.startswith('    '):
+            stripped = line.strip()
+            key = unquote_yaml(stripped[:-1] if stripped.endswith(':') else stripped)
+            in_pkg = key == pkg_name
+            in_patches = False
+            continue
+        if not in_pkg:
+            continue
+        if line.startswith('    ') and not line.startswith('      '):
+            in_patches = False
+            k, _, v = line.strip().partition(':')
+            if k == 'patches':
+                in_patches = True
+            else:
+                pkg[k] = unquote_yaml(v)
+        elif in_patches and line.startswith('      - '):
+            k, _, v = line[8:].partition(':')
+            patches.append({k.strip(): unquote_yaml(v)})
+        elif in_patches and line.startswith('        '):
+            k, _, v = line.strip().partition(':')
+            patches[-1][k.strip()] = unquote_yaml(v)
+    if not pkg:
+        raise SystemExit(f'package {pkg_name!r} not found in quickpack.lock')
+    return {
+        'adapter': pkg.get('adapter'),
+        'install_path': pkg.get('install_path'),
+        'license': pkg.get('license'),
+        'patches': patches,
+        'prepared_sha256': pkg.get('prepared_sha256'),
+        'sha256': pkg.get('sha256'),
+        'source_sha256': pkg.get('source_sha256'),
+    }
+
+def collect_fixture(snap_dir, mirror_commit=None):
+    inv_path = snap_dir / 'inventory.txt'
+    inv_lines = [l for l in inv_path.read_text(encoding='utf-8').splitlines() if l.strip()]
+    entry = {
+        'adapter_overlay': 'recipes/adapters/mlx-serve-primitives.yaml',
+        'endpoint': 'metal',
+        'inventory_entries': len(inv_lines),
+        'inventory_sha256': sha256_file(inv_path),
+        'lock': parse_lock_package((snap_dir / 'quickpack.lock').read_text(encoding='utf-8'), 'mlx_serve_primitives'),
+        'notices_sha256': sha256_file(snap_dir / 'THIRD_PARTY_NOTICES.md'),
+        'package': 'mlx_serve_primitives',
+        'preview_sha256': sha256_file(snap_dir / 'preview.yaml'),
+    }
+    if mirror_commit is not None:
+        entry['mirror_commit'] = mirror_commit
+    return entry
+
+mirror_rev = Path(rev_path).read_text(encoding='utf-8').strip()
+actual = {
+    'schema_version': 1,
+    'regeneration_command': 'bash scripts/test-adapters.sh --write-evidence',
+    'manual_gpu_command': 'RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 bash scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"',
+    'pinned_upstream': {
+        'adapter': 'recipes/adapters/mlx-serve-primitives.yaml',
+        'commit': mlx_sha,
+        'repository': 'ddalcu/mlx-serve',
+        'selection': ['src/mlx', 'src/kernels'],
+    },
+    'fixtures': {
+        'mirrored_checkout_metal': collect_fixture(Path(mir_dir), mirror_commit=mirror_rev),
+        'synthetic_metal': collect_fixture(Path(syn_dir)),
+    },
+}
+
+rendered = json.dumps(actual, indent=2, sort_keys=True) + '\n'
+evidence_path = Path(evidence_file)
+if write_mode == 'true':
+    evidence_path.parent.mkdir(parents=True, exist_ok=True)
+    evidence_path.write_text(rendered, encoding='utf-8')
+    print(f'Wrote Q4 adapter evidence to {evidence_path}')
+    sys.exit(0)
+
+if not evidence_path.is_file():
+    raise SystemExit(
+        f'Missing Q4 adapter evidence file: {evidence_path}\n'
+        'Regenerate with: bash scripts/test-adapters.sh --write-evidence'
+    )
+
+def assert_matches(expected_obj, actual_obj, label):
+    if expected_obj == actual_obj:
+        return
+    exp_text = json.dumps(expected_obj, indent=2, sort_keys=True).splitlines(keepends=True)
+    act_text = json.dumps(actual_obj, indent=2, sort_keys=True).splitlines(keepends=True)
+    diff = ''.join(difflib.unified_diff(exp_text, act_text, fromfile=label, tofile='actual'))
+    raise SystemExit(
+        f'Q4 adapter evidence drift detected against {label}:\n{diff}\n'
+        'If this change is intentional, regenerate with: bash scripts/test-adapters.sh --write-evidence'
+    )
+
+expected = json.loads(evidence_path.read_text(encoding='utf-8'))
+assert_matches(expected, actual, str(evidence_path))
+
+# Negative self-check: confirm drift in inventory, notices, or lock patches fails validation.
+for mut_name, mutator in [
+    ('inventory_sha256', lambda d: d['fixtures']['mirrored_checkout_metal'].__setitem__('inventory_sha256', '0' * 64)),
+    ('notices_sha256', lambda d: d['fixtures']['synthetic_metal'].__setitem__('notices_sha256', '0' * 64)),
+    ('patch_sha256', lambda d: d['fixtures']['synthetic_metal']['lock']['patches'][0].__setitem__('sha256', '0' * 64)),
+]:
+    drifted = copy.deepcopy(expected)
+    mutator(drifted)
+    try:
+        assert_matches(drifted, actual, f'drifted-{mut_name}')
+    except SystemExit:
+        pass
+    else:
+        raise SystemExit(f'Drift check unexpectedly accepted mutated {mut_name}')
+PYTHON
+fi
 
 
 # Only execute the reviewed, installed primitive when explicitly requested.
