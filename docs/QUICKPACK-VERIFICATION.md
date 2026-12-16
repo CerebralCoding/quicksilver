@@ -12,12 +12,16 @@ lake env lean QuicksilverProofs/Quickpack.lean
 python3 qpk-mutations.py "$(command -v lake)"
 ```
 
-At the integration gate run `bash check.sh --lean-only` from the same directory. This imports the module, requires six named theorems in Audit.lean, checks transitive axioms and runs the mutations. The default extraction pipeline also uses verify.sh. Expect a clean baseline and eight targeted rejections. A missing mutation site, unexpected success, or first error outside the intended theorem fails the gate.
+At the integration gate run `bash check.sh --lean-only` from the same directory. This imports the module, requires fourteen named theorems in Audit.lean, checks transitive axioms and runs the mutations. The default extraction pipeline also uses verify.sh. Expect a clean baseline and sixteen targeted rejections. A missing mutation site, unexpected success, or first error outside the intended theorem fails the gate.
 
 ## What the proofs cover
 
 | Contract | Property | Runtime validation still required |
 |---|---|---|
+| Q1 range_sound, release_exists, highest_compatible | A nonempty compatible subset yields the highest matching release from a descending list using half-open bounds. | The parser, prerelease rules, tag ordering and Git selection use executable fixtures. |
+| Q1 sharing_exact | A shared slot requires equal pins and equal versions. | Exercise versioned diamonds, distinct sources and flat paths. |
+| Q2 override_last, override_miss, exact_source | Later matching choices replace earlier ones, misses preserve the choice, and an exact tag matches both the source and tag. | Validate actual kernel files and lock commits with two local Git repositories. |
+| Q3 rejected_keeps_roots | Any failed check preserves the old roots. | Verify failed fetch, failed patch, missing tag and denied build leave live bytes unchanged. |
 | Q1 offline_exact | Acceptance requires exact schema, target and graph equality and every pinned input in cache. | Compare canonical lock bytes, reject malformed locks, isolate networking and remove a transitive object. |
 | Q3 patch_revokes | Changing the ordered patch list invalidates an old script approval. | Change a patch or adapter after approval and verify no script executes. |
 | Q3 interrupted | Incomplete or non-durable publication preserves all roots. | Interrupt each staging step and inject disk exhaustion. |

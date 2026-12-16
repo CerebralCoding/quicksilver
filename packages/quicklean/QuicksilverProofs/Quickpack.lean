@@ -114,4 +114,109 @@ theorem protected_survive (r : Roots) (pins leases objects : List Nat) (id : Nat
       (id = r.active ∨ id = r.backup ∨ id ∈ pins ∨ id ∈ leases) := by
   simp [sweep]
 
+
+-- Exact-tag requests and bounded ranges are distinct. The numeric IDs stand
+-- for normalized repositories, tags and ordered releases. Parsing and Git
+-- lookups belong to the executable fixture.
+structure Choice where
+  repo : Nat
+  tag : Nat
+
+structure Override where
+  applies : Bool
+  choice : Choice
+
+def applyOverride (current : Choice) (change : Override) : Choice :=
+  if change.applies then change.choice else current
+
+theorem override_last (base : Choice) (earlier : List Override) (change : Override)
+    (hit : change.applies = true) :
+    (earlier ++ [change]).foldl applyOverride base = change.choice := by
+  simp [List.foldl_append, applyOverride, hit]
+
+theorem override_miss (base : Choice) (earlier : List Override) (change : Override)
+    (miss : change.applies = false) :
+    (earlier ++ [change]).foldl applyOverride base = earlier.foldl applyOverride base := by
+  simp [List.foldl_append, applyOverride, miss]
+
+def accepts (wanted candidate : Choice) : Bool :=
+  decide (candidate.repo = wanted.repo ∧ candidate.tag = wanted.tag)
+
+theorem exact_source (wanted candidate : Choice) :
+    accepts wanted candidate = true ↔ candidate.repo = wanted.repo ∧ candidate.tag = wanted.tag := by
+  simp [accepts]
+
+structure Bounds where
+  lower : Nat
+  upper : Nat
+
+def fits (wanted : Bounds) (version : Nat) : Bool :=
+  decide (wanted.lower ≤ version ∧ version < wanted.upper)
+
+theorem range_sound (wanted : Bounds) (version : Nat) :
+    fits wanted version = true ↔ wanted.lower ≤ version ∧ version < wanted.upper := by
+  simp [fits]
+
+-- Find the first compatible release in descending order. Every skipped
+-- candidate fails at least one bound.
+def selectRelease (wanted : Bounds) : List Nat → Option Nat
+  | [] => none
+  | v :: vs => if fits wanted v then some v else selectRelease wanted vs
+
+theorem release_exists (wanted : Bounds) (vs : List Nat) (candidate : Nat)
+    (mem : candidate ∈ vs) (ok : fits wanted candidate = true) :
+    ∃ v, selectRelease wanted vs = some v := by
+  induction vs with
+  | nil => simp at mem
+  | cons v vs ih =>
+    by_cases hit : fits wanted v = true
+    · exact ⟨v, by simp [selectRelease, hit]⟩
+    · rcases List.mem_cons.mp mem with eq | tail
+      · exact False.elim (hit (eq ▸ ok))
+      · obtain ⟨chosen, picked⟩ := ih tail
+        exact ⟨chosen, by simp [selectRelease, hit, picked]⟩
+
+theorem highest_compatible (wanted : Bounds) (vs : List Nat) (chosen : Nat)
+    (ordered : vs.Pairwise (· ≥ ·)) (picked : selectRelease wanted vs = some chosen) :
+    fits wanted chosen = true ∧ chosen ∈ vs ∧
+      ∀ v ∈ vs, fits wanted v = true → chosen ≥ v := by
+  induction vs with
+  | nil => simp [selectRelease] at picked
+  | cons v vs ih =>
+    obtain ⟨larger, sorted⟩ := List.pairwise_cons.mp ordered
+    by_cases ok : fits wanted v = true
+    · simp [selectRelease, ok] at picked
+      subst chosen
+      refine ⟨ok, List.mem_cons_self, ?_⟩
+      intro x mem _
+      rcases List.mem_cons.mp mem with rfl | inside
+      · exact Nat.le_refl _
+      · exact larger x inside
+    · simp [selectRelease, ok] at picked
+      obtain ⟨good, mem, high⟩ := ih sorted picked
+      refine ⟨good, List.mem_cons_of_mem _ mem, ?_⟩
+      intro x inside acceptable
+      rcases List.mem_cons.mp inside with rfl | rest
+      · exact False.elim (ok acceptable)
+      · exact high x rest acceptable
+
+structure Slot where
+  pin : Pin
+  version : Nat
+
+def share (left right : Slot) : Bool :=
+  decide (left.pin = right.pin ∧ left.version = right.version)
+
+theorem sharing_exact (left right : Slot) :
+    share left right = true ↔ left.pin = right.pin ∧ left.version = right.version := by
+  simp [share]
+
+theorem rejected_keeps_roots (r : Roots) (a : Attempt) (bad : Check)
+    (member : bad ∈ a.checks) (reject : allowed bad = false) : publish r a = r := by
+  unfold publish
+  apply if_neg
+  intro ok
+  have allOK := List.all_eq_true.mp ok.2.2.2 bad member
+  simp [reject] at allOK
+
 end QuicksilverProofs.Quickpack

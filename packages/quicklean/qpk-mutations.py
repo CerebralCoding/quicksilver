@@ -7,6 +7,15 @@ import sys
 
 source = (Path(__file__).parent / "QuicksilverProofs/Quickpack.lean").read_text()
 cases = [
+    ("release_exists", "if fits wanted v then some v", "if false then some v"),
+    ("override_last", "if change.applies then change.choice else current", "current"),
+    ("exact_source", "candidate.repo = wanted.repo", "True"),
+    ("exact_source", "candidate.tag = wanted.tag", "True"),
+    ("range_sound", "wanted.lower ≤ version", "True"),
+    ("range_sound", "version < wanted.upper", "True"),
+    ("sharing_exact", "left.pin = right.pin", "True"),
+    ("sharing_exact", "left.version = right.version", "True"),
+
     ("offline_exact", "decide (disk = some wanted)", "true"),
     ("offline_exact", "decide (entry.1 ∈ cache)", "true"),
     ("patch_revokes", "decide (c.approval = some c.pin)", "true"),
