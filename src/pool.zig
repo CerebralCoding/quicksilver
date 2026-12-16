@@ -387,7 +387,12 @@ pub const SlabPool = struct {
         }
 
         const alloc_size = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
-        const buf = try buffer.Buffer.alloc(self.dev, alloc_size);
+        // MLX array_data exposes a stable pointer after synchronization.
+        // Keep ordinary discrete buffers device-local outside the slab pool.
+        const buf = if (self.dev.info.backend == .cuda)
+            try buffer.Buffer.allocDomain(self.dev, alloc_size, .unified_shared)
+        else
+            try buffer.Buffer.alloc(self.dev, alloc_size);
         if (self.shouldRegisterResidency(buf.len)) {
             // Mark residency dirty only — ActiveStream.flushAsyncLocked commits the
             // MTLResidencySet once per command buffer instead of issuing an IOGPU ioctl per alloc!
