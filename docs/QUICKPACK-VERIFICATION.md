@@ -12,7 +12,7 @@ lake env lean QuicksilverProofs/Quickpack.lean
 python3 qpk-mutations.py "$(command -v lake)"
 ```
 
-At the integration gate run `bash check.sh --lean-only` from the same directory. This imports the module, requires twenty-one named theorems in Audit.lean, checks transitive axioms and runs the mutations. The default extraction pipeline also uses verify.sh. Expect a clean baseline and twenty-two targeted rejections. A missing mutation site, unexpected success, or first error outside the intended theorem fails the gate.
+At the integration gate run `bash check.sh --lean-only` from the same directory. This imports the module, requires twenty-three named theorems in Audit.lean, checks transitive axioms and runs the mutations. The default extraction pipeline also uses verify.sh. Expect a clean baseline and twenty-four targeted rejections. A missing mutation site, unexpected success, or first error outside the intended theorem fails the gate.
 
 ## What the proofs cover
 
@@ -23,6 +23,7 @@ At the integration gate run `bash check.sh --lean-only` from the same directory.
 | Q2 unknown_rejected, first_wins, winner_sound | Unknown required observations disqualify a candidate. The earlier of equal scores wins the comparison. Every selected profile satisfies each required predicate. | Test how probes populate predicates and how the implementation computes specificity scores. |
 | Q1 range_sound, release_exists, highest_compatible | A nonempty compatible subset yields the highest matching release from a descending list using half-open bounds. | The parser, prerelease rules, tag ordering and Git selection use executable fixtures. |
 | Q1 sharing_exact | A shared slot requires equal pins and equal versions. | Exercise versioned diamonds, distinct sources and flat paths. |
+| Q1 untouched_pin, shared_pin | A named update preserves pins outside its selected closure and pins still reachable from another root. | The model takes both reachability sets as inputs. The Git fixture in scripts/test-qpk-selection.sh publishes new tags for a shared slot and an unrelated major and checks the installed files after each update. |
 | Q2 override_last, override_miss, exact_source | Later matching choices replace earlier ones, misses preserve the choice, and an exact tag matches both the source and tag. | Validate actual kernel files and lock commits with two local Git repositories. |
 | Q3 rejected_keeps_roots | Any failed check preserves the old roots. | Verify failed fetch, failed patch, missing tag and denied build leave live bytes unchanged. |
 | Q1 offline_exact | Acceptance requires exact schema, target and graph equality and every pinned input in cache. | Compare canonical lock bytes, reject malformed locks, isolate networking and remove a transitive object. |

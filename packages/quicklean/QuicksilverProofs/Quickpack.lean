@@ -308,4 +308,20 @@ theorem winner_sound (candidates : List Candidate) (chosen : Candidate)
           exact ⟨List.mem_cons_of_mem _ (ih other h).1, (ih other h).2⟩
     · exact ⟨List.mem_cons_of_mem _ (ih chosen picked).1, (ih chosen picked).2⟩
 
+-- The graph traversal supplies slot IDs reachable from selected roots and
+-- from the other roots. A shared slot remains owned by the latter.
+def updateSlot (selectedClosure retainedClosure : List Nat)
+    (old proposed : Nat → Option Pin) (slot : Nat) : Option Pin :=
+  if slot ∈ selectedClosure ∧ slot ∉ retainedClosure then proposed slot else old slot
+
+theorem untouched_pin (selected retained : List Nat) (old proposed : Nat → Option Pin)
+    (slot : Nat) (outside : slot ∉ selected) :
+    updateSlot selected retained old proposed slot = old slot := by
+  simp [updateSlot, outside]
+
+theorem shared_pin (selected retained : List Nat) (old proposed : Nat → Option Pin)
+    (slot : Nat) (protectedSlot : slot ∈ retained) :
+    updateSlot selected retained old proposed slot = old slot := by
+  simp [updateSlot, protectedSlot]
+
 end QuicksilverProofs.Quickpack

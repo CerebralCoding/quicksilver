@@ -109,3 +109,25 @@ test "$("$qpk" path selected --from a)" = "$("$qpk" path selected --from b)"
 test "$("$qpk" path selected --from a)" != "$("$qpk" path selected --from c)"
 test "$(find .quickpack/libs -name 'selected*' -type d | wc -l)" -eq 2
 "$qpk" verify
+
+# Updating one parent cannot advance a shared slot or an unrelated major,
+# even when both have a newly published compatible release.
+shared=$("$qpk" path selected --from b)
+unrelated=$("$qpk" path selected --from c)
+cp "$shared/src/core/file.zig" shared.before
+cp "$unrelated/src/core/file.zig" unrelated.before
+echo new-release >> ../upstream/src/core/file.zig
+git -C ../upstream -c user.email=test@example.invalid -c user.name=fixture commit -qam new-release
+git -C ../upstream tag v1.3.0
+git -C ../upstream tag v2.1.0
+"$qpk" update a
+test "$shared" = "$("$qpk" path selected --from a)"
+test "$shared" = "$("$qpk" path selected --from b)"
+test "$unrelated" = "$("$qpk" path selected --from c)"
+cmp shared.before "$shared/src/core/file.zig"
+cmp unrelated.before "$unrelated/src/core/file.zig"
+"$qpk" install --offline
+"$qpk" update c
+cmp ../upstream/src/core/file.zig "$("$qpk" path selected --from c)/src/core/file.zig"
+cmp shared.before "$shared/src/core/file.zig"
+"$qpk" verify

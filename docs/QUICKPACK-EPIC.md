@@ -12,7 +12,7 @@ The integrated PR stack passed 39 Quickpack unit tests and 11 source tests on ei
 
 The [native qualification run](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) passed all three hosts and matched each downloaded archive to its receipt. The [support matrix](QUICKPACK-SUPPORT.md) records the rehearsal identifiers. The release signing key and public tag are separate publication steps.
 
-The [Lean models](QUICKPACK-VERIFICATION.md) passed 21 Quickpack theorem checks and 22 mutation tests. Native filesystem, Git and subprocess behavior remains covered separately. The [external adapter guide](QUICKPACK-ADAPTERS.md) distinguishes installation evidence from GPU execution.
+The [Lean models](QUICKPACK-VERIFICATION.md) passed 23 Quickpack theorem checks and 24 mutation tests. Native filesystem, Git and subprocess behavior remains covered separately. The [external adapter guide](QUICKPACK-ADAPTERS.md) distinguishes installation evidence from GPU execution.
 
 ## [Q1](https://github.com/quicksilver-ai/quicksilver/issues/40) · Define reproducibility
 

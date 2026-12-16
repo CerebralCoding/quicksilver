@@ -32,6 +32,8 @@ run_cmd do
                `QuicksilverProofs.BarrierSoundness.pair_write_rejected,
                `QuicksilverProofs.BarrierSoundness.unmodeled_in_ext_alias_rejected_sound,
                `QuicksilverProofs.Quickpack.canonical_twice,
+               `QuicksilverProofs.Quickpack.untouched_pin,
+               `QuicksilverProofs.Quickpack.shared_pin,
                `QuicksilverProofs.Quickpack.frozen_preserves,
                `QuicksilverProofs.Quickpack.offline_plan,
                `QuicksilverProofs.Quickpack.frozen_invalid,

@@ -7,6 +7,8 @@ import sys
 
 source = (Path(__file__).parent / "QuicksilverProofs/Quickpack.lean").read_text()
 cases = [
+    ("untouched_pin", "slot ∈ selectedClosure", "True"),
+    ("shared_pin", "slot ∉ retainedClosure", "True"),
     ("unknown_rejected", "observation == some true", "observation != some false"),
     ("first_wins", "candidate.score ≥ other.score", "candidate.score > other.score"),
     ("winner_sound", "if eligible candidate then", "if true then"),
