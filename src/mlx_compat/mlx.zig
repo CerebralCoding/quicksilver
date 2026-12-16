@@ -5281,6 +5281,14 @@ pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_
         const total = src.tensor.elemCount();
         if (prod == 0 or (total % prod) != 0) return -1;
         dims[ii] = std.math.cast(i32, total / prod) orelse return -1;
+    } else if (prod != src.tensor.elemCount()) {
+        return -1;
+    }
+
+    if (src.tensor.tryReshapeView(dims[0..shape_num])) |reshaped| {
+        const view = makeViewBox(src, reshaped) catch return -1;
+        assignResult(res, view);
+        return 0;
     }
 
     const base_box = ensureContiguousBox(src) catch return -1;

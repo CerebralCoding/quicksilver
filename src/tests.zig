@@ -514,3 +514,81 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     try std.testing.expect(reg.isDynamicallyLoaded(.rdna4_hsa));
     try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, qs.backend.getVTable(.rdna4_hsa).kind);
 }
+
+test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
+    // 1. Full-Attn q_proj slice [1, 17724, 8192] from joined_qkvi [1, 17724, 9856] -> [1, 17724, 16, 512]
+    const dummy_inline: u32 = 0x12345678;
+    const q_proj: qs.Tensor = .{
+        .byte_offset = 1024,
+        .inline_ptr = &dummy_inline,
+        .patch_id = 7,
+        .patch_rel_offset = 256,
+        .dtype = .bfloat16,
+        .ndim = 3,
+        .shape = .{ 1, 17724, 8192, 0, 0, 0, 0, 0 },
+        .strides = .{ 17724 * 9856, 9856, 1, 0, 0, 0, 0, 0 },
+    };
+    const qg = q_proj.tryReshapeView(&.{ 1, 17724, 16, 512 }) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqual(@as(u8, 4), qg.ndim);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 17724, 16, 512 }, qg.shapeSlice());
+    try std.testing.expectEqualSlices(i64, &.{ 17724 * 9856, 9856, 512, 1 }, qg.stridesSlice());
+    try std.testing.expectEqual(@as(usize, 1024), qg.byte_offset);
+    try std.testing.expectEqual(@as(?*const anyopaque, &dummy_inline), qg.inline_ptr);
+    try std.testing.expectEqual(@as(?u16, 7), qg.patch_id);
+    try std.testing.expectEqual(@as(usize, 256), qg.patch_rel_offset);
+
+    // 2. Non-contiguous outer + inner split with inserted/removed unit axes
+    const gdn_z: qs.Tensor = .{
+        .dtype = .bfloat16,
+        .ndim = 3,
+        .shape = .{ 1, 128, 4096, 0, 0, 0, 0, 0 },
+        .strides = .{ 128 * 12352, 12352, 1, 0, 0, 0, 0, 0 },
+    };
+    const z4 = gdn_z.tryReshapeView(&.{ 128, 1, 32, 128, 1 }) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqual(@as(u8, 5), z4.ndim);
+    try std.testing.expectEqualSlices(i32, &.{ 128, 1, 32, 128, 1 }, z4.shapeSlice());
+    try std.testing.expectEqual(@as(i64, 12352), z4.strides[0]);
+    try std.testing.expectEqual(@as(i64, 128), z4.strides[2]);
+    try std.testing.expectEqual(@as(i64, 1), z4.strides[3]);
+
+    // 3. Merging across a non-contiguous stride boundary MUST return null (forces copy)
+    try std.testing.expect(gdn_z.tryReshapeView(&.{ 128 * 32, 128 }) == null);
+
+    // 4. Broadcasted stride=0 dim split is valid; cross-boundary merge with non-zero stride is rejected
+    const bcast: qs.Tensor = .{
+        .dtype = .float32,
+        .ndim = 2,
+        .shape = .{ 4, 8, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ 0, 1, 0, 0, 0, 0, 0, 0 },
+    };
+    const b_split = bcast.tryReshapeView(&.{ 2, 2, 8 }) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqualSlices(i64, &.{ 0, 0, 1 }, b_split.stridesSlice());
+    try std.testing.expect(bcast.tryReshapeView(&.{ 8, 4 }) == null);
+
+    // 5. Negative stride split is exact
+    const neg_t: qs.Tensor = .{
+        .dtype = .float32,
+        .ndim = 1,
+        .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ -1, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const neg2 = neg_t.tryReshapeView(&.{ 2, 2 }) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqualSlices(i64, &.{ -2, -1 }, neg2.stridesSlice());
+
+    // 6. 0-D scalar <-> [1] round-trip, row-contiguous, and non-contiguous zero-element tensor
+    const scalar = try qs.Tensor.initContiguous(null, 64, null, &.{}, .float32);
+    const s1 = scalar.tryReshapeView(&.{1}) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqualSlices(i32, &.{1}, s1.shapeSlice());
+    const s0 = s1.tryReshapeView(&.{}) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqual(@as(u8, 0), s0.ndim);
+    try std.testing.expectEqual(@as(usize, 64), s0.byte_offset);
+
+    const empty_strided: qs.Tensor = .{
+        .dtype = .bfloat16,
+        .ndim = 2,
+        .shape = .{ 0, 4, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ 16, 1, 0, 0, 0, 0, 0, 0 },
+    };
+    const e2 = empty_strided.tryReshapeView(&.{ 0, 2, 2 }) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqualSlices(i32, &.{ 0, 2, 2 }, e2.shapeSlice());
+}

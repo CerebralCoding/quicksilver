@@ -2504,3 +2504,55 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary & L2 swizzle 0-ULP invari
     // 2) Boundary check: row 0 x col 0 = 512 * (127 * 15) = 975,360 (exact, zero INT32 saturation/truncation).
     try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y_swz0.hostSlice(u16).?[0]);
 }
+
+test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 0-ULP exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // Base tensor [1, 8, 24] bf16 (simulates joined_qkvi); slice [1, 8, 16] has stride [192, 24, 1].
+    var host_base: [1 * 8 * 24]u16 = undefined;
+    for (0..host_base.len) |i| host_base[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i % 97)) * 0.25 - 12.0);
+    const base_arr = m.mlx_array_new_data(&host_base, &[_]c_int{ 1, 8, 24 }, 3, .bfloat16);
+    defer _ = m.mlx_array_free(base_arr);
+
+    const st3 = [_]c_int{ 1, 1, 1 };
+    var sl = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sl);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl, base_arr, &[_]c_int{ 0, 0, 4 }, 3, &[_]c_int{ 1, 8, 20 }, 3, &st3, 3, s));
+
+    // 1) Zero-copy strided reshape [1, 8, 16] -> [1, 8, 4, 4]: must remain a non-contiguous view!
+    var view4 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view4);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&view4, sl, &[_]c_int{ 1, 8, 4, 4 }, 4, s));
+    var is_rc = true;
+    try std.testing.expectEqual(@as(c_int, 0), m._mlx_array_is_row_contiguous(&is_rc, view4));
+    try std.testing.expect(!is_rc);
+
+    // Materialize view4 via mlx_copy and compare bit-for-bit against host reference.
+    var view4_c = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view4_c);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&view4_c, view4, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(view4_c));
+    const got4 = m.mlx_array_data_bfloat16(view4_c).?;
+    for (0..8) |t| {
+        for (0..16) |c| {
+            try std.testing.expectEqual(host_base[t * 24 + 4 + c], got4[t * 16 + c]);
+        }
+    }
+
+    // 2) Cross-boundary reshape [1, 8, 16] -> [32, 4]: must fall back to contiguous copy & match bit-for-bit!
+    var cross2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cross2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&cross2, sl, &[_]c_int{ 32, 4 }, 2, s));
+    var cross_rc = false;
+    try std.testing.expectEqual(@as(c_int, 0), m._mlx_array_is_row_contiguous(&cross_rc, cross2));
+    try std.testing.expect(cross_rc);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cross2));
+    const got2 = m.mlx_array_data_bfloat16(cross2).?;
+    for (0..8) |t| {
+        for (0..16) |c| {
+            try std.testing.expectEqual(host_base[t * 24 + 4 + c], got2[t * 16 + c]);
+        }
+    }
+}

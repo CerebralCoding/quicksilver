@@ -103,6 +103,16 @@ fn resolveDefaultMaxPoolBytes() usize {
     return DEFAULT_MAX_POOL_BYTES;
 }
 
+var g_pool_miss_log: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on, 2=off
+
+inline fn poolMissLogEnabled() bool {
+    const v = g_pool_miss_log.load(.monotonic);
+    if (v != 0) return v == 1;
+    const on = if (std.c.getenv("QUICKSILVER_POOL_MISS_LOG")) |p| p[0] == '1' else false;
+    g_pool_miss_log.store(if (on) 1 else 2, .monotonic);
+    return on;
+}
+
 pub const SlabPool = struct {
     allocator: std.mem.Allocator,
     dev: device.Device,
@@ -507,6 +517,13 @@ pub const SlabPool = struct {
 
         const alloc_size = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
         const buf = try buffer.Buffer.alloc(self.dev, alloc_size);
+        if (poolMissLogEnabled() and alloc_size >= (1024 * 1024)) {
+            std.debug.print("[qs-pool-miss] class={d} cap_mb={d:.2} req_mb={d:.2}\n", .{
+                class_opt orelse UNPOOLED_CLASS,
+                @as(f64, @floatFromInt(alloc_size)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(min_bytes)) / (1024.0 * 1024.0),
+            });
+        }
         if (self.shouldRegisterResidency(buf.len)) {
             // Mark residency dirty only — ActiveStream.flushAsyncLocked commits the
             // MTLResidencySet once per command buffer instead of issuing an IOGPU ioctl per alloc!
