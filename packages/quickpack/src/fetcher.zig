@@ -512,8 +512,13 @@ pub fn extractArchiveSubdirInStaging(
 }
 
 fn runCmd(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) FetchError!void {
+    return runWithEnvironment(io, argv, cwd, null);
+}
+
+fn runWithEnvironment(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd, env: ?*const std.process.Environ.Map) FetchError!void {
     var child = std.process.spawn(io, .{
         .argv = argv,
+        .environ_map = env,
         .cwd = cwd,
         .stdin = .ignore,
         .stdout = .inherit,
@@ -1310,44 +1315,25 @@ pub fn installDepWithOptions(
             }
         }
         if (options.run_builds) {
-            const has_ov_env = overlay_ptr != null and overlay_ptr.?.env.count() > 0;
-            const has_rec_env = options.recipe_env != null and options.recipe_env.?.count() > 0;
-            if (has_ov_env or has_rec_env) {
-                var env_argv: std.ArrayListUnmanaged([]const u8) = .empty;
-                defer env_argv.deinit(allocator);
-                var env_pairs: std.ArrayListUnmanaged([]u8) = .empty;
-                defer {
-                    for (env_pairs.items) |p| allocator.free(p);
-                    env_pairs.deinit(allocator);
-                }
-                try env_argv.append(allocator, "/usr/bin/env");
-                if (has_ov_env) {
-                    var env_it = overlay_ptr.?.env.iterator();
-                    while (env_it.next()) |kv| {
-                        const pair = try std.fmt.allocPrint(allocator, "{s}={s}", .{ kv.key_ptr.*, kv.value_ptr.* });
-                        var pair_owned = true;
-                        errdefer if (pair_owned) allocator.free(pair);
-                        try env_pairs.append(allocator, pair);
-                        pair_owned = false;
-                        try env_argv.append(allocator, pair);
-                    }
-                }
-                if (has_rec_env) {
-                    var rec_it = options.recipe_env.?.iterator();
-                    while (rec_it.next()) |kv| {
-                        const pair = try std.fmt.allocPrint(allocator, "{s}={s}", .{ kv.key_ptr.*, kv.value_ptr.* });
-                        var pair_owned = true;
-                        errdefer if (pair_owned) allocator.free(pair);
-                        try env_pairs.append(allocator, pair);
-                        pair_owned = false;
-                        try env_argv.append(allocator, pair);
-                    }
-                }
-                try env_argv.appendSlice(allocator, &.{ "/bin/sh", "-c", bcmd });
-                try runCmd(io, env_argv.items, .{ .path = install_rel });
-            } else {
-                try runCmd(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel });
+            const scratch = try makeUniqueStagingDirIn(allocator, io, staging_parent, "build", dep.name);
+            defer allocator.free(scratch);
+            defer cwd.deleteTree(io, scratch) catch {};
+            const home = try realpathAlloc(allocator, scratch);
+            defer allocator.free(home);
+            var env = std.process.Environ.Map.init(allocator);
+            defer env.deinit();
+            try env.put("PATH", approval.buildPath());
+            if (overlay_ptr) |ov| {
+                var it = ov.env.iterator();
+                while (it.next()) |kv| try env.put(kv.key_ptr.*, kv.value_ptr.*);
             }
+            if (options.recipe_env) |recipe| {
+                var it = recipe.iterator();
+                while (it.next()) |kv| try env.put(kv.key_ptr.*, kv.value_ptr.*);
+            }
+            try env.put("HOME", home);
+            try env.put("TMPDIR", home);
+            try runWithEnvironment(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel }, &env);
         }
     }
 

@@ -7,6 +7,8 @@
 set -euo pipefail
 exec python3 -I - "${1:-./zig-out/bin/qpk}" <<'PY'
 import os
+import json
+import shlex
 from pathlib import Path
 import signal
 import subprocess
@@ -99,14 +101,17 @@ def seed(root, name):
     source.write_text("original\n")
     Path("upstream/LICENSE").write_text(
         "MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
-    Path("quickpack.yaml").write_text("""package:
+    # The approved command names its own barrier. Build HOME is disposable.
+    barrier = shlex.quote(str(project / "home"))
+    command = f"echo ready > {barrier}/ready; read token < {barrier}/gate"
+    Path("quickpack.yaml").write_text(f"""package:
   name: recovery
   version: 0.1.0
 kernels:
   fixture:
     source: path
     path: upstream
-    build: 'echo ready > "$HOME/ready"; read token < "$HOME/gate"'
+    build: {json.dumps(command)}
     patches:
       - replace: data
         path: replacement

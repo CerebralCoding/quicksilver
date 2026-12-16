@@ -87,3 +87,21 @@ sed 's/echo approved/echo unapproved/' sub/quickpack.yaml > other
 mv other sub/quickpack.yaml
 if "$qpk" install --allow-builds; then exit 1; fi
 test "$(cat .quickpack/libs/child/marker)" = approved
+
+# Approved code gets a disposable build home and declared environment only.
+export QPK_PRIVATE_SENTINEL=should_stay_private
+cat >quickpack.yaml <<'YAML'
+package:
+  name: scoped
+libs:
+  isolated:
+    source: path
+    path: nested
+    build: 'test -z "$QPK_PRIVATE_SENTINEL" && test -z "$QUICKPACK_HOME" && test -d "$HOME" && test -w "$TMPDIR" && echo scoped > marker'
+YAML
+"$qpk" approve isolated
+"$qpk" install --allow-builds
+test "$(cat .quickpack/libs/isolated/marker)" = scoped
+cp quickpack.lock scoped.lock
+if PATH="$PATH:$work" "$qpk" install --allow-builds; then exit 1; fi
+cmp scoped.lock quickpack.lock
