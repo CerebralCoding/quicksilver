@@ -313,9 +313,9 @@ pub fn embedTakeTile(
 ) Error!void {
     if (table.ndim != 2 or tile_copies == 0) return Error.InvalidShape;
     if (ids.dtype != .int32 or out.dtype != table.dtype) return Error.InvalidDType;
-    const V: u32 = @intCast(table.shape[0]);
-    const H: u32 = @intCast(table.shape[1]);
-    const M: u32 = @intCast(ids.elemCount());
+    const V: u32 = std.math.cast(u32, table.shape[0]) orelse return Error.InvalidShape;
+    const H: u32 = std.math.cast(u32, table.shape[1]) orelse return Error.InvalidShape;
+    const M: u32 = std.math.cast(u32, ids.elemCount()) orelse return Error.InvalidShape;
     if (V == 0) return Error.InvalidShape;
     if (M == 0 or H == 0) return;
     const expected_out = std.math.mul(usize, @as(usize, M), std.math.mul(usize, @as(usize, tile_copies), @as(usize, H)) catch return Error.InvalidShape) catch return Error.InvalidShape;
