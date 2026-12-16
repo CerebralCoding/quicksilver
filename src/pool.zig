@@ -1217,28 +1217,48 @@ pub const SlabPool = struct {
         }
     }
 
+    /// Evict completed slabs until `live_pooled_bytes <= target_bytes`.
+    /// Two-pass policy: evict completed huge slabs (`>= 64 MiB`, e.g. transient prefill or
+    /// KV-cache growth slabs) in oldest-LRU order FIRST so boot-prewarmed / hot small decode
+    /// slabs (`4 KiB .. 16 MiB`) are never purged while dead huge slabs occupy the pool budget.
     fn evictToLimitLocked(self: *SlabPool, target_bytes: usize, completed: EpochVec) void {
+        const HUGE_EVICT_MIN_BYTES: usize = 64 * 1024 * 1024;
         var batch: [64]buffer.Buffer = undefined;
         var purge_ok: [64]bool = undefined;
         var batch_len: usize = 0;
         var evicted_residency = false;
         while (self.live_pooled_bytes > target_bytes) {
-            var best_class: ?usize = null;
-            var best_idx: usize = 0;
-            var best_lru: u64 = std.math.maxInt(u64);
+            var best_huge_class: ?usize = null;
+            var best_huge_idx: usize = 0;
+            var best_huge_lru: u64 = std.math.maxInt(u64);
+
+            var best_any_class: ?usize = null;
+            var best_any_idx: usize = 0;
+            var best_any_lru: u64 = std.math.maxInt(u64);
 
             for (&self.buckets, 0..) |*bucket, cidx| {
+                const is_huge = CLASS_SIZES[cidx] >= HUGE_EVICT_MIN_BYTES;
                 for (bucket.items, 0..) |ent, idx| {
-                    if (allCompleted(ent.retired_epochs, completed) and ent.lru_seq < best_lru) {
-                        best_lru = ent.lru_seq;
-                        best_class = cidx;
-                        best_idx = idx;
+                    if (!allCompleted(ent.retired_epochs, completed)) continue;
+                    if (is_huge) {
+                        if (ent.lru_seq < best_huge_lru) {
+                            best_huge_lru = ent.lru_seq;
+                            best_huge_class = cidx;
+                            best_huge_idx = idx;
+                        }
+                    } else if (best_huge_class == null) {
+                        if (ent.lru_seq < best_any_lru) {
+                            best_any_lru = ent.lru_seq;
+                            best_any_class = cidx;
+                            best_any_idx = idx;
+                        }
                     }
                 }
             }
 
-            const cidx = best_class orelse break;
-            const ent = self.buckets[cidx].swapRemove(best_idx);
+            const cidx = best_huge_class orelse (best_any_class orelse break);
+            const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
+            const ent = self.buckets[cidx].swapRemove(victim_idx);
             self.live_pooled_bytes -= ent.capacity;
             if (self.shouldRegisterResidency(ent.buf.len)) {
                 metal.evictBufferResident(self.queue.raw, ent.buf.raw);

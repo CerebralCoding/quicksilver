@@ -231,6 +231,7 @@ comptime {
     // Always retain public `qs_mlx_*` C-ABI helpers (`pub export fn` in `quicksilver.mlx`) in `libquicksilver`.
     _ = &mlx.qs_mlx_prewarm_pool;
     _ = &mlx.qs_mlx_commit_residency;
+    _ = &mlx.qs_mlx_set_stream_cb_dispatches;
     if (build_opts.export_mlx_abi) {
         @setEvalBranchQuota(50000);
         for (@import("exports.zig").names) |name| {
@@ -245,5 +246,6 @@ comptime {
             @export(&@field(mlx, implementation), .{ .name = name });
         }
         @export(&mlx.mlx_slice_update_inplace, .{ .name = "mlx_slice_update_inplace" });
+        @export(&mlx.mlx_empty, .{ .name = "mlx_empty" });
     }
 }

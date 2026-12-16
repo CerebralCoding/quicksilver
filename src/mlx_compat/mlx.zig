@@ -284,7 +284,7 @@ const DEFAULT_PREFILL_CB_DISPATCHES: u32 = 4096;
 const HEAVY_OP_ELEM_THRESHOLD: usize = 4 * 1024 * 1024;
 const DEFAULT_ASYNC_EVAL_MIN_DISPATCHES: u32 = 4096;
 const DEFAULT_DIRECT_EARLY_KICK: u32 = 64;
-const BARRIER_TRACK_CAP: usize = 256;
+const BARRIER_TRACK_CAP: usize = 512;
 const INFLIGHT_RING_LEN: usize = 128;
 const INFLIGHT_RING_MASK: usize = INFLIGHT_RING_LEN - 1;
 
@@ -569,6 +569,19 @@ pub fn isConcurrentEncoderEnabled() bool {
     return enabled;
 }
 
+/// Returns true iff input slot `idx` is writable under `write_in_mask`.
+/// Critically, when `write_in_mask == 0` (strictly read-only inputs, e.g. 128-way concat),
+/// slots `idx >= 31` are read-only rather than spuriously treated as writable.
+inline fn isWriteInputSlot(write_in_mask: u32, idx: usize) bool {
+    if (write_in_mask == 0) return false;
+    if (idx >= 31) return write_in_mask == 0xFFFF_FFFF;
+    return ((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0;
+}
+
+/// Dynamic primary-stream CB dispatch override (`0` = use `resolveCbDispatchThreshold()`).
+/// Persisted across lazy `getRuntime()` init so pre-init `setStreamCbDispatches()` calls take effect.
+var g_cb_dispatch_override: std.atomic.Value(u32) = .init(0);
+
 /// Zero-allocation O(1) RAW/WAW/WAR hazard barrier tracker for `MTLDispatchTypeConcurrent` encoders.
 /// Tracks base `mtl_buf` handles read and written since the last `memoryBarrierBuffers()` so
 /// independent dispatches overlap across GPU cores while preserving 0-ULP bit-for-bit determinism.
@@ -632,7 +645,7 @@ pub const ConcurrentBarrierTracker = struct {
             for (inputs, 0..) |ib, idx| {
                 const mb = ib.tensor.mtl_buf orelse continue;
                 const is_managed = (ib.rootBox().storage == .managed_payload);
-                const is_in_write = (idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0);
+                const is_in_write = isWriteInputSlot(write_in_mask, idx);
                 if (is_managed and !is_in_write) {
                     if (self.dirty_has_managed and containsPtr(dirty_slice, mb)) {
                         need_barrier = true;
@@ -675,7 +688,7 @@ pub const ConcurrentBarrierTracker = struct {
         for (inputs, 0..) |ib, idx| {
             const mb = ib.tensor.mtl_buf orelse continue;
             const is_managed = (ib.rootBox().storage == .managed_payload);
-            const is_in_write = (idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0);
+            const is_in_write = isWriteInputSlot(write_in_mask, idx);
             if (is_managed and !is_in_write) {
                 self.read_any_managed = true;
                 continue;
@@ -713,7 +726,7 @@ pub const ConcurrentBarrierTracker = struct {
             for (inputs, 0..) |ib, idx| {
                 const mb = ib.tensor.mtl_buf orelse continue;
                 const is_managed = (ib.rootBox().storage == .managed_payload);
-                const is_in_write = (idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0);
+                const is_in_write = isWriteInputSlot(write_in_mask, idx);
                 if (is_managed and !is_in_write) {
                     self.read_any_managed = true;
                     continue;
@@ -881,9 +894,10 @@ pub const ConcurrentBarrierTracker = struct {
                 const ob = opt_ob orelse continue;
                 const mb = ob.tensor.mtl_buf orelse continue;
                 if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
-                if (!addUnique(&self.dirty_writes, &self.dirty_len, mb) or
-                    !addUnique(&self.recent_reads, &self.reads_len, mb))
-                {
+                // `dirty_writes` alone triggers both RAW (subsequent read) and WAW (subsequent write)
+                // barriers; omit adding `fresh_outs` to `recent_reads` so large batched graphs do not
+                // double-count every output buffer and prematurely overflow `BARRIER_TRACK_CAP`.
+                if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
                     overflow = true;
                     break;
                 }
@@ -983,7 +997,8 @@ const ActiveStream = struct {
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
-        self.max_dispatches_per_cb = resolveCbDispatchThreshold();
+        const cb_ovr = if (stream_id == 0) g_cb_dispatch_override.load(.acquire) else 0;
+        self.max_dispatches_per_cb = if (cb_ovr != 0) cb_ovr else resolveCbDispatchThreshold();
         self.graph_dispatches_per_cb = resolveGraphCbDispatchThreshold();
         self.prefill_dispatches_per_cb = resolvePrefillCbDispatchThreshold();
         self.prefill_early_kick_dispatches = @min(resolvePrefillEarlyKickThreshold(), self.prefill_dispatches_per_cb);
@@ -2467,7 +2482,7 @@ fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, w
             },
             .managed_payload => {
                 sess.capture_saw_managed_read = true;
-                if ((idx >= 31) or (((write_mask >> @as(u5, @intCast(idx))) & 1) != 0)) {
+                if (isWriteInputSlot(write_mask, idx)) {
                     sess.capture_saw_managed_write = true;
                 }
             },
@@ -2522,8 +2537,7 @@ fn collectAndFlushCrossStreamWaits(
     var waits: EpochVec = ZERO_EPOCHS;
     for (inputs, 0..) |ib, idx| {
         const rb = ib.rootBox();
-        const is_in_write = (write_in_mask != 0) and
-            ((idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0)) and
+        const is_in_write = isWriteInputSlot(write_in_mask, idx) and
             rb.storage != .managed_payload;
         inline for (0..MAX_GPU_STREAMS) |k| {
             if (k != target_sid) {
@@ -2650,7 +2664,7 @@ fn encodeCustomOp(
         }
         if (sess.epoch != 0) {
             for (inputs, 0..) |ib, idx| {
-                const is_in_write = (idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0);
+                const is_in_write = isWriteInputSlot(write_in_mask, idx);
                 const rb = ib.rootBox();
                 if (is_in_write and rb.storage != .managed_payload) {
                     ib.markWrittenOn(0, sess.epoch);
@@ -2677,7 +2691,7 @@ fn encodeCustomOp(
     try st.ensureOpenWithWaitsLocked(rt, waits);
     const ep = st.open_epoch;
     for (inputs, 0..) |ib, idx| {
-        const is_in_write = (idx >= 31) or (((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0);
+        const is_in_write = isWriteInputSlot(write_in_mask, idx);
         const rb = ib.rootBox();
         if (is_in_write and rb.storage != .managed_payload) {
             ib.markWrittenOn(sid, ep);
@@ -4415,6 +4429,29 @@ pub fn commitResidency() void {
 /// C-ABI entrypoint to commit pending Metal residency updates on the active runtime queue.
 pub export fn qs_mlx_commit_residency() callconv(.c) void {
     commitResidency();
+}
+
+/// Adjust the primary GPU stream's eager CB dispatch threshold (`max_dispatches_per_cb`) at
+/// runtime (e.g. lifting from `48` to `512` during `B >= 2` eager warmup/drain rounds so
+/// 600-dispatch batched rounds are not fragmented into ~15 tiny command buffers).
+/// Passing `0` restores the startup/env default (`resolveCbDispatchThreshold()`).
+/// Returns the previous threshold.
+pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
+    const clamped: u32 = if (max_dispatches == 0) 0 else std.math.clamp(max_dispatches, 1, 8192);
+    const prev_ovr = g_cb_dispatch_override.swap(clamped, .acq_rel);
+    const next_eff: u32 = if (clamped == 0) resolveCbDispatchThreshold() else clamped;
+    const rt = g_rt orelse return if (prev_ovr != 0) prev_ovr else resolveCbDispatchThreshold();
+    const st = &rt.streams[0];
+    _ = std.c.pthread_mutex_lock(&st.mu);
+    defer _ = std.c.pthread_mutex_unlock(&st.mu);
+    const prev = st.max_dispatches_per_cb;
+    st.max_dispatches_per_cb = next_eff;
+    return prev;
+}
+
+/// C-ABI entrypoint to tune primary GPU stream eager CB dispatch coalescing.
+pub export fn qs_mlx_set_stream_cb_dispatches(max_dispatches: u32) callconv(.c) u32 {
+    return setStreamCbDispatches(max_dispatches);
 }
 
 // ── String & Version API ─────────────────────────────────────────────────────
@@ -6354,10 +6391,11 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             return -1;
         },
     };
-    if (n_in <= 64) {
-        var in_boxes: [64]*ArrayBox = undefined;
-        var owned_casts: [64]?*ArrayBox = @splat(null);
-        var in_tensors: [64]ext.Tensor = undefined;
+    const CONCAT_FAST_MAX: usize = 256;
+    if (n_in <= CONCAT_FAST_MAX) {
+        var in_boxes: [CONCAT_FAST_MAX]*ArrayBox = undefined;
+        var owned_casts: [CONCAT_FAST_MAX]?*ArrayBox = @splat(null);
+        var in_tensors: [CONCAT_FAST_MAX]ext.Tensor = undefined;
         var n_prep: usize = 0;
         defer for (owned_casts[0..n_prep]) |opt_cb| {
             if (opt_cb) |cb| cb.release();
@@ -6391,41 +6429,48 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             return 0;
         }
         // Strided (or 8-byte dtype) batch: encode all disjoint output slices in ONE concurrent wave.
-        // Vectorize 2-byte strided inputs with inner stride==1 & 4-aligned inner width via `qs_copy_into_slice_u16x4`.
+        // Compute `QsCopySliceParams` on the fly inside `RunnerBatch` so stack usage stays compact (~41 KiB).
         const is_u16 = (out_dt.byteSize() == 2);
         const out_inner_contig = (out.tensor.strides[nd - 1] == 1);
-        var batch_params: [64]QsCopySliceParams = undefined;
-        var batch_u16x4: [64]bool = undefined;
-        var ax_off_b: u32 = 0;
-        for (in_tensors[0..n_in], 0..) |it, i| {
+        var ax_off_check: u32 = 0;
+        for (in_tensors[0..n_in]) |it| {
             const raw_tot = it.elemCount();
             const use_u16x4 = is_u16 and
                 out_inner_contig and
                 it.strides[nd - 1] == 1 and
                 it.shape[nd - 1] >= 4 and
                 (@as(u32, @intCast(it.shape[nd - 1])) & 3) == 0 and
-                (ax != nd - 1 or (ax_off_b & 3) == 0);
-            const tot_b: u32 = std.math.cast(u32, if (use_u16x4) (raw_tot >> 2) else raw_tot) orelse return -1;
-            batch_u16x4[i] = use_u16x4;
-            batch_params[i] = .{
-                .total = tot_b,
-                .ndim = @intCast(nd),
-                .axis = @intCast(ax),
-                .axis_offset = ax_off_b,
-                .in_shape = it.shape,
-                .in_strides = it.strides,
-                .out_strides = out.tensor.strides,
-            };
-            ax_off_b += @intCast(it.shape[ax]);
+                (ax != nd - 1 or (ax_off_check & 3) == 0);
+            _ = std.math.cast(u32, if (use_u16x4) (raw_tot >> 2) else raw_tot) orelse return -1;
+            ax_off_check += @intCast(it.shape[ax]);
         }
         const RunnerBatch = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, ins: []const ext.Tensor, ps: []const QsCopySliceParams, v4: []const bool, ot: ext.Tensor, nm: [:0]const u8) ext.Error!void {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, ins: []const ext.Tensor, ot: ext.Tensor, nd_u: usize, ax_u: usize, is_u16_b: bool, out_inner_c: bool, nm: [:0]const u8) ext.Error!void {
                 var pso_scalar: ?ext.Pipeline = null;
                 var pso_v4: ?ext.Pipeline = null;
                 var cur_mode: u8 = 0;
-                for (ins, ps, v4) |st, p, is_v4| {
-                    if (p.total == 0) continue;
-                    if (is_v4) {
+                var ax_off_b: u32 = 0;
+                for (ins) |st| {
+                    const raw_tot = st.elemCount();
+                    const use_u16x4 = is_u16_b and
+                        out_inner_c and
+                        st.strides[nd_u - 1] == 1 and
+                        st.shape[nd_u - 1] >= 4 and
+                        (@as(u32, @intCast(st.shape[nd_u - 1])) & 3) == 0 and
+                        (ax_u != nd_u - 1 or (ax_off_b & 3) == 0);
+                    const tot_b: u32 = @intCast(if (use_u16x4) (raw_tot >> 2) else raw_tot);
+                    const p: QsCopySliceParams = .{
+                        .total = tot_b,
+                        .ndim = @intCast(nd_u),
+                        .axis = @intCast(ax_u),
+                        .axis_offset = ax_off_b,
+                        .in_shape = st.shape,
+                        .in_strides = st.strides,
+                        .out_strides = ot.strides,
+                    };
+                    ax_off_b += @intCast(st.shape[ax_u]);
+                    if (tot_b == 0) continue;
+                    if (use_u16x4) {
                         if (cur_mode != 2) {
                             if (pso_v4 == null) pso_v4 = try getElemPso(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u16x4");
                             enc.setPipeline(pso_v4.?);
@@ -6445,7 +6490,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                 }
             }
         };
-        encodeOp(in_boxes[0..n_in], &.{out}, RunnerBatch.run, .{ in_tensors[0..n_in], batch_params[0..n_in], batch_u16x4[0..n_in], out.tensor, fn_name }) catch {
+        encodeOp(in_boxes[0..n_in], &.{out}, RunnerBatch.run, .{ in_tensors[0..n_in], out.tensor, nd, ax, is_u16, out_inner_contig, fn_name }) catch {
             return -1;
         };
         assignRetained(res, out);
@@ -6808,6 +6853,32 @@ fn fillBoxConstant(out: *ArrayBox, val_f64: f64, raw_bits_opt: ?u64) ext.Error!v
         }
     };
     try encodeOp(&.{}, &.{out}, Runner.run, .{ out.tensor, params, fn_name });
+}
+
+/// Allocate an uninitialized pooled array with zero GPU fill dispatch.
+/// Callers MUST overwrite every read element before exposing slices to consumers
+/// (e.g. KV cache growth where `[0..stored]` is copied immediately and `[stored..cap]` is never read).
+pub fn mlx_empty(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    if (shape_num > ext.types.MAX_DIMS) return -1;
+    const dt = toQsDType(dtype) catch return -1;
+    if (shape_num == 0) {
+        const zero_bytes: [8]u8 = @splat(0);
+        const scalar_arr = mlx_array_new_data(&zero_bytes, shape, 0, dtype);
+        if (scalar_arr.ctx == null) return -1;
+        assignResult(res, boxFromArr(scalar_arr).?);
+        return 0;
+    }
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    const sp = shape orelse return -1;
+    for (0..shape_num) |i| {
+        if (sp[i] < 0) return -1;
+        dims[i] = @intCast(sp[i]);
+    }
+    const out = allocOutputBox(dims[0..shape_num], dt) catch return -1;
+    assignResult(res, out);
+    return 0;
 }
 
 pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
@@ -11283,7 +11354,7 @@ pub fn mlx_fast_metal_kernel_new(
     var in_const: [31][]const u8 = undefined;
     const n_in_info = @min(in_names.len, in_const.len);
     for (in_names[0..n_in_info], 0..) |s, i| in_const[i] = s;
-    ext.custom_kernel.computeShapeInfos(src, in_const[0..n_in_info], kb.shape_infos[0..n_in_info]);
+    ext.custom_kernel.computeShapeInfosWithHeader(hdr, src, in_const[0..n_in_info], kb.shape_infos[0..n_in_info]);
     kb.write_in_mask = ext.custom_kernel.computeWriteInMaskDesc(.{
         .name = nm,
         .input_names = in_const[0..n_in_info],

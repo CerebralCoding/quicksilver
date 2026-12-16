@@ -71,6 +71,8 @@ int qs_ext_get_math_order(void);
 size_t qs_mlx_prewarm_pool(size_t budget_bytes);
 // Commit any pending Metal residency updates (weights, aligned slabs, warm pool) immediately.
 void qs_mlx_commit_residency(void);
+// Tune primary GPU stream eager CB dispatch threshold (0 restores startup/env default). Returns previous value.
+uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 
 // Static bump-pointer scratch Arena (256-byte aligned, zero per-step malloc).
 void* qs_ext_arena_create(size_t capacity_bytes);

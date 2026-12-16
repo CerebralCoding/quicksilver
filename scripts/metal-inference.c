@@ -144,6 +144,7 @@ static int identity(mlx_vector_array *out, const mlx_vector_array input, void *p
     return mlx_depends(out,input,input);
 }
 extern int mlx_slice_update_inplace(mlx_array,mlx_array,const int*,size_t,const int*,size_t,const int*,size_t,mlx_stream);
+extern int mlx_empty(mlx_array*,const int*,size_t,mlx_dtype,mlx_stream);
 static void runtime(mlx_device dev) {
     int count,index;
     bool available;
@@ -202,6 +203,12 @@ static void runtime(mlx_device dev) {
     OK(mlx_slice_update_inplace(x,result,(int[]){0},1,(int[]){2},1,(int[]){1},1,stream));
     OK(mlx_synchronize(stream));
     check(x,(float[]){4,5},2);
+    mlx_array empty_dst=mlx_array_new();
+    OK(mlx_empty(&empty_dst,(int[]){2},1,MLX_FLOAT32,stream));
+    OK(mlx_slice_update_inplace(empty_dst,result,(int[]){0},1,(int[]){2},1,(int[]){1},1,stream));
+    OK(mlx_synchronize(stream));
+    check(empty_dst,(float[]){4,5},2);
+    release(empty_dst);
     release(x);release(result);
     mlx_set_error_handler(NULL,NULL,NULL);
     puts("runtime and custom Metal passed");
