@@ -6,17 +6,27 @@ mode=${1:---check}
 case "$mode" in --check|--write|--test) ;; *) echo 'Usage: extract.sh [--write|--check|--test]' >&2; exit 2;; esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-zig build-exe ast/main.zig -O Debug -femit-bin="$work/extract"
+source ./dependencies.sh
+bash "$ZIGLEAN/build-profile.sh" "$work/host"
+bash "$METALEAN/build-profile.sh" "$work/metal"
 src="${QL_SOURCE:-${QUICKSILVER_ROOT:-../../..}}/src"
 host="$src/mlx_compat/mlx.zig"
 reference="$src/rms_reference.zig"
 elem="$src/metal/qs_elem_ops.metal"
 ops="$src/metal/qs_ops.metal"
 dump() {
-    bash ast/vendor/metalean/dump.sh --std 3.2 --prefix qs_ --filter ast/metal.jq "$1" >"$2"
+    bash "$METALEAN/quicksilver-dump.sh" native "$1" >"$2"
 }
 generate() {
-    "$work/extract" "$1" "$work" "$2" "$3" "$4" "$5" "${6:-$reference}"
+    "$work/host" "$1" "$work" "${6:-$reference}" || return 1
+    "$work/metal" "$2" "$work" "$3" "$4" "$5" || return 1
+    cat "$work/Host.tsv" "$work/Metal.tsv" > "$work/links.tsv" || return 1
+    local digest
+    digest=$(cat "$work/Host.spans" "$work/Metal.spans" | shasum -a 256) || return 1
+    {
+        cat ast/prelude.lean.in "$work/Host.lean" "$work/Metal.lean" || return 1
+        printf -- '-- Audited source spans SHA-256 %s\nend QuicksilverProofs.MathOrder\n' "${digest%% *}"
+    } > "$work/GeneratedMathOrder.lean"
 }
 dump "$elem" "$work/elem"
 dump "$ops" "$work/ops"
@@ -54,6 +64,7 @@ for pair in 'Alias GuardContract' 'MathOrder MathOrder'; do
 done
 # Only the mutation fixture changes source text. Run the same compiler and
 # extractor as the positive control. Parser failures never count as proofs.
+cat "$ZIGLEAN/quicksilver-mutations.txt" "$METALEAN/quicksilver-mutations.txt" > "$work/mutations"
 while IFS='|' read -r unit before after theorem; do
     case $unit in
         host) file=$host ;;
@@ -96,24 +107,7 @@ while IFS='|' read -r unit before after theorem; do
         exit 1
     fi
     echo "Rejected AST mutation for $theorem"
-done < ast/mutations.txt
+done < "$work/mutations"
 
-# A valid edit outside the modeled guards must fail before Lean generation.
-sed 's/for (i + 1\.\.n_in)/for (i + 2..n_in)/' "$host" > "$work/skip.zig"
-if generate "$work/skip.zig" "$elem" "$work/elem" "$ops" "$work/ops" 2>"$work/error"; then
-    echo 'Unexpectedly accepted a skipped replay pair' >&2
-    exit 1
-fi
-grep -q '^unreviewed replay traversal:' "$work/error"
-echo 'Rejected unreviewed replay traversal'
-
-# Unknown indices must be rejected before lowering, even if stripping the
-# subscript would leave the same multiplication tree.
-sed 's/wv\[i\] \* bfloat16_t(float(cached_x\[i\])/wv[0] * bfloat16_t(float(cached_x[i])/' "$ops" > "$work/lane.metal"
-dump "$work/lane.metal" "$work/lane.json"
-if generate "$host" "$elem" "$work/elem" "$work/lane.metal" "$work/lane.json" 2>"$work/error"; then
-    echo 'Unexpectedly accepted a different RMSNorm weight lane' >&2
-    exit 1
-fi
-grep -q 'qs_rms_norm_mlx_bf16: UnknownLeaf' "$work/error"
-echo 'Rejected unmodeled RMSNorm lane'
+bash "$ZIGLEAN/quicksilver-negative.sh" "$work" "$host" "$reference"
+bash "$METALEAN/quicksilver-negative.sh" "$work" "$elem" "$ops"

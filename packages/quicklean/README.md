@@ -7,9 +7,9 @@ digests and exit statuses in a receipt. Each project chooses the claims to check
 
 | Component | Responsibility |
 | --- | --- |
-| [ZigLean](https://github.com/davidtai/ziglean) and [MetaLean](https://github.com/davidtai/metalean) | Independently usable frontends for AST traversal, expression lowering and Lean term emission. |
+| [ZigLean](https://github.com/davidtai/ziglean) and [MetaLean](https://github.com/davidtai/metalean) | Own AST traversal, bindings, casts, ordered terms, inventory and language-specific mutation fixtures. |
 | [QuickLean](plugins/run.rb) | Run generators, verifiers and optional receivers. A verifier can use any prover. |
-| [Quicksilver adapter](quicksilver/ast/main.zig) and [proof suite](quicksilver/QuicksilverProofs/) | Select declarations, bind source expressions to arguments, interpret casts and specify theorems and negative cases. |
+| [Quicksilver adapter](quicksilver/extract.sh) and [proof suite](quicksilver/QuicksilverProofs/) | Compose the generated artifacts and check the project theorems. |
 
 From this package directory, try the runner with Ruby and Lean on PATH.
 The [example](plugins/example/pipeline.json) needs neither Zig nor Metal.
@@ -32,11 +32,19 @@ Run `MLX_SRC=/path/to/mlx bash packages/quicklean/check.sh` from the Quicksilver
 
 ## Quickpack
 
+[The package manifest](quickpack.yaml) pins both engines by Git revision.
+Quickpack installs them once in its flat project store. The adapter uses
+`qpk path ziglean --from quicklean` and `qpk path metalean --from quicklean`
+to select the locked versions. Update the revisions in the manifest and
+run `qpk install` inside this package to refresh its standalone lock. Reinstall QuickLean from the consuming project to refresh its own lock.
+
 From the Quicksilver root, install the local package and run the installed copy against the checkout.
 
 ```sh
 zig build qpk
 ./zig-out/bin/qpk install quicklean
+./zig-out/bin/qpk scan
+./zig-out/bin/qpk verify
 MLX_SRC=/absolute/path/to/pinned/mlx ./zig-out/bin/qpk run quicklean
 ./zig-out/bin/qpk verify
 ```
@@ -44,6 +52,9 @@ MLX_SRC=/absolute/path/to/pinned/mlx ./zig-out/bin/qpk run quicklean
 Repeat the install after changing package files. For development, `zig build quicklean` uses the source directory directly. From the directory containing [this manifest](quickpack.yaml), use
 
 ```sh
+qpk install --frozen
+qpk scan
+qpk verify
 qpk list
 qpk run build
 qpk run extract
@@ -55,14 +66,14 @@ Use `qpk run regenerate` only when updating reviewed definitions. The optional `
 ## Direct commands
 
 - `bash extract.sh --check` compares fresh compiler output with both checked-in Lean modules. Use Zig 0.17.1, Xcode Metal and jq. Zig parses the host with std.zig.Ast. Apple’s Metal frontend supplies Clang JSON for the kernels. Python handles source integrity and upstream pins only.
-- `bash extract.sh --test` also checks two positive controls and the theorem named by each mutation in [the manifest](quicksilver/ast/mutations.txt).
+- `bash extract.sh --test` also checks two positive controls and the theorem named by each mutation in [the plugin fixtures](https://github.com/davidtai/ziglean/blob/main/quicksilver-mutations.txt).
 - `bash extract.sh --write` refreshes the definitions. Review changes in source spans, loop structure, indices and casts before accepting new hashes.
 - `bash check.sh --lean-only` skips extraction and negative cases. It cannot detect drift in Zig or Metal.
 - The optional [Zean pilot](quicksilver/zean/) has its own Lean toolchain.
 
 ## What a passing proof means
 
-The default pipeline uses [pinned frontend snapshots](quicksilver/ast/vendor/README.md).
+The default pipeline uses [Quickpack dependencies](quickpack.yaml).
 The strength of each claim depends on how the definitions reach Lean.
 
 | Evidence | Example | What Lean checks |
@@ -93,10 +104,10 @@ only for paired runs. MLX digests separately verify the reviewed source pin.
 ### Follow the weighted BF16 RMSNorm proof
 
 1. ZigLean selects the single return in [`weighted`](../../src/rms_reference.zig).
-   Quicksilver maps the nested BF16 conversion in
+   ZigLean maps the nested BF16 conversion in
    `w * types.bf16ToF32(types.f32ToBf16(x * inv))` to `op.T`.
 2. MetaLean selects the weighted assignments to `o_row[h]` and `ov[i]` in
-   [`qs_rms_norm_mlx_bf16`](../../src/metal/qs_ops.metal). Quicksilver
+   [`qs_rms_norm_mlx_bf16`](../../src/metal/qs_ops.metal). MetaLean
    requires references to `w` and `wv`, respectively, and restricts array
    reads to reviewed spellings such as `cached_x[i]`.
 3. In [GeneratedMathOrder.lean](quicksilver/QuicksilverProofs/GeneratedMathOrder.lean),
@@ -111,7 +122,7 @@ The operators are abstract. The theorem establishes expression order under
 these bindings. Reduction accuracy, compiler transformations and final
 storage rounding need separate evidence.
 
-Run `zig build gpu-test -Dqs-filter="RMSNorm paired"` on an Apple Silicon GPU to exercise the rounding distinction. The test uses input 3, weight 1.5 and epsilon 16. Rounding before scaling gives BF16 bits `0x3f67`. Omitting the intermediate rounding gives `0x3f66`. See [the mutation list](quicksilver/ast/mutations.txt) for source changes that must fail Lean verification.
+Run `zig build gpu-test -Dqs-filter="RMSNorm paired"` on an Apple Silicon GPU to exercise the rounding distinction. The test uses input 3, weight 1.5 and epsilon 16. Rounding before scaling gives BF16 bits `0x3f67`. Omitting the intermediate rounding gives `0x3f66`. See [the Metal mutation list](https://github.com/davidtai/metalean/blob/main/quicksilver-mutations.txt) for source changes that must fail Lean verification.
 
 ## Pinned Stock MLX Targets (`QuicksilverProofs/MlxVersion.lean`)
 
@@ -129,7 +140,7 @@ Source pins identify the upstream files used to review the models. A matching di
 All **28** modeled Stock MLX C++ and Metal kernel files (including `dot.h`, `bf16_math.h`, `steel/gemm/gemm_nax.h`, and `steel/attn/nax.h`) are pinned by exact SHA-256 digest in `QuicksilverProofs/MlxVersion.lean`. Verify pins anytime via:
 
 ```bash
-python3 verify_mlx_pin.py --mlx-root /path/to/mlx
+python3 quicksilver/verify_mlx_pin.py --mlx-root /path/to/mlx
 ```
 
 ## Integrated verification
