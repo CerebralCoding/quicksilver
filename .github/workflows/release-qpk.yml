@@ -7,6 +7,8 @@ on:
       - 'scripts/*qpk*'
       - 'scripts/test-adapters.sh'
       - 'recipes/adapters/**'
+      - 'docs/QUICKPACK-SUPPORT.md'
+      - 'docs/evidence/**'
       - '.github/workflows/release-qpk.yml'
   push:
     tags: ['qpk-v*']
@@ -115,12 +117,19 @@ jobs:
           path: evidence
       - name: Require matched receipts from all three native hosts
         run: python3 scripts/verify-qpk-receipts.py dist evidence > native.json
+      - name: Verify pinned publisher fingerprint consistency
+        run: |
+          pinned=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
+          [[ "$pinned" =~ ^[0-9a-f]{64}$ ]]
+          grep -Fq "$pinned" docs/QUICKPACK-SUPPORT.md
 
   publish:
     if: github.event_name == 'push' && github.repository == 'quicksilver-ai/quicksilver'
     needs: qualify
     runs-on: ubuntu-24.04
     # Restrict this environment to protected qpk-v* tags and require reviewer approval.
+    # Manual repo setting: update the qpk-release environment deployment tag policy from
+    # single-tag `qpk-v0.6.0` to the `qpk-v*` pattern before cutting the next release tag.
     environment: qpk-release
     permissions:
       contents: write
@@ -145,6 +154,8 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
           git archive --format=tar.gz HEAD build.zig build.zig.zon packages/quickpack packages/quickdevice scripts/install-qpk.sh > "dist/qpk-$version-source.tar.gz"
+          git show HEAD:scripts/install-qpk.sh > dist/install-qpk.sh
+          chmod 0755 dist/install-qpk.sh
           cd dist
           jq -n --slurpfile native ../native.json --arg repository "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" \
             --arg commit "$(git rev-parse HEAD)" --arg quickdevice "$device" \
@@ -153,15 +164,26 @@ jobs:
           for target in darwin-arm64 linux-arm64 linux-x86_64; do
             test -s "qpk-$version-$target.tar.gz"
           done
-          sha256sum qpk-"$version"-{darwin-arm64,linux-arm64,linux-x86_64,source}.tar.gz provenance.json > SHA256SUMS
+          test -s install-qpk.sh
       - name: Sign with protected RSA key and verify publisher pin
         env:
           PRIVATE_PEM: ${{ secrets.QPK_SIGNING_KEY_PEM }}
           PUBLIC_PEM: ${{ vars.QPK_RELEASE_PUBLIC_PEM }}
         run: |
+          version=${GITHUB_REF_NAME#qpk-v}
+          pinned=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
+          [[ "$pinned" =~ ^[0-9a-f]{64}$ ]]
           cd dist
+          openssl pkey -pubin -in <(printf '%s\n' "$PUBLIC_PEM") -outform PEM -out release.pem
+          test -s release.pem
+          actual=$(openssl pkey -pubin -in release.pem -outform DER | sha256sum | awk '{print $1}')
+          if [[ "$actual" != "$pinned" ]]; then
+            echo "::error::QPK_RELEASE_PUBLIC_PEM fingerprint ($actual) disagrees with scripts/install-qpk.sh pin ($pinned)"
+            exit 1
+          fi
+          sha256sum qpk-"$version"-{darwin-arm64,linux-arm64,linux-x86_64,source}.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
           openssl dgst -sha256 -sign <(printf '%s\n' "$PRIVATE_PEM") -out SHA256SUMS.sig SHA256SUMS
-          openssl dgst -sha256 -verify <(printf '%s\n' "$PUBLIC_PEM") -signature SHA256SUMS.sig SHA256SUMS
+          openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Publish complete signed release
         env:
@@ -171,4 +193,4 @@ jobs:
           version=${GITHUB_REF_NAME#qpk-v}
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Quickpack $GITHUB_REF_NAME" --generate-notes \
-            SHA256SUMS SHA256SUMS.sig provenance.json qpk-"$version"-{darwin-arm64,linux-arm64,linux-x86_64,source}.tar.gz
+            SHA256SUMS SHA256SUMS.sig provenance.json install-qpk.sh release.pem qpk-"$version"-{darwin-arm64,linux-arm64,linux-x86_64,source}.tar.gz
