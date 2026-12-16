@@ -252,6 +252,10 @@ pub const SafetensorsFile = struct {
         ) catch return Error.BufferWrapFailed;
         errdefer std.posix.munmap(mapped);
 
+        if (resolveMmapWillneedEnabled()) {
+            std.posix.madvise(mapped.ptr, file_len, std.posix.MADV.WILLNEED) catch {};
+        }
+
         return try parseBuffer(allocator, mapped, true);
     }
 
@@ -781,6 +785,168 @@ pub const ShardedSafetensors = struct {
     }
 };
 
+fn resolveMmapWillneedEnabled() bool {
+    const raw = std.c.getenv("QUICKSILVER_MMAP_WILLNEED") orelse return false;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    return std.mem.eql(u8, s, "1");
+}
+
+/// Packed GPU buffer arena for promoting sub-64B/128B-aligned `.safetensors` weights onto
+/// 128-byte-aligned addresses. Apple Silicon NAX (`mpp::tensor_ops::matmul2d`) incurs a
+/// ~100 us/dispatch cache-line split penalty whenever a weight tensor's base address is not
+/// 64-byte aligned (and 128-byte alignment satisfies both NAX and the L1/L2 cache line).
+///
+/// Only small/dense projections (`<= max_tensor_bytes`, default 8 MiB) with unaligned shard
+/// offsets are copied here; giant routed expert tables (`> 8 MiB`) stay 100% zero-copy `mmap`.
+pub const AlignedWeightArena = struct {
+    pub const DEFAULT_ALIGNMENT: usize = 128;
+    pub const INITIAL_SLAB_BYTES: usize = 1 * 1024 * 1024;
+    pub const MAX_SLAB_BYTES: usize = 64 * 1024 * 1024;
+    pub const DEFAULT_MAX_TENSOR_BYTES: usize = 8 * 1024 * 1024;
+    pub const MAX_CONFIGURABLE_MB: usize = 4096;
+
+    pub const Slab = struct {
+        buf: buffer.Buffer,
+        used: usize = 0,
+    };
+
+    allocator: Allocator,
+    alignment: usize = DEFAULT_ALIGNMENT,
+    next_slab_bytes: usize = INITIAL_SLAB_BYTES,
+    max_slab_bytes: usize = MAX_SLAB_BYTES,
+    slabs: std.ArrayListUnmanaged(Slab) = .empty,
+    total_copied_bytes: usize = 0,
+    copied_tensor_count: usize = 0,
+    residency_dirty: bool = false,
+
+    pub fn init(allocator: Allocator) AlignedWeightArena {
+        return .{ .allocator = allocator };
+    }
+
+    /// Parses `QUICKSILVER_ALIGN_WEIGHTS_MAX_MB` (default 8 MiB; `"0"` disables aligned promotion).
+    pub fn resolveMaxAlignCopyBytes() usize {
+        const raw = std.c.getenv("QUICKSILVER_ALIGN_WEIGHTS_MAX_MB") orelse return DEFAULT_MAX_TENSOR_BYTES;
+        return parseMaxAlignCopyBytes(std.mem.span(raw));
+    }
+
+    pub fn parseMaxAlignCopyBytes(raw: []const u8) usize {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len == 0) return DEFAULT_MAX_TENSOR_BYTES;
+        var mb: usize = 0;
+        for (s) |ch| {
+            if (ch < '0' or ch > '9') return DEFAULT_MAX_TENSOR_BYTES;
+            const digit: usize = @intCast(ch - '0');
+            if (mb <= MAX_CONFIGURABLE_MB) {
+                mb = mb * 10 + digit;
+            }
+        }
+        if (mb > MAX_CONFIGURABLE_MB) mb = MAX_CONFIGURABLE_MB;
+        return mb << 20;
+    }
+
+    pub fn needsAlignment(byte_offset: usize, nbytes: usize, max_bytes: usize) bool {
+        if (max_bytes == 0 or nbytes == 0 or nbytes > max_bytes) return false;
+        return (byte_offset & (DEFAULT_ALIGNMENT - 1)) != 0;
+    }
+
+    /// Copies `src` into a `self.alignment`-aligned offset inside a resident unified-memory slab
+    /// and returns a borrowed `Tensor` pointing to that aligned address.
+    pub fn copyAligned(
+        self: *AlignedWeightArena,
+        dev: device.Device,
+        src: []const u8,
+        shape: []const i32,
+        dtype: DType,
+        queue_raw: ?*anyopaque,
+        make_resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
+    ) Error!Tensor {
+        var out = try Tensor.initContiguous(null, 0, null, shape, dtype);
+        if (out.nbytes() != src.len) return Error.InvalidShape;
+        if (src.len == 0) return out;
+        if (!dev.info.has_unified_memory) return Error.UnsupportedOperation;
+        const align_v = if (self.alignment == 0 or !std.math.isPowerOfTwo(self.alignment))
+            DEFAULT_ALIGNMENT
+        else
+            self.alignment;
+
+        var target_slab_idx: ?usize = null;
+        var target_off: usize = 0;
+        if (self.slabs.items.len > 0) {
+            const last_idx = self.slabs.items.len - 1;
+            const last_slab = &self.slabs.items[last_idx];
+            const off = types.alignUp(last_slab.used, align_v);
+            if (off <= last_slab.buf.len and src.len <= last_slab.buf.len - off) {
+                target_slab_idx = last_idx;
+                target_off = off;
+            }
+        }
+
+        if (target_slab_idx == null) {
+            const needed = types.alignUp(src.len, types.APPLE_PAGE_SIZE);
+            const slab_len = @max(self.next_slab_bytes, needed);
+            var buf = try buffer.Buffer.alloc(dev, slab_len);
+            errdefer buf.deinit();
+            if (buf.ptr == null) return Error.UnsupportedOperation;
+            self.slabs.append(self.allocator, .{ .buf = buf, .used = 0 }) catch return Error.OutOfMemory;
+            if (make_resident_fn) |fn_ptr| {
+                fn_ptr(queue_raw, buf.raw);
+                self.residency_dirty = true;
+            }
+            if (self.next_slab_bytes < self.max_slab_bytes) {
+                self.next_slab_bytes = @min(self.max_slab_bytes, self.next_slab_bytes * 2);
+            }
+            target_slab_idx = self.slabs.items.len - 1;
+            target_off = 0;
+        }
+
+        const slab = &self.slabs.items[target_slab_idx.?];
+        const dst_ptr = slab.buf.ptr.? + target_off;
+        @memcpy(dst_ptr[0..src.len], src);
+        slab.used = target_off + src.len;
+        self.total_copied_bytes += src.len;
+        self.copied_tensor_count += 1;
+
+        out.mtl_buf = slab.buf.raw;
+        out.byte_offset = target_off;
+        out.host_ptr = @ptrCast(dst_ptr);
+        return out;
+    }
+
+    pub fn takeResidencyDirty(self: *AlignedWeightArena) bool {
+        const was = self.residency_dirty;
+        self.residency_dirty = false;
+        return was;
+    }
+
+    /// Evicts every slab buffer from Metal's `MTLResidencySet`. Callers MUST commit residency
+    /// after this and BEFORE calling `deinit()`.
+    pub fn evictFromResidency(
+        self: *AlignedWeightArena,
+        queue_raw: ?*anyopaque,
+        evict_resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
+    ) bool {
+        if (self.slabs.items.len == 0) return false;
+        if (evict_resident_fn) |fn_ptr| {
+            for (self.slabs.items) |*slab| {
+                fn_ptr(queue_raw, slab.buf.raw);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    pub fn deinit(self: *AlignedWeightArena) void {
+        for (self.slabs.items) |*slab| {
+            slab.buf.deinit();
+        }
+        self.slabs.deinit(self.allocator);
+        self.slabs = .empty;
+        self.total_copied_bytes = 0;
+        self.copied_tensor_count = 0;
+        self.residency_dirty = false;
+    }
+};
+
 // ── Pure-Zig Headless Unit Tests ────────────────────────────────────────────
 
 fn buildTestSafetensorsBuf(
@@ -1128,4 +1294,112 @@ test "weights: ShardedSafetensors.openDir (indexed, model.safetensors, single *.
     const empty_dir = try std.fmt.allocPrint(alloc, "{s}/empty_dir", .{root});
     defer alloc.free(empty_dir);
     try std.testing.expectError(Error.BufferWrapFailed, ShardedSafetensors.openDir(alloc, empty_dir));
+}
+
+test "weights: AlignedWeightArena env parsing, alignment predicate, and mock slab rollover" {
+    const alloc = std.testing.allocator;
+
+    // 1. Env parser & predicate checks.
+    try std.testing.expectEqual(@as(usize, 0), AlignedWeightArena.parseMaxAlignCopyBytes("0"));
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes("2"));
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes("4"));
+    try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes("8"));
+    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes(" 16 \n"));
+    try std.testing.expectEqual(AlignedWeightArena.DEFAULT_MAX_TENSOR_BYTES, AlignedWeightArena.parseMaxAlignCopyBytes(""));
+    try std.testing.expectEqual(AlignedWeightArena.DEFAULT_MAX_TENSOR_BYTES, AlignedWeightArena.parseMaxAlignCopyBytes("not_a_number"));
+    try std.testing.expectEqual(@as(usize, AlignedWeightArena.MAX_CONFIGURABLE_MB * 1024 * 1024), AlignedWeightArena.parseMaxAlignCopyBytes("999999"));
+
+    try std.testing.expect(!AlignedWeightArena.needsAlignment(0, 1024, 16 * 1024 * 1024));
+    try std.testing.expect(!AlignedWeightArena.needsAlignment(128, 1024, 16 * 1024 * 1024));
+    try std.testing.expect(AlignedWeightArena.needsAlignment(8, 1024, 16 * 1024 * 1024));
+    try std.testing.expect(AlignedWeightArena.needsAlignment(64, 1024, 16 * 1024 * 1024));
+    try std.testing.expect(!AlignedWeightArena.needsAlignment(8, 1024, 0));
+    try std.testing.expect(!AlignedWeightArena.needsAlignment(8, 0, 16 * 1024 * 1024));
+    try std.testing.expect(!AlignedWeightArena.needsAlignment(8, 32 * 1024 * 1024, 16 * 1024 * 1024));
+
+    // 2. Slab bump allocation, 128-byte offset alignment, and rollover using a mock unified backend.
+    const hal = @import("backend/backend.zig");
+    const MockBuf = struct {
+        bytes: []align(128) u8,
+    };
+    const Mock = struct {
+        var res_adds: usize = 0;
+        var res_evicts: usize = 0;
+
+        fn bufferAlloc(_: *anyopaque, length: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
+            const b = std.testing.allocator.create(MockBuf) catch return Error.OutOfMemory;
+            errdefer std.testing.allocator.destroy(b);
+            b.bytes = std.testing.allocator.alignedAlloc(u8, .fromByteUnits(128), length) catch return Error.OutOfMemory;
+            @memset(b.bytes, 0);
+            return .{
+                .raw = @ptrCast(b),
+                .host_ptr = b.bytes.ptr,
+                .len = length,
+                .domain = domain,
+            };
+        }
+        fn bufferRelease(raw: *anyopaque) void {
+            const b: *MockBuf = @ptrCast(@alignCast(raw));
+            std.testing.allocator.free(b.bytes);
+            std.testing.allocator.destroy(b);
+        }
+        fn addRes(_: ?*anyopaque, _: *anyopaque) void {
+            res_adds += 1;
+        }
+        fn evictRes(_: ?*anyopaque, _: *anyopaque) void {
+            res_evicts += 1;
+        }
+    };
+    Mock.res_adds = 0;
+    Mock.res_evicts = 0;
+
+    var mock_vt: hal.VTable = undefined;
+    mock_vt.bufferAlloc = Mock.bufferAlloc;
+    mock_vt.bufferRelease = Mock.bufferRelease;
+    var dummy_dev_obj: u8 = 0;
+    const mock_dev: device.Device = .{
+        .vt = &mock_vt,
+        .raw = @ptrCast(&dummy_dev_obj),
+        .info = .{
+            .backend = .metal,
+            .has_unified_memory = true,
+        },
+    };
+
+    var arena = AlignedWeightArena.init(alloc);
+    arena.next_slab_bytes = types.APPLE_PAGE_SIZE;
+    arena.max_slab_bytes = types.APPLE_PAGE_SIZE;
+    defer arena.deinit();
+
+    const p1 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const t1 = try arena.copyAligned(mock_dev, &p1, &.{4}, .bfloat16, null, Mock.addRes);
+    try std.testing.expectEqual(@as(usize, 0), t1.byte_offset);
+    try std.testing.expect(arena.takeResidencyDirty());
+    try std.testing.expect(!arena.takeResidencyDirty());
+
+    const p2 = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+    const t2 = try arena.copyAligned(mock_dev, &p2, &.{1}, .float32, null, Mock.addRes);
+    try std.testing.expectEqual(@as(usize, 128), t2.byte_offset);
+    try std.testing.expectEqual(t1.mtl_buf, t2.mtl_buf);
+    try std.testing.expectEqualSlices(u8, &p2, @as([*]const u8, @ptrCast(t2.host_ptr.?))[0..p2.len]);
+
+    // Mismatched shape/src.len must fail cleanly without mutating arena counters.
+    try std.testing.expectError(Error.InvalidShape, arena.copyAligned(mock_dev, &p2, &.{2}, .float32, null, Mock.addRes));
+    try std.testing.expectEqual(@as(usize, 2), arena.copied_tensor_count);
+
+    // Rollover onto a second slab when remaining capacity < payload size.
+    const p3 = try alloc.alloc(u8, types.APPLE_PAGE_SIZE);
+    defer alloc.free(p3);
+    for (p3, 0..) |*b, idx| b.* = @truncate(idx);
+    const t3 = try arena.copyAligned(mock_dev, p3, &.{@intCast(types.APPLE_PAGE_SIZE)}, .int8, null, Mock.addRes);
+    try std.testing.expectEqual(@as(usize, 0), t3.byte_offset);
+    try std.testing.expect(t3.mtl_buf != t1.mtl_buf);
+    try std.testing.expectEqual(@as(usize, 2), arena.slabs.items.len);
+    try std.testing.expectEqual(@as(usize, 2), Mock.res_adds);
+    try std.testing.expectEqual(@as(usize, 3), arena.copied_tensor_count);
+    try std.testing.expectEqual(@as(usize, p1.len + p2.len + p3.len), arena.total_copied_bytes);
+    try std.testing.expectEqualSlices(u8, p3, @as([*]const u8, @ptrCast(t3.host_ptr.?))[0..p3.len]);
+
+    try std.testing.expect(arena.evictFromResidency(null, Mock.evictRes));
+    try std.testing.expectEqual(@as(usize, 2), Mock.res_evicts);
 }

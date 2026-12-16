@@ -8081,6 +8081,66 @@ pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_
     return 0;
 }
 
+/// Fused embedding lookup + last-axis tile (`[V, H]` x `ids [M]` -> `out_dims` with `tile_copies`
+/// copies of each row). 0-ULP exact raw byte gather+tile via `qs_embed_take_{bf16,f32}`, saving
+/// the intermediate `[M, H]` buffer and dispatch barrier.
+pub fn mlx_embed_take_tile(
+    res: *mlx_array,
+    table: mlx_array,
+    ids: mlx_array,
+    tile_copies: c_int,
+    out_dims_ptr: [*]const c_int,
+    out_ndim: usize,
+    _: mlx_stream,
+) callconv(.c) c_int {
+    if (tile_copies < 1 or out_ndim == 0 or out_ndim > ext.types.MAX_DIMS) return -1;
+    const t_raw = boxFromArr(table) orelse return -1;
+    const id_raw = boxFromArr(ids) orelse return -1;
+    if (t_raw.storage == .empty or id_raw.storage == .empty) return -1;
+    if (t_raw.tensor.ndim != 2 or !t_raw.tensor.isRowContiguous()) return -1;
+    if (t_raw.tensor.dtype != .bfloat16 and t_raw.tensor.dtype != .float32) return -1;
+    if (id_raw.tensor.dtype != .int32) return -1;
+
+    const id_c = ensureContiguousBox(id_raw) catch return -1;
+    defer id_c.release();
+    if (id_c.tensor.elemCount() > std.math.maxInt(u32)) return -1;
+
+    const tc_u32: u32 = @intCast(tile_copies);
+    const expected_elems = std.math.mul(
+        usize,
+        id_c.tensor.elemCount(),
+        std.math.mul(usize, @as(usize, tc_u32), @intCast(t_raw.tensor.shape[1])) catch return -1,
+    ) catch return -1;
+
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var out_elems: usize = 1;
+    for (0..out_ndim) |i| {
+        const d: i32 = @intCast(out_dims_ptr[i]);
+        if (d < 0) return -1;
+        dims[i] = d;
+        out_elems = std.math.mul(usize, out_elems, @intCast(d)) catch return -1;
+    }
+    if (out_elems != expected_elems) return -1;
+
+    const out = allocOutputBox(dims[0..out_ndim], t_raw.tensor.dtype) catch return -1;
+    if (out_elems == 0) {
+        assignResult(res, out);
+        return 0;
+    }
+
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, tbl: ext.Tensor, id_t: ext.Tensor, ot: ext.Tensor, tc: u32) ext.Error!void {
+            return ext.ops.embedTakeTile(ctx.dev, &ctx.pipelines, enc, tbl, id_t, ot, tc);
+        }
+    };
+    encodeOp(&.{ t_raw, id_c }, &.{out}, Runner.run, .{ t_raw.tensor, id_c.tensor, out.tensor, tc_u32 }) catch {
+        out.release();
+        return -1;
+    };
+    assignResult(res, out);
+    return 0;
+}
+
 pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = boxFromArr(a) orelse return -1;
     if (ab.storage == .empty) return -1;
