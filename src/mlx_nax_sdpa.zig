@@ -78,7 +78,7 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = .precise,
+        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

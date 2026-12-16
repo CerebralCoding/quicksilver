@@ -9444,7 +9444,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                     assignResult(res, out);
                     return 0;
                 }
-                const use_mlx_nax = root.types.isMlxMathOrder() and rt.ctx.dev.info.supportsNax() and
+                const use_mlx_nax = (root.types.isMlxMathOrder() or rt.ctx.dev.vt.kind == .metal) and rt.ctx.dev.info.supportsNax() and
                     total_m > 1 and N > 1 and
                     !(b_is_nt and !a_was_transposed and ext.ops.canUseBf16GemvWideMlx(total_m, N, K, ab_fast.tensor.byte_offset, bb.tensor.byte_offset, K, K, 0, 0));
                 if (use_mlx_nax) {
@@ -9708,8 +9708,12 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     // 2) `gemv_wide` (`!a_nt && b_nt && canUseBf16GemvWideMlx(...)`, critical for unfused SDPA `Q @ K^T`!)
     // 3) `gemv` (`M == 1 || N == 1`)
     // 4) `steel_matmul_regular_axpby_nax` (`M > 1 && N > 1` on NAX GPUs)
+    const is_metal_fast_nax = blk_mn: {
+        const rt_mn = getRuntime() catch break :blk_mn false;
+        break :blk_mn rt_mn.ctx.dev.vt.kind == .metal;
+    };
     if (dt == .bfloat16 and c_box == null and alpha == 1.0 and beta == 0.0 and
-        K > 0 and root.types.isMlxMathOrder())
+        K > 0 and (root.types.isMlxMathOrder() or is_metal_fast_nax))
     {
         var a_t0 = a_work.tensor;
         var a_sm = a_t0.strides[a_t0.ndim - 2];
@@ -10760,7 +10764,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     if (window_size < 0 and work_dt == .bfloat16 and !has_mask_arr and !has_sinks) {
         const rt = getRuntime() catch return -1;
         const gqa_factor: u32 = HQ / HKV;
-        const use_split_nax = mlx_order and root.mlx_nax_sdpa.shouldUseSplitNax(rt.ctx.dev, HQ, HKV, SQ, SK, D);
+        const use_split_nax = (mlx_order or rt.ctx.dev.vt.kind == .metal) and root.mlx_nax_sdpa.shouldUseSplitNax(rt.ctx.dev, HQ, HKV, SQ, SK, D);
 
         const out = allocOutputBox(qb.tensor.shapeSlice(), work_dt) catch return -1;
         defer out.release();
@@ -10780,7 +10784,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 }
             };
             encodeOp(&.{ qb, kb, vb }, &.{ po, ps, pm, out }, RunnerSplitNax.run, .{ qb.tensor, kb.tensor, vb.tensor, po.tensor, ps.tensor, pm.tensor, out.tensor, scale, is_causal }) catch return -1;
-        } else if (mlx_order and SQ > 8 and (!is_causal or SQ <= SK) and rt.ctx.dev.info.supportsNax() and root.mlx_nax_sdpa.supportsFullNax(D)) {
+        } else if ((mlx_order or rt.ctx.dev.vt.kind == .metal) and SQ > 8 and (!is_causal or SQ <= SK) and rt.ctx.dev.info.supportsNax() and root.mlx_nax_sdpa.supportsFullNax(D)) {
             const RunnerFullNax = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, ot: ext.Tensor, sc: f32, caus: bool) ext.Error!void {
                     return root.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, ot, sc, caus);
