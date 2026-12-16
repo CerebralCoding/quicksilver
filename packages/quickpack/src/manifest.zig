@@ -177,9 +177,35 @@ pub fn isSafeSubdir(p: []const u8) bool {
     return true;
 }
 
+fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        var c = path[i];
+        if (c == '%') {
+            if (i + 2 >= path.len or !std.ascii.isHex(path[i+1]) or !std.ascii.isHex(path[i+2])) return error.InvalidSpec;
+            c = std.fmt.parseInt(u8, path[i+1..i+3], 16) catch return error.InvalidSpec;
+            if (c == '/') return error.InvalidSpec;
+            i += 2;
+        }
+        if (c < 32 or c == 127) return error.InvalidSpec;
+        try buf.append(a, c);
+    }
+    return buf.toOwnedSlice(a);
+}
+
+fn localSpec(s: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, s, "path:")) return s[5..];
+    if (std.mem.startsWith(u8, s, "file:///")) return s[7..];
+    if (std.mem.startsWith(u8, s, "file:") and !std.mem.startsWith(u8, s, "file://")) return s[5..];
+    if (std.mem.startsWith(u8, s, "./") or std.mem.startsWith(u8, s, "../") or std.mem.startsWith(u8, s, "/")) return s;
+    return null;
+}
+
 /// Returns true if `s` looks like a quickpack shorthand dependency specifier (used by `qpk add`, `qpk install`, and YAML `source:`).
 pub fn looksLikeShorthandSpec(s: []const u8) bool {
-    return std.mem.startsWith(u8, s, "backend:") or
+    return localSpec(s) != null or std.mem.startsWith(u8, s, "backend:") or
         std.mem.startsWith(u8, s, "hf://") or
         std.mem.startsWith(u8, s, "github:") or
         std.mem.startsWith(u8, s, "git+") or
@@ -1336,14 +1362,16 @@ pub fn parseShorthandSpec(
         return dep;
     }
 
-    if (std.mem.startsWith(u8, spec, "path:")) {
-        const p = spec["path:".len..];
-        const split = try splitSubdir(p, 0);
+    if (localSpec(spec)) |p| {
+        const decoded = if (std.mem.startsWith(u8, spec, "file:")) try decodeFilePath(a, p) else null;
+        defer if (decoded) |bytes| a.free(bytes);
+        const split = try splitSubdir(decoded orelse p, 0);
         if (split.base.len == 0 or split.base[0] == '-') return error.InvalidSpec;
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, split.subdir orelse split.base);
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .lib, .source = .path };
         errdefer dep.deinit(a);
         dep.path = try a.dupe(u8, split.base);
+        dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
         return dep;
     }

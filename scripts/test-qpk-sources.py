@@ -1,0 +1,91 @@
+"""Exercise path and URL sources with a disposable loopback server."""
+import hashlib
+import http.server
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import threading
+import unittest
+
+qpk = Path("zig-out/bin/qpk").resolve()
+data = b"SPDX-License-Identifier: MIT\nsample\n"
+digest = hashlib.sha256(data).hexdigest()
+
+
+class Inputs(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.project = Path(root.name) / "project with spaces"
+        self.project.mkdir()
+        self.lib = self.project.parent / "math"
+        self.lib.mkdir()
+        (self.lib/"LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
+        (self.lib/"data.txt").write_bytes(data)
+        self.call("init", "demo")
+
+    def call(self, *args, reject=False):
+        r = subprocess.run([qpk, *args], cwd=self.project, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode != 0, reject, r.stderr[:600])
+        return r.stdout.strip()
+
+    def test_paths(self):
+        self.call("add", "../math")
+        self.call("add", self.lib, "--name", "absolute")
+        self.call("install", self.lib.as_uri())
+        self.call("add", "../math/data.txt", "--name", "file", "--kind", "asset")
+        for name in ("math", "absolute", "file"):
+            self.assertEqual((self.project/self.call("path", name)/"data.txt").read_bytes(), data)
+        self.call("verify")
+
+    def test_file_uri(self):
+        target = self.lib.rename(self.lib.parent/"two words")
+        self.call("add", target.as_uri(), "--name", "uri")
+        self.assertEqual((self.project/self.call("path", "uri")/"data.txt").read_bytes(), data)
+        self.call("add", target.as_uri()+"%00", "--name", "bad", reject=True)
+
+    def test_named_replay(self):
+        self.call("add", "path:../math")
+        self.call("install", "--offline")
+        self.call("install", "math")
+        self.call("install", "--frozen")
+
+    def test_typo(self):
+        self.call("install", "typo", reject=True)
+        self.assertFalse((self.project/"quickpack.lock").exists())
+
+    def test_failed_add(self):
+        path = self.project/"quickpack.yaml"
+        original = path.read_bytes()
+        self.call("add", "path:../missing", reject=True)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_http(self):
+        archive = self.lib.parent/"demo.tar.gz"
+        with tarfile.open(archive, "w:gz") as out:
+            out.add(self.lib, arcname="nested/math")
+        def serve(*args, **kw):
+            return http.server.SimpleHTTPRequestHandler(*args, directory=self.lib.parent, **kw)
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}"
+            try:
+                self.call("add", f"{url}/math/data.txt#sha256={digest}", "--name", "text")
+                self.call("add", f"{url}/demo.tar.gz//nested/math", "--name", "archive",
+                          "--sha256", hashlib.sha256(archive.read_bytes()).hexdigest())
+                self.call("add", f"{url}/math/data.txt#sha256={'0'*64}", "--name", "wrong", reject=True)
+                self.assertNotIn("wrong", (self.project/"quickpack.yaml").read_text())
+            finally:
+                server.shutdown()
+                thread.join()
+        for name in ("text", "archive"):
+            self.assertEqual((self.project/self.call("path", name)/"data.txt").read_bytes(), data)
+        self.call("install", "--offline")
+        self.call("verify")
+
+
+if __name__ == "__main__":
+    unittest.main()

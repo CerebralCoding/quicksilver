@@ -40,3 +40,17 @@ Use `QPK_INSTALL_DIR` to override the default ~/.local/bin. Source builds requir
 4. If a replacement fails, inspect the current store before taking action. Use `qpk rollback` to restore a previous complete install and lock without network access. Restore matching manifest, recipe and patch sources from version control and verify again. Runtime versions have a separate `qpk runtime rollback <version>` command.
 
 These checks do not certify execution of arbitrary upstream builds, native AMD or NVIDIA hardware, or isolation between incompatible native libraries in the same process.
+
+## Add local and URL dependencies
+
+```sh
+qpk add ../math
+qpk add "/opt/project with spaces/codec" --name codec
+qpk add file:///opt/my%20libs/audio --name audio
+qpk add path:../monorepo//packages/core --name core
+qpk add ../assets/terms.txt --kind asset
+qpk add "https://example.org/archive.tar.gz//project/pkg#sha256=$SHA256" --name pkg
+qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
+```
+
+Use a known digest from the publisher. A direct file needs license evidence, for example an SPDX header in a supported text file. The archive form extracts the named subdirectory. Local directories are copied, so edits to the installed copy do not edit the source. Use a full install before frozen replay when only some roots have been installed.

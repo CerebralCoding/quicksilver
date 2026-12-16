@@ -76,6 +76,7 @@ jobs:
           bash scripts/test-qpk-graph.sh
           bash scripts/test-adapters.sh
           bash scripts/test-qpk-selection.sh
+          python3 scripts/test-qpk-sources.py
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
           bash packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
           bash packages/quickpack/src/resolution_test.sh "$PWD/zig-out/bin/qpk"

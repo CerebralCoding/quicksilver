@@ -42,7 +42,7 @@ const USAGE =
     \\                                           Custom Git server (HTTPS or SSH)
     \\      https://host/file.tar.gz[//subdir][#sha256=...]
     \\                                           Direct URL asset or archive subdir
-    \\      path:../local-pkg[//subdir]          Local directory or monorepo subdir package
+    \\      ../local-pkg | /absolute/path | file:///path | path:../local-pkg[//subdir]          Local directory or monorepo subdir package
     \\  qpk remove <name>                        Remove dependency from quickpack.yaml
     \\  qpk approve <name> [--endpoint <ep>] [--recipe <path>]   Grant a local permit for these exact build inputs
     \\  qpk install | i [name|spec...] [--frozen] [--offline] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
@@ -340,9 +340,21 @@ fn cmdAdd(
     _ = m.removeDep(dep.name);
     try m.deps.append(allocator, dep);
     dep_owned = false;
-    try writeManifest(allocator, io, &m);
-    std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
-
+    const before = try std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(before);
+    const proposed = try m.serialize(allocator);
+    defer allocator.free(proposed);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = proposed });
+    errdefer {
+        // Never overwrite edits made while a fetch was in progress.
+        if (std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024))) |now| {
+            defer allocator.free(now);
+            if (std.mem.eql(u8, now, proposed)) {
+                std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = before }) catch
+                    std.debug.print("qpk: failed to restore quickpack.yaml\n", .{});
+            }
+        } else |_| {}
+    }
     if (!no_install) {
         if (explicit_ep) |ep| {
             try cmdInstallWithMode(allocator, io, env_map, &.{ "--endpoint", ep, dep_name }, false);
@@ -350,6 +362,8 @@ fn cmdAdd(
             try cmdInstallWithMode(allocator, io, env_map, &.{dep_name}, false);
         }
     }
+    std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
+
 }
 
 fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -465,6 +479,13 @@ fn cmdInstallWithMode(
     var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
+    for (filter_names.items) |name| {
+        const dep = m.findDepConst(name) orelse {
+            std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
+            return error.UnknownDependency;
+        };
+        if (!dep.matchesEndpoint(rc.probe.endpoint)) return error.UnsupportedEndpoint;
+    }
     const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
     var expected_fingerprint: ?[64]u8 = null;
     if (locked_mode) {

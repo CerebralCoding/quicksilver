@@ -874,8 +874,24 @@ pub fn installDepWithOptions(
                 computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}//{s}", .{ src_p, subdir });
             } else {
-                cwd.deleteTree(io, install_rel) catch {};
-                try runCmd(io, &.{ "cp", "-R", "-P", "--", src_p, install_rel }, .inherit);
+                const source_real = try realpathAlloc(allocator, src_p);
+                defer allocator.free(source_real);
+                const parent_real = try realpathAlloc(allocator, parent_dir);
+                defer allocator.free(parent_real);
+                if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
+                const src_z = try allocator.dupeSentinel(u8, src_p, 0);
+                defer allocator.free(src_z);
+                const kind = lstatFileTypeZ(src_z.ptr) orelse return FetchError.MissingSourceField;
+                cwd.deleteTree(io, install_rel) catch return FetchError.IoFailed;
+                if (kind == std.c.S.IFREG) {
+                    cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
+                    const dest = try childPath(allocator, install_rel, std.fs.path.basename(src_p));
+                    defer allocator.free(dest);
+                    try runCmd(io, &.{ "cp", "-P", "--", src_p, dest }, .inherit);
+                    url_dest_file = try allocator.dupe(u8, dest);
+                } else if (kind == std.c.S.IFDIR) {
+                    try runCmd(io, &.{ "cp", "-R", "-P", "--", src_p, install_rel }, .inherit);
+                } else return FetchError.PathEscape;
                 try runParanoidScan(allocator, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
             }
@@ -1948,7 +1964,13 @@ pub fn installTransactional(
         allocator.free(e.install_path);
         e.install_path = logical;
     }
-    lf.resolution = if (filter.len == 0)
+    // A filtered operation can still cover the entire active project.
+    const complete = for (m.deps.items) |*d| {
+        if (!d.matchesEndpoint(endpoint)) continue;
+        const e = lf.findEntry(d.name) orelse break false;
+        if (!e.hasRequester(m.name) or e.kind != d.kind or e.source != d.source) break false;
+    } else true;
+    lf.resolution = if (complete)
         try lf.fingerprint(m, endpoint, options.device, options.run_builds, options.recipe_digest)
     else
         null;
