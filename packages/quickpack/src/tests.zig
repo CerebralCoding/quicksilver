@@ -2053,7 +2053,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
             \\gpu_cores: 80
             \\unified_memory: true
             \\features: [nax_int8, nax_bf16, metal4]
-            \\tags: [eigen-mac512, m5-ultra]
+            \\tags: [qualification-host, m5-ultra]
             \\
         ,
     });
@@ -2088,7 +2088,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
         \\  min_gpu_cores: 64
         \\  unified_memory: true
         \\  required_features: [nax_int8, nax_bf16, metal4]
-        \\  required_tags: [eigen-mac512]
+        \\  required_tags: [qualification-host]
         \\
     ;
     var r_cap = try recipe.Recipe.parseFromYaml(alloc, cap_recipe_yaml, null);

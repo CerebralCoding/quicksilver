@@ -1,5 +1,5 @@
 //! Live Apple Silicon Metal + Metal 4.0 NAX GPU verification suite for Quicksilver.
-//! Run ONLY on Apple Silicon GPU target hosts (e.g., `eigen-mac512-1`).
+//! Run ONLY on Apple Silicon GPU target hosts (e.g., `qualification-host-1`).
 
 const std = @import("std");
 const qs = @import("quicksilver");

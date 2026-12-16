@@ -15,9 +15,9 @@ const qd = @import("quickdevice");
 const testing = std.testing;
 
 const M5_ULTRA_YAML =
-    \\# Host hardware profile for eigen-mac512-1
+    \\# Host hardware profile for qualification-host-1
     \\schema_version: 1
-    \\name: eigen-mac512-1
+    \\name: qualification-host-1
     \\device_id: apple-m5-ultra-80c
     \\chip: "Apple M5 Ultra"
     \\vendor: apple
@@ -42,7 +42,7 @@ const M5_ULTRA_YAML =
     \\  - int8
     \\  - flash_attn
     \\tags:
-    \\  - eigen-mac512
+    \\  - qualification-host
     \\  - studio
     \\  - headless
     \\  - quant-hint8
@@ -114,7 +114,7 @@ test "quickdevice.yaml: parse, clone, predicates, JSON, and byte-identical YAML 
     defer p.deinit(alloc);
 
     try testing.expectEqual(@as(u32, 1), p.schema_version);
-    try testing.expectEqualStrings("eigen-mac512-1", p.name);
+    try testing.expectEqualStrings("qualification-host-1", p.name);
     try testing.expectEqualStrings("apple-m5-ultra-80c", p.device_id);
     try testing.expectEqualStrings("Apple M5 Ultra", p.chip);
     try testing.expectEqual(qd.Vendor.apple, p.vendor);
@@ -139,7 +139,7 @@ test "quickdevice.yaml: parse, clone, predicates, JSON, and byte-identical YAML 
     try testing.expect(p.hasFeature("NAX_BF16"));
     try testing.expect(!p.hasFeature("fp4"));
 
-    try testing.expect(p.hasTag("eigen-mac512"));
+    try testing.expect(p.hasTag("qualification-host"));
     try testing.expect(p.hasTag("quant-hint8"));
     try testing.expect(!p.hasTag("rdna4-dev"));
 
@@ -195,7 +195,7 @@ test "quickdevice.yaml: device wrapper, tab rejection, and declared-over-probed 
 
     const overlay_yaml =
         \\# User host declaration in ~/.quickdevice/device.yaml
-        \\name: eigen-mac512-prod
+        \\name: qualification-host-prod
         \\vram_gb: 512
         \\add_features: [custom_kernel_v2]
         \\add_tags: [ci-primary, deterministic]
@@ -208,7 +208,7 @@ test "quickdevice.yaml: device wrapper, tab rejection, and declared-over-probed 
     defer merged.deinit(alloc);
 
     // Overridden scalar & override map key:
-    try testing.expectEqualStrings("eigen-mac512-prod", merged.name);
+    try testing.expectEqualStrings("qualification-host-prod", merged.name);
     try testing.expectEqualStrings("128", merged.getOverride("QWEN4_TILE_M").?);
     // Preserved untouched probed fields:
     try testing.expectEqualStrings("apple-m5-ultra-80c", merged.device_id);
@@ -218,7 +218,7 @@ test "quickdevice.yaml: device wrapper, tab rejection, and declared-over-probed 
     // Additive features & tags preserved originals + added new ones:
     try testing.expect(merged.hasFeature("nax_int8"));
     try testing.expect(merged.hasFeature("custom_kernel_v2"));
-    try testing.expect(merged.hasTag("eigen-mac512"));
+    try testing.expect(merged.hasTag("qualification-host"));
     try testing.expect(merged.hasTag("ci-primary"));
     try testing.expect(merged.hasTag("deterministic"));
 }
@@ -325,7 +325,7 @@ test "quickdevice.matcher: glob, feature, VRAM, core, endpoint matching and dete
     ;
     // Recipe 3: Exact M5 Ultra 512 GB studio host with required tag
     const recipe_m5_exact =
-        \\recipe: eigen-mac512-hint8
+        \\recipe: qualification-host-hint8
         \\target:
         \\  device_id: apple-m5-ultra-80c
         \\  chip: "Apple M5 Ultra"
@@ -339,7 +339,7 @@ test "quickdevice.matcher: glob, feature, VRAM, core, endpoint matching and dete
         \\  min_gpu_cores: 80
         \\  unified_memory: true
         \\  required_features: [nax_int8, nax_bf16, flash_attn]
-        \\  required_tags: [eigen-mac512, quant-hint8]
+        \\  required_tags: [qualification-host, quant-hint8]
         \\
     ;
     // Recipe 4: AMD RDNA 4 gfx1201 recipe
@@ -441,7 +441,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_feature(handle, "fp4", "fp4".len));
     try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(handle, "metal4", "metal4".len));
     try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_endpoint(handle, "rdna4", "rdna4".len));
-    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_tag(handle, "eigen-mac512", "eigen-mac512".len));
+    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_tag(handle, "qualification-host", "qualification-host".len));
 
     // Null argument safety.
     try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(null, "nax_int8", 8));

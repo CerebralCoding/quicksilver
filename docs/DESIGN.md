@@ -153,7 +153,7 @@ Six gaps separate today's Phase 1 runtime from production serving across Apple, 
 <details>
 <summary>1. Extended M5 Ultra Baseline Table and Run Log IDs</summary>
 
-Additional 2026-12-14 baselines measured on `eigen-mac512-1` (80-core Apple M5 Ultra, 512 GB):
+Additional 2026-12-14 baselines measured on `qualification-host-1` (80-core Apple M5 Ultra, 512 GB):
 
 | Comparable Workload | Control (`oMLX 0.8.5 · oQ4e-mtp`) | Current Patched Target (`PR 1785`) | Quicksilver Target | Source Run IDs |
 |---|---|---|---|---|
@@ -244,4 +244,4 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 - `qwen4_hint8` plugin (`opt-wave23-stacked` & `feat/quicksilver-metal`): `/Users/davidtai/projects/OpensourceWTF/.worktrees/cs/feat-quicksilver-metal/plugins/qwen4_hint8/`
 - `turbonax` kernel library (`opt-gdn-inplace`): `/Users/davidtai/projects/OpensourceWTF/.worktrees/turbonax/opt-gdn-inplace/`
 - Precedent Obj-C Metal shim in CI: `plugins/turboexl3_glm53f/build.zig` and `plugins/turboexl3_glm53f/src/csrc/glm53f_gpu_warm.m`
-- M5 Ultra 512 GB baseline config and runs (`eigen-mac512-1`, 2026-12-14): `qwen4_hint4l.env` and `eigen-mac512-1:~/qwen4-work/final-bench/results/` (`000000870`, `000000874`, `000000875`, `000000877`, `000000878`, `000000882`, `000000883`)
+- M5 Ultra 512 GB baseline config and runs (`qualification-host-1`, 2026-12-14): `qwen4_hint4l.env` and `qualification-host-1:~/qwen4-work/final-bench/results/` (`000000870`, `000000874`, `000000875`, `000000877`, `000000878`, `000000882`, `000000883`)
