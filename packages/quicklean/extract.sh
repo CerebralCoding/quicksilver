@@ -14,7 +14,7 @@ ops="$src/metal/qs_ops.metal"
 dump() {
     xcrun -sdk macosx metal -std=metal3.2 -fsyntax-only \
         -Xclang -ast-dump=json -Xclang -ast-dump-filter -Xclang qs_ "$1" |
-        jq -L ast/vendor/zigmetal -c -f ast/metal.jq >"$2"
+        jq -L ast/vendor/metalean -c -f ast/metal.jq >"$2"
 }
 generate() {
     "$work/extract" "$1" "$work" "$2" "$3" "$4" "$5"
