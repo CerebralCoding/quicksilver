@@ -8,7 +8,7 @@ toolchain:
   quicksilver: main
   repo: https://github.com/quicksilver-ai/quicksilver
 scripts:
-  build: lake build
+  build: cd quicksilver && lake build
   test: bash check.sh
   extract: bash extract.sh --check
   regenerate: bash extract.sh --write
