@@ -49,3 +49,17 @@ cp quickpack.lock before
 cmp before quickpack.lock
 "$qpk" verify
 echo 'Flat versions, deduplication, deep chain, cycle and lock replay passed'
+# A shared child survives its first parent. Removing the last parent drops
+# its slot and removing the only root of a cycle drops the entire cycle.
+one=$("$qpk" path shared --from a1)
+two=$("$qpk" path shared --from a2)
+"$qpk" remove a1
+test ! -d .quickpack/libs/a1
+test "$one" = "$("$qpk" path shared --from b1)"
+"$qpk" remove b1
+test ! -d "$one"
+test "$two" = "$("$qpk" path shared --from a2)"
+"$qpk" remove chain0
+test ! -d .quickpack/libs/chain70
+"$qpk" install --offline
+"$qpk" verify

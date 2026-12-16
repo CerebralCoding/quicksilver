@@ -368,7 +368,7 @@ fn cmdAdd(
 
 }
 
-fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
     if (args.len == 0) return error.InvalidArgs;
     var m = try readManifest(allocator, io);
     defer m.deinit();
@@ -376,7 +376,24 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8)
         std.debug.print("qpk: dependency '{s}' not found\n", .{args[0]});
         return error.NotFound;
     }
+    const resolution = @import("resolution.zig");
+    var lock = try resolution.load(allocator, io, false);
+    defer lock.deinit();
+    const cwd = std.Io.Dir.cwd();
+    const before = try cwd.readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(before);
     try writeManifest(allocator, io, &m);
+    errdefer cwd.writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = before }) catch {};
+    if (lock.findEntry(args[0]) != null) {
+        var rc = try collectAndApplyRecipes(allocator, io, env, &m, &.{}, null, null);
+        defer rc.deinit(allocator);
+        const inputs = try resolution.prepare(&m, env.get("QPK_RECIPES") orelse "", &.{});
+        _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
+            .remove_root = args[0],
+            .device = rc.probe.device,
+            .recipe_digest = inputs,
+        });
+    }
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ args[0], manifest.MANIFEST_FILE });
 }
 
@@ -1554,7 +1571,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "rm")) {
-        try cmdRemove(gpa, io, rest);
+        try cmdRemove(gpa, io, init.environ_map, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "approve")) {

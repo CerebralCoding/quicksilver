@@ -64,6 +64,7 @@ pub const InstallOptions = struct {
     run_builds: bool = false,
     request: ?*approval.Request = null,
     enforce_approval: bool = false,
+    remove_root: ?[]const u8 = null,
     device: ?[]const u8 = null,
     expected_fingerprint: ?[64]u8 = null,
     recipe_digest: [32]u8 = @splat(0),
@@ -1908,6 +1909,49 @@ fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lockfile
     }
 }
 
+// Compute reachability from project edges, not reference counts. An orphaned
+// cycle can still have positive inbound counts at every node.
+fn removeRoot(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const u8, removed: []const u8, stage: []const u8) !usize {
+    var reachable: std.StringArrayHashMapUnmanaged(void) = .empty;
+    try reachable.put(a, project, {});
+    var at: usize = 0;
+    while (at < reachable.count()) : (at += 1) {
+        const parent = reachable.keys()[at];
+        for (lf.entries.items) |*e| {
+            if (std.mem.eql(u8, parent, project) and std.mem.eql(u8, e.name, removed)) continue;
+            if (e.hasRequester(parent)) try reachable.put(a, e.name, {});
+        }
+    }
+    const cwd = std.Io.Dir.cwd();
+    for (lf.entries.items) |*e| {
+        var i = e.required_by.items.len;
+        while (i != 0) {
+            i -= 1;
+            const parent = e.required_by.items[i];
+            const drop = std.mem.eql(u8, parent, project) and std.mem.eql(u8, e.name, removed);
+            if (drop or !reachable.contains(parent)) lf.allocator.free(e.required_by.orderedRemove(i));
+        }
+        if (e.required_by.items.len == 0) {
+            const path = try childPath(a, try childPath(a, stage, e.kind.storeSubdir()), e.name);
+            if (!manifest.isSafeName(e.name)) return error.InvalidPath;
+            try cwd.deleteTree(io, path);
+        } else {
+            e.transitive = !e.hasRequester(project);
+        }
+    }
+    const before = lf.entries.items.len;
+    lf.pruneUnvisited();
+    // Plugin copies must not outlive their source packages.
+    try cwd.deleteTree(io, try childPath(a, stage, "plugins"));
+    try cwd.createDirPath(io, try childPath(a, stage, "plugins"));
+    for (lf.entries.items) |*e| {
+        if (e.kind != .kernel) continue;
+        const path = try childPath(a, try childPath(a, stage, e.kind.storeSubdir()), e.name);
+        try wireSharedLibsIn(a, io, stage, path, "plugins");
+    }
+    return before - lf.entries.items.len;
+}
+
 pub fn installTransactional(
     allocator: Allocator,
     io: std.Io,
@@ -1948,7 +1992,7 @@ pub fn installTransactional(
 
     // Start from pristine sources on every full install, including local
     // dependencies whose patches have already been applied in the live tree.
-    if (filter.len != 0) {
+    if (filter.len != 0 or options.remove_root != null) {
         try runCmd(io, &.{ "cp", "-R", "-P", "--", live, stage }, .inherit);
     } else {
         lf.clearRequesters();
@@ -1959,7 +2003,10 @@ pub fn installTransactional(
     var opts = options;
     opts.store_root = stage;
     opts.enforce_approval = true;
-    const count = try installManifestDeps(allocator, io, m, lf, filter, endpoint, opts);
+    const count = if (options.remove_root) |name|
+        try removeRoot(a, io, lf, m.name, name, stage)
+    else
+        try installManifestDeps(allocator, io, m, lf, filter, endpoint, opts);
     if (filter.len == 0) lf.pruneUnvisited();
     try verifyGeneration(allocator, stage, lf);
 

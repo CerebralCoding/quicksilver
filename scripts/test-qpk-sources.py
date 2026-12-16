@@ -52,6 +52,19 @@ class Inputs(unittest.TestCase):
         self.call("install", "math")
         self.call("install", "--frozen")
 
+    def test_remove_offline(self):
+        self.call("add", "../math")
+        self.call("add", "../math", "--name", "second")
+        self.lib.rename(self.lib.parent/"missing")
+        self.call("remove", "math")
+        self.call("path", "math", reject=True)
+        self.assertFalse((self.project/".quickpack/libs/math").exists())
+        self.assertTrue((self.project/".quickpack/libs/second").is_dir())
+        self.call("install", "--offline")
+        self.call("remove", "second")
+        self.call("verify")
+        self.call("install", "--offline")
+
     def test_typo(self):
         self.call("install", "typo", reject=True)
         self.assertFalse((self.project/"quickpack.lock").exists())
