@@ -95,9 +95,13 @@ theorem packed_nibble (j : Nat) : j / 8 * 32 + j % 8 * 4 = j * 4 ∧
 theorem packed_byte (j : Nat) : j / 4 * 32 + j % 4 * 8 = j * 8 ∧
     j % 4 * 8 + 8 ≤ 32 := by omega
 
-theorem rms_order (w x total width eps : α) :
+-- Compare both compiler-derived Metal epilogues to the executable Zig reference.
+-- Keep the independent specification so synchronized drift also fails.
+theorem rms_order (w x inv total width eps : α) :
+    rmsScale op w x inv = zigRmsScale op w x inv ∧
+    rmsVectorScale op w x inv = zigRmsScale op w x inv ∧
     rmsScale op w x (rmsInv op total width eps) =
-    op.mul w (op.T (op.mul x (op.rsqrt (op.add (op.div total width) eps)))) := by rfl
+    op.mul w (op.T (op.mul x (op.rsqrt (op.add (op.div total width) eps)))) := by exact ⟨rfl, rfl, rfl⟩
 
 theorem rope_order (x y c s : α) :
     (rotateLeft op x y c s, rotateRight op x y c s) =
