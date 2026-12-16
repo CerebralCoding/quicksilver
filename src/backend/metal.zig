@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
+const precompiled_metallibs = @import("precompiled_metallibs");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -27,6 +28,7 @@ pub const c = struct {
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
     pub extern "c" fn qs_device_info(dev: ?*anyopaque, out_info: *QsDeviceInfo) c_int;
+    pub extern "c" fn qs_device_arch_name(dev: ?*anyopaque, out_buf: [*]u8, cap: usize) c_int;
 
     pub extern "c" fn qs_queue_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_queue_release(queue: ?*anyopaque) void;
@@ -40,6 +42,15 @@ pub const c = struct {
     pub extern "c" fn qs_buffer_release(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_contents(buf: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_buffer_length(buf: ?*anyopaque) usize;
+
+    pub extern "c" fn qs_library_register_precompiled(
+        source_sha256: *const [32]u8,
+        lang_ver: u32,
+        math_mode: c_int,
+        metallib_bytes: [*]const u8,
+        metallib_len: usize,
+    ) c_int;
+    pub extern "c" fn qs_library_precompiled_count() c_int;
 
     pub extern "c" fn qs_pipeline_compile(
         dev: ?*anyopaque,
@@ -60,6 +71,21 @@ pub const c = struct {
     pub extern "c" fn qs_cmdbuf_begin(queue: ?*anyopaque, unretained: c_int) ?*anyopaque;
     pub extern "c" fn qs_cmdbuf_wait_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
     pub extern "c" fn qs_cmdbuf_signal_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
+    pub extern "c" fn qs_cmdbuf_blit_copy(
+        cb: ?*anyopaque,
+        src_buf: ?*anyopaque,
+        src_off: usize,
+        dst_buf: ?*anyopaque,
+        dst_off: usize,
+        len: usize,
+    ) c_int;
+    pub extern "c" fn qs_cmdbuf_blit_fill(
+        cb: ?*anyopaque,
+        dst_buf: ?*anyopaque,
+        dst_off: usize,
+        len: usize,
+        value: u8,
+    ) c_int;
 
     pub extern "c" fn qs_cmdbuf_begin_compute(cb: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_cmdbuf_begin_compute_concurrent(cb: ?*anyopaque) ?*anyopaque;
@@ -94,7 +120,40 @@ pub const c = struct {
     pub extern "c" fn qs_cmdbuf_release(cb: ?*anyopaque) void;
 };
 
+var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
+var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+
+/// Register all build-time AOT precompiled `.metallib` archives with the Metal C runtime.
+/// Zero Metal API calls; safe before `MTLCreateSystemDefaultDevice()`, thread-safe, and idempotent.
+pub fn registerPrecompiledLibraries() void {
+    if (comptime !is_macos) return;
+    if (g_precompiled_registered.load(.acquire) != 0) return;
+    _ = std.c.pthread_mutex_lock(&g_precompiled_reg_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_precompiled_reg_mu);
+    if (g_precompiled_registered.load(.monotonic) != 0) return;
+    for (precompiled_metallibs.entries) |entry| {
+        if (entry.metallib.len == 0) continue;
+        _ = c.qs_library_register_precompiled(
+            &entry.source_sha256,
+            entry.lang_ver,
+            entry.math_mode,
+            entry.metallib.ptr,
+            entry.metallib.len,
+        );
+    }
+    g_precompiled_registered.store(1, .release);
+}
+
+/// Number of AOT precompiled `.metallib` entries registered in the Metal runtime.
+pub fn precompiledLibraryCount() usize {
+    if (comptime !is_macos) return 0;
+    registerPrecompiledLibraries();
+    const n = c.qs_library_precompiled_count();
+    return if (n > 0) @intCast(n) else 0;
+}
+
 fn deviceInitDefault(out_info: *hal.DeviceInfo) Error!*anyopaque {
+    registerPrecompiledLibraries();
     const raw = c.qs_device_default() orelse return Error.NoMetalDevice;
     var raw_info: c.QsDeviceInfo = undefined;
     if (c.qs_device_info(raw, &raw_info) != 0) {
@@ -126,6 +185,50 @@ fn deviceRelease(dev: *anyopaque) void {
 
 fn streamCreate(dev: *anyopaque) Error!*anyopaque {
     return c.qs_queue_create(dev) orelse Error.QueueCreateFailed;
+}
+
+pub fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
+    if (out.len == 0) return "";
+    if (comptime is_macos) {
+        const n = c.qs_device_arch_name(dev_raw, out.ptr, out.len);
+        if (n <= 0) return "";
+        const len: usize = @min(@as(usize, @intCast(n)), out.len - 1);
+        return out[0..len];
+    }
+    return "";
+}
+
+pub fn blitCopy(
+    cb_raw: *anyopaque,
+    src_buf: *anyopaque,
+    src_off: usize,
+    dst_buf: *anyopaque,
+    dst_off: usize,
+    len: usize,
+) Error!void {
+    if (comptime is_macos) {
+        if (c.qs_cmdbuf_blit_copy(cb_raw, src_buf, src_off, dst_buf, dst_off, len) != 0) {
+            return Error.EncoderBeginFailed;
+        }
+        return;
+    }
+    return Error.UnsupportedOperation;
+}
+
+pub fn blitFill(
+    cb_raw: *anyopaque,
+    dst_buf: *anyopaque,
+    dst_off: usize,
+    len: usize,
+    value: u8,
+) Error!void {
+    if (comptime is_macos) {
+        if (c.qs_cmdbuf_blit_fill(cb_raw, dst_buf, dst_off, len, value) != 0) {
+            return Error.EncoderBeginFailed;
+        }
+        return;
+    }
+    return Error.UnsupportedOperation;
 }
 
 pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
@@ -202,6 +305,7 @@ fn kernelCompile(
     math_mode: MathMode,
 ) Error!hal.CompiledKernel {
     if (lang != .msl) return Error.UnsupportedOperation;
+    registerPrecompiledLibraries();
     var max_tg: u32 = 0;
     var simd_w: u32 = 0;
     const pso = c.qs_pipeline_compile(

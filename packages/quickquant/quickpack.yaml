@@ -1,0 +1,27 @@
+package:
+  name: quickquant
+  version: 0.1.0
+  kind: lib
+  description: "Standalone 27-Format LLM Quantization, Calibration (GPTQ/AWQ), GGUF/Safetensors Conversion & KLD Evaluation Suite (qquant) for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/bin/qquant
+    symbol: main
+    build: zig build qquant -Doptimize=ReleaseFast
+  metal:
+    library: zig-out/bin/qquant
+    symbol: main
+    build: zig build qquant -Doptimize=ReleaseFast
+  cpu:
+    library: zig-out/bin/qquant
+    symbol: main
+    build: zig build qquant -Doptimize=ReleaseFast
+
+scripts:
+  build: zig build qquant -Doptimize=ReleaseFast
+  test: zig build test

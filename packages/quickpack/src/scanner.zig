@@ -163,15 +163,28 @@ const KNOWN_TEXT_EXTS = [_][]const u8{
     ".rb",
     ".pl",
     ".zig",
+    ".zon",
+    ".rs",
     ".c",
     ".h",
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".hpp",
+    ".hh",
+    ".hxx",
     ".m",
     ".mm",
+    ".swift",
     ".metal",
+    ".cmake",
+    ".mk",
     ".toml",
     ".json",
     ".yaml",
     ".yml",
+    ".patch",
+    ".diff",
     ".md",
     ".txt",
 };
@@ -190,7 +203,28 @@ fn isUnsafeWeightExt(path: []const u8) bool {
     return false;
 }
 
+fn pathBasename(path: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path;
+}
+
+fn isCargoBuildScript(path: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(pathBasename(path), "build.rs");
+}
+
+fn isCMakeFile(path: []const u8) bool {
+    const base = pathBasename(path);
+    return std.ascii.eqlIgnoreCase(base, "CMakeLists.txt") or std.ascii.endsWithIgnoreCase(base, ".cmake");
+}
+
+fn isMakefile(path: []const u8) bool {
+    const base = pathBasename(path);
+    return std.ascii.eqlIgnoreCase(base, "Makefile") or
+        std.ascii.eqlIgnoreCase(base, "GNUmakefile") or
+        std.ascii.endsWithIgnoreCase(base, ".mk");
+}
+
 fn isKnownTextExt(path: []const u8) bool {
+    if (isMakefile(path) or isCMakeFile(path)) return true;
     for (KNOWN_TEXT_EXTS) |ext| {
         if (std.ascii.endsWithIgnoreCase(path, ext)) return true;
     }
@@ -389,6 +423,128 @@ fn ruleMatchesLine(line: []const u8, rule: PatternRule) bool {
     return false;
 }
 
+/// Detect suspicious `Command::new(...)` shell/network invocations inside Cargo `build.rs`.
+fn matchesCargoHostileCommand(line: []const u8) bool {
+    const key = "Command::new";
+    var pos: usize = 0;
+    while (indexOfPosIgnoreCase(line, pos, key)) |idx| {
+        var j = idx + key.len;
+        while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
+        if (j < line.len and line[j] == '(') {
+            j += 1;
+            while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
+            if (j < line.len and line[j] == '"') {
+                const start = j + 1;
+                if (std.mem.indexOfScalarPos(u8, line, start, '"')) |end| {
+                    const prog = pathBasename(line[start..end]);
+                    const hostile_progs = [_][]const u8{
+                        "sh", "bash", "zsh", "curl", "wget", "nc", "ncat", "python", "python3", "perl", "powershell", "cmd",
+                    };
+                    for (hostile_progs) |hp| {
+                        if (std.ascii.eqlIgnoreCase(prog, hp)) return true;
+                    }
+                }
+            }
+        }
+        pos = idx + 1;
+    }
+    return false;
+}
+
+/// Detect `file(DOWNLOAD ...)` inside CMakeLists.txt / *.cmake.
+fn matchesCmakeFileDownload(line: []const u8) bool {
+    var pos: usize = 0;
+    while (indexOfPosIgnoreCase(line, pos, "file")) |idx| {
+        const ok_start = idx == 0 or !isIdentChar(line[idx - 1]);
+        if (ok_start) {
+            var j = idx + 4;
+            while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
+            if (j < line.len and line[j] == '(') {
+                j += 1;
+                while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
+                if (startsWithIgnoreCase(line[j..], "DOWNLOAD")) {
+                    const after = j + "DOWNLOAD".len;
+                    if (after >= line.len or !isIdentChar(line[after])) return true;
+                }
+            }
+        }
+        pos = idx + 1;
+    }
+    return false;
+}
+
+/// Detect `execute_process(... curl/wget/sh ...)` or `COMMAND <curl|wget|sh|bash|...>` in CMake files.
+fn matchesCmakeHostileCommand(line: []const u8) bool {
+    const has_exec = indexOfPosIgnoreCase(line, 0, "execute_process") != null;
+    const has_cmd = ruleMatchesLine(line, .{ .needle = "COMMAND", .severity = .high, .rule = "cmake-hostile-command", .require_word_start = true, .require_word_end = true, .ignore_case = true });
+    if (!has_exec and !has_cmd) return false;
+
+    const hostile_tokens = [_][]const u8{
+        "curl", "wget", "/bin/sh", "/bin/bash", "bash", "zsh", "ncat", "python", "python3", "perl", "base64",
+    };
+    for (hostile_tokens) |tok| {
+        if (ruleMatchesLine(line, .{ .needle = tok, .severity = .high, .rule = "cmake-hostile-command", .require_word_start = true, .require_word_end = true, .ignore_case = true })) {
+            return true;
+        }
+    }
+    // Match standalone `sh` token after `COMMAND` or inside `execute_process(...)`.
+    if (ruleMatchesLine(line, .{ .needle = "sh", .severity = .high, .rule = "cmake-hostile-command", .require_word_start = true, .require_word_end = true, .ignore_case = false })) {
+        return true;
+    }
+    return false;
+}
+
+fn scanBuildScriptLine(report: *ScanReport, path: []const u8, line_no: usize, line: []const u8, capped: []const u8) !void {
+    if (isCargoBuildScript(path)) {
+        if (matchesCargoHostileCommand(line)) {
+            try report.addFinding(.high, path, line_no, "cargo-build-shell", capped);
+        }
+        const cargo_high_rules = [_]PatternRule{
+            .{ .needle = "std::net::", .severity = .high, .rule = "cargo-build-network" },
+            .{ .needle = "TcpStream", .severity = .high, .rule = "cargo-build-network", .require_word_start = true, .require_word_end = true },
+            .{ .needle = "UdpSocket", .severity = .high, .rule = "cargo-build-network", .require_word_start = true, .require_word_end = true },
+            .{ .needle = "reqwest::", .severity = .high, .rule = "cargo-build-network" },
+            .{ .needle = "ureq::", .severity = .high, .rule = "cargo-build-network" },
+            .{ .needle = "env::vars(", .severity = .high, .rule = "cargo-build-env-exfil" },
+            .{ .needle = "env::vars_os(", .severity = .high, .rule = "cargo-build-env-exfil" },
+        };
+        for (cargo_high_rules) |rule| {
+            if (ruleMatchesLine(line, rule)) {
+                try report.addFinding(rule.severity, path, line_no, rule.rule, capped);
+            }
+        }
+        if (ruleMatchesLine(line, .{ .needle = "Command::new(", .severity = .medium, .rule = "cargo-build-exec" }) or
+            ruleMatchesLine(line, .{ .needle = "std::process::Command", .severity = .medium, .rule = "cargo-build-exec" }))
+        {
+            try report.addFinding(.medium, path, line_no, "cargo-build-exec", capped);
+        }
+    } else if (isCMakeFile(path)) {
+        if (matchesCmakeFileDownload(line)) {
+            try report.addFinding(.high, path, line_no, "cmake-download", capped);
+        }
+        if (matchesCmakeHostileCommand(line)) {
+            try report.addFinding(.high, path, line_no, "cmake-hostile-command", capped);
+        } else if (indexOfPosIgnoreCase(line, 0, "execute_process") != null) {
+            try report.addFinding(.medium, path, line_no, "cmake-execute-process", capped);
+        }
+    } else if (isMakefile(path)) {
+        const mk_rules = [_]PatternRule{
+            .{ .needle = "curl ", .severity = .high, .rule = "makefile-network-fetch", .require_word_start = true },
+            .{ .needle = "wget ", .severity = .high, .rule = "makefile-network-fetch", .require_word_start = true },
+            .{ .needle = "bash -c", .severity = .high, .rule = "makefile-shell-exec", .require_word_start = true },
+            .{ .needle = "/bin/bash -c", .severity = .high, .rule = "makefile-shell-exec" },
+            .{ .needle = "sh -c", .severity = .high, .rule = "makefile-shell-exec", .require_word_start = true },
+            .{ .needle = "/bin/sh -c", .severity = .high, .rule = "makefile-shell-exec" },
+            .{ .needle = "zsh -c", .severity = .high, .rule = "makefile-shell-exec", .require_word_start = true },
+        };
+        for (mk_rules) |rule| {
+            if (ruleMatchesLine(line, rule)) {
+                try report.addFinding(rule.severity, path, line_no, rule.rule, capped);
+            }
+        }
+    }
+}
+
 fn scanLine(report: *ScanReport, path: []const u8, line_no: usize, line: []const u8) !void {
     const snippet = std.mem.trim(u8, line, " \t\r");
     const capped = snippet[0..@min(snippet.len, 120)];
@@ -404,6 +560,7 @@ fn scanLine(report: *ScanReport, path: []const u8, line_no: usize, line: []const
             try report.addFinding(rule.severity, path, line_no, rule.rule, capped);
         }
     }
+    try scanBuildScriptLine(report, path, line_no, line, capped);
 }
 
 /// Scan an in-memory buffer for paranoid supply-chain rules (also used by unit tests).

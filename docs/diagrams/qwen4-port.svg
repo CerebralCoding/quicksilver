@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 856" role="img" aria-labelledby="title desc">
+<title id="title">Qwen4 on Quicksilver Metal</title>
+<desc id="desc">Stock mlx-serve calls the Qwen4 plugin. Qwen4 and TurboNAX share one SDK wrapper. Legacy MLX, selected graph replay and native Quicksilver execution are alternatives. Native execution owns weights, replay and per-slot state. The host receives newly constructed output arrays.</desc>
+<defs>
+ <marker id="arrow" orient="auto" markerWidth="7" markerHeight="7" refX="6" refY="3.5"><path d="M0 0L7 3.5L0 7Z" fill="#476178"/></marker>
+ <style>
+ text{font-family:Arial,Helvetica,sans-serif;fill:#122f47} .title{font-size:34px;font-weight:bold;letter-spacing:-1px} .tag{font-size:14px;font-weight:bold;letter-spacing:2px;fill:#526b80}
+ .h{font-size:21px;font-weight:bold} .body{font-size:17px;fill:#39566c} .mono{font:15px Menlo,monospace;fill:#34566f}
+ .white{fill:white}.sea{fill:#056c5e}.box{fill:white;stroke:#cad7df;stroke-width:1.5}.line{fill:none;stroke:#476178;stroke-width:2;marker-end:url(#arrow)}
+ </style>
+</defs>
+<rect width="1200" height="856" fill="#f4f7fa"/>
+<text x="44" y="40" class="tag">QWEN4  /  METAL PORT                                      </text>
+<text x="1156" y="40" class="tag" text-anchor="end">SOURCE MAP   ·   15 DEC 2026</text>
+<text x="44" y="87" class="title">One model implementation, three execution paths</text>
+<rect x="44" y="120" width="294" height="126" rx="13" class="box"/>
+<text x="65" y="153" class="tag">HOST</text>
+<text x="65" y="184" class="h">Stock mlx-serve</text>
+<text x="65" y="216" class="body">Requests, slots, outputs</text>
+<rect x="428" y="120" width="402" height="126" rx="13" class="box"/>
+<text x="450" y="153" class="tag">QWEN4_HINT8 PLUGIN</text>
+<text x="450" y="184" class="h">Prefill, draft, verify, commit</text>
+<text x="450" y="216" class="body">DFlash2 drafter + 40-layer target</text>
+<rect x="870" y="120" width="286" height="126" rx="13" class="box"/>
+<text x="892" y="153" class="tag">KERNEL LIBRARY</text>
+<text x="892" y="184" class="h">TurboNAX</text>
+<text x="892" y="216" class="body">Specialized Metal kernels</text>
+<path d="M338 161H428" class="line"/><path d="M428 205H338" class="line"/>
+<text x="383" y="149" class="mono" text-anchor="middle">input</text>
+<text x="383" y="228" class="mono" text-anchor="middle">output</text>
+<path d="M629 246V284" class="line"/><path d="M1013 246V284" class="line"/>
+<rect x="44" y="284" width="1112" height="88" rx="12" fill="#153953"/>
+<text x="68" y="319" class="h white">Shared SDK wrapper</text>
+<text x="68" y="348" class="mono white">sdk_mlx_wrap.zig</text>
+<text x="405" y="319" class="body white">The plugin and TurboNAX call the same array, stream and kernel API.</text>
+<text x="405" y="348" class="body white">Build options and runtime flags select the implementation.</text>
+<path d="M204 372V417" class="line"/><path d="M567 372V417" class="line"/><path d="M959 372V417" class="line"/>
+<rect x="44" y="417" width="320" height="161" rx="12" class="box"/>
+<text x="65" y="450" class="tag">01   /   REFERENCE</text>
+<text x="65" y="485" class="h">Host MLX</text>
+<text x="65" y="519" class="body">Existing arrays and kernels</text>
+<text x="65" y="546" class="body">Default comparison path</text>
+<rect x="386" y="417" width="362" height="161" rx="12" fill="#eef1ff" stroke="#b9c3e8"/>
+<text x="407" y="450" class="tag">02   /   BRIDGE</text>
+<text x="407" y="485" class="h">Selected graph replay</text>
+<text x="407" y="519" class="body">Host arrays, Quicksilver dispatch</text>
+<text x="407" y="546" class="body">Drafter or target segments</text>
+<rect x="770" y="417" width="386" height="161" rx="12" fill="#ddf4ec" stroke="#78bfae"/>
+<text x="792" y="450" class="tag sea">03   /   NATIVE TARGET</text>
+<text x="792" y="485" class="h sea">Quicksilver Metal</text>
+<text x="792" y="519" class="body">Native arrays, blocks and state</text>
+<text x="792" y="546" class="body">Host conversion at plugin edges</text>
+<path d="M963 578V630" class="line"/>
+<rect x="44" y="630" width="1112" height="165" rx="12" fill="#fff" stroke="#78bfae"/>
+<text x="66" y="661" class="tag sea">INSIDE NATIVE EXECUTION</text>
+<path d="M395 682V774M765 682V774" stroke="#cad7df"/>
+<text x="66" y="708" class="h">Model lifetime</text>
+<text x="66" y="739" class="body">Map safetensors shards.</text>
+<text x="66" y="765" class="body">Keep weight buffers resident.</text>
+<text x="420" y="708" class="h">Graph lifetime</text>
+<text x="420" y="739" class="body">Record dispatches once.</text>
+<text x="420" y="765" class="body">Patch inputs on replay.</text>
+<text x="790" y="708" class="h">Request lifetime</text>
+<text x="790" y="739" class="body">Keep KV and recurrent state</text>
+<text x="790" y="765" class="body">separate for every slot.</text>
+<text x="44" y="831" class="body">Paths are alternatives. The native path is under development. General-purpose MLX fallback is outside this inference flow.</text>
+</svg>

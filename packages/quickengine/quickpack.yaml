@@ -1,0 +1,67 @@
+package:
+  name: quickengine
+  version: 0.1.0
+  kind: lib
+  header: include/quickengine.h
+  description: "Standalone Zero-MLX-Serve mlx_serve_engine_v1 & qs_engine_v1 C-ABI Engine Runtime for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquickengine.dylib
+    symbol: mlx_serve_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  macos-arm64:
+    library: zig-out/lib/libquickengine.dylib
+    symbol: mlx_serve_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  metal:
+    library: zig-out/lib/libquickengine.dylib
+    symbol: mlx_serve_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  linux-x86_64:
+    library: zig-out/lib/libquickengine.so
+    symbol: mlx_serve_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  linux-arm64:
+    library: zig-out/lib/libquickengine.so
+    symbol: mlx_serve_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  cuda:
+    library: zig-out/lib/libquickengine.so
+    symbol: mlx_serve_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  rdna4:
+    library: zig-out/lib/libquickengine.so
+    symbol: mlx_serve_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  hip:
+    library: zig-out/lib/libquickengine.so
+    symbol: mlx_serve_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+  test: zig build test
+
+backends:
+  quickmetal:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/backends/quickmetal
+    version: "^0.1.0"
+
+libs:
+  quickbatch:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickbatch
+    version: "^0.1.0"
+  quickdraft:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdraft
+    version: "^0.1.0"

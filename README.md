@@ -1,36 +1,64 @@
 # Quicksilver (`quicksilver-ai/quicksilver`)
 
-Standalone, multi-backend Zig GPU compute runtime and modular hyphen-free `quick*` LLM ecosystem — drop-in `mlx-c` ABI compatible, zero graph overhead, and modular GPU engine extensions installed via `quickpack` (`qpk`).
+Quicksilver is a standalone multi-backend Zig GPU compute runtime and modular `quick*` large language model (LLM) serving ecosystem. It replaces MLX with direct native GPU backends, zero graph overhead, strict math parity, and an optional partial `mlx-c` Application Binary Interface (ABI).
 
-## Ecosystem
-- **`quicksilver`** (`libquicksilver`): Portable HAL (`BackendRegistry`, `QS_BACKEND_ABI_VERSION = 1`), zero-overhead `ReplayGraph`, `Arena`, `CustomKernel`, `ext.llm` primitives, `PluginRegistry` (`qs_ext_*`), drop-in `mlx-c` ABI (`-Dexport-mlx-abi=true`), zero-copy `mmap` Safetensors loader, and `MTLBinaryArchive` disk PSO cache.
-- **Modular GPU Backend Extensions** (`packages/backends/`, installed via `qpk add backend:<metal|cuda|rdna4|hip>` into `.quickpack/backends/`):
-  - **`quickmetal`** (`libquickmetal.dylib`): Apple Metal 3.2 / 4.0 NAX MPP (`64×64` tiled BF16 GEMM + `MTLSharedEvent`)
-  - **`quickcuda`** (`libquickcuda.{so,dylib}`): NVIDIA CUDA Driver API / NVRTC / CUgraph
-  - **`quickrdna4`** (`libquickrdna4.{so,dylib}`): Direct AMD RDNA 4 (GFX12: `gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL queues + HSACO (Wave32, 64 KiB LDS/CU, RDNA 4 WMMA v2)
-  - **`quickhip`** (`libquickhip.{so,dylib}`): AMD ROCm/HIP / hipRTC / hipGraph
-- **Companion Libraries & CLIs** (`packages/`):
-  - **`quickdraft`**: Speculative & tree drafting (`SpecTree`, `u128` causal masks, RoPE/attention masks, greedy & speculative verify)
-  - **`quickbatch`**: Continuous `BatchScheduler` (`B=64` chunked prefill + decode) & pinned LRU `RadixPrefixCache`
-  - **`quickquant`** (`qquant` CLI): Complete LLM quantization toolkit — all **27 major formats** (FP8, MXFP8/6/4, NVFP4, HINT8/4L/4M, MLX Q8–Q2, GGUF Q8_0/Q6_K/Q5_K/Q4_K/Q4_0/Q3_K/Q2_K, AWQ/GPTQ, NF4, BitNet), GGUF v3 & Safetensors binary I/O, Hessian/GPTQ & AWQ/SmoothQuant calibration, KLD/JSD/Perplexity evaluation, mixed-precision recipes, and sensitivity-driven `allocateBitBudget`
-  - **`quickstream`**: Zero-copy multi-shard weight streaming (`ShardIndex`, `madvise` double-buffered `WindowStreamer`, `HotSlabCache`), async DMA `TransferRing`, lock-free `SpscTokenRing`, UTF-8 boundary-safe buffering, streaming stop-sequence matching, and OpenAI SSE formatting
-  - **`quickpack`** (`qpk` CLI): npm/volta-style YAML package manager (`quickpack.yaml`, SHA-256 YAML `quickpack.lock`, `.quickpack/`, `backend:`/`hf://`/`github:`/`git+`, per-endpoint `entrypoints:` + `qpk resolve --endpoint`, `scripts:`, self-managed runtime updater), bundled paranoid agent skill (`qpk skill install`), and static supply-chain scanner (`qpk scan`)
+Start with the [Metal, Quickpack and Lean epics](docs/EPIC.md). Run the compiler-backed verification gate through [QuickLean](packages/quicklean/README.md). Read the full architecture and ABI guide in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). See [docs/DESIGN.md](docs/DESIGN.md) for design background and target baselines.
 
-## Quickstart (`qpk`)
+See [NEON’s Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, execution paths and Metal-only fallback policy.
+
+## Core Runtime and MLX-Compatible ABI
+
+- **`quicksilver`** (`src/root.zig`, `libquicksilver`):
+  - **Multi-Backend Hardware Abstraction Layer (HAL, `src/backend/`)**: Portable `QsBackendVTable` (`QS_BACKEND_ABI_VERSION = 1`) with dynamic backend discovery.
+  - **Zero-Overhead Execution**: `SlabPool`, 256-byte-aligned `Arena`, 16 KB zero-copy `WrapCache`, `Encoder`, `ReplayGraph`, `custom_kernel` (`KernelDesc`/`GeneratedKernel`), `KernelBundle`, and zero-copy `mmap` Safetensors loaders (`SafetensorsFile`, `ShardedSafetensors`).
+  - **High-Level Ops**: 36 tensor ops (`src/ops.zig`) plus 8 fused LLM primitives (`src/ext/llm.zig`: `rmsNormResidual`, `fusedGateUp`, `ropePagedKvAppend`, `pagedGqaAttention`, `moeRouteTopK`, `greedyArgmax`, `gdnStep`, `quantLinear`).
+  - **MLX-Compatible ABI**:
+    - `quicksilver.mlx` (`src/mlx_compat/mlx.zig`) provides MLX-style Zig calls with zero `libmlxc` linkage.
+    - `zig build lib -Dexport-mlx-abi=true` exports **33** `qs_*` symbols (`include/quicksilver.h` and `include/quicksilver_ext.h`) plus **257** `mlx_*` C ABI symbols in `libquicksilver`.
+  - **Language Bindings**: Swift (`bindings/swift/`) and Python (`bindings/python/`).
+
+## Modular GPU Backend Extensions (`packages/backends/`)
+
+Use `qpk add backend:<metal|cuda|rdna4|hip>` to install backend shared libraries into `.quickpack/backends/`:
+
+- **`quickmetal`** (`libquickmetal.dylib`, live): Apple Metal 3.2 and Metal 4.x Neural Accelerator (NAX) Metal Performance Primitives (MPP), `MTLSharedEvent`, and tiled BF16/quantized GEMMs.
+- **`quickcuda`** (`libquickcuda.{so,dylib}`, VTable stub): NVIDIA CUDA Driver API and NVIDIA Runtime Compilation (NVRTC) contract stub.
+- **`quickrdna4`** (`libquickrdna4.{so,dylib}`, VTable stub): Direct AMD RDNA 4 (`gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL and HSACO contract stub.
+- **`quickhip`** (`libquickhip.{so,dylib}`, VTable stub): AMD ROCm/HIP and hipRTC contract stub.
+
+## Companion Packages (`packages/`)
+
+- **`quickpack` (`qpk` CLI)**: YAML package manager (`quickpack.yaml`, `quickpack.lock`) supporting monorepo `subdir:` paths, SemVer git tags (`<pkg>@X.Y.Z`), and per-endpoint `entrypoints:`. Includes the Package Adapter Layer (for repos like `ddalcu/mlx-serve` or `ROCm/plasm`), root `licenses:` checks with `THIRD_PARTY_NOTICES.md` generation (`qpk notices --write`), external device `recipes/*.yaml`, dependency patching, `qpk scan`, and `qpk skill install`.
+- **`quickdevice` (`quickdevice` CLI and `libquickdevice`)**: Probes native GPU and host hardware, writes `quickdevice.yaml`, matches device recipes deterministically, and exposes a pinned C11 ABI (`packages/quickdevice/include/quickdevice.h`).
+- **`quickengine`**: Standalone `mlx_serve_engine_v1` / `qs_engine_v1` C-ABI engine (`Threading.own_thread`, zero `libmlx` dependency) with pluggable `QsModelVtable` and deterministic sampling.
+- **`quickdraft`**: Speculative and tree drafting (`SpecTree`, up to 512 nodes via `[8]u64` ancestor bitsets, RoPE/attention masks, greedy and speculative verify).
+- **`quickbatch`**: Continuous `BatchScheduler` (chunked prefill and decode) and pinned Least Recently Used (LRU) `RadixPrefixCache`.
+- **`quickquant` (`qquant` CLI)**: 27-format quantization toolkit (FP8, MXFP, NVFP4, HINT8/4L/4M, MLX Q8–Q2, GGUF K-quants, AWQ/GPTQ, NF4, BitNet). Supports GGUF v3 and Safetensors I/O, calibration, Kullback-Leibler Divergence (KLD) / Perplexity (PPL) evaluation, and bit-budget allocation.
+- **`quickstream`**: Multi-shard zero-copy weight streaming (`ShardIndex`, `WindowStreamer`, `HotSlabCache`), async Direct Memory Access (DMA) `TransferRing`, lock-free `SpscTokenRing`, UTF-8 buffering, and OpenAI Server-Sent Events (SSE) formatting.
+
+## Quickstart (`qpk` and `quickdevice`)
+
 ```sh
+quickdevice init                           # Probe this machine -> quickdevice.yaml
 qpk init my-llm-app
-qpk add backend:metal                 # installs libquickmetal into .quickpack/backends/
-qpk add hf://Qwen/Qwen3-35B@main
+qpk add backend:metal                      # Install libquickmetal into .quickpack/backends/
 qpk add github:davidtai/turbonax
-qpk run serve
+qpk install --recipe recipes/m5-ultra-512.yaml
+qpk run info
 ```
 
-## Build & Test
+## Build and Test
+
+Run builds and GPU tests on the target GPU host:
+
 ```sh
-zig build test                           # Headless CPU unit tests across all packages
-zig build backends -Doptimize=ReleaseFast # Build quickmetal, quickcuda, quickrdna4, quickhip
-zig build lib -Dexport-mlx-abi=true      # Build libquicksilver (qs_ext_* + drop-in mlx_* C ABI)
-zig build qpk -Doptimize=ReleaseFast     # Build Quickpack (qpk) CLI
-zig build qquant -Doptimize=ReleaseFast  # Build Quickquant (qquant) CLI
-zig build gpu-test                       # Live Apple Silicon Metal + NAX GPU verification suite
+zig build test                                   # Headless CPU tests across all packages
+zig build backends -Doptimize=ReleaseFast        # Build quickmetal, quickcuda, quickrdna4, quickhip
+zig build lib -Doptimize=ReleaseFast \
+    -Dexport-mlx-abi=true                        # Build libquicksilver (33 qs_* + 257 mlx_* C symbols)
+zig build qpk -Doptimize=ReleaseFast             # Build Quickpack (qpk) CLI
+zig build qquant -Doptimize=ReleaseFast          # Build Quickquant (qquant) CLI
+zig build quickdevice -Doptimize=ReleaseFast     # Build Quickdevice CLI
+zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice + zig-out/include/quickdevice.h
+zig build gpu-test -Doptimize=ReleaseFast        # Live Apple Silicon Metal + NAX GPU suite
 ```

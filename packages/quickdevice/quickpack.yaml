@@ -1,0 +1,56 @@
+package:
+  name: quickdevice
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  language: zig
+  header: include/quickdevice.h
+  cli: quickdevice
+  description: "Hardware Capability Probe, Device Profile YAML/JSON Schema, Recipe Target Matcher & C11 ABI for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquickdevice.dylib
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+  macos-arm64:
+    library: zig-out/lib/libquickdevice.dylib
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+  metal:
+    library: zig-out/lib/libquickdevice.dylib
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+  linux-x86_64:
+    library: zig-out/lib/libquickdevice.so
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+  linux-arm64:
+    library: zig-out/lib/libquickdevice.so
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+  cuda:
+    library: zig-out/lib/libquickdevice.so
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+  rdna4:
+    library: zig-out/lib/libquickdevice.so
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+  hip:
+    library: zig-out/lib/libquickdevice.so
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+  cpu:
+    library: zig-out/lib/libquickdevice.so
+    symbol: qs_device_probe
+    build: zig build -Doptimize=ReleaseFast
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+  cli: zig build cli -Doptimize=ReleaseFast
+  test: zig build test

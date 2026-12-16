@@ -3,6 +3,18 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 
+test "mlx_nax_gemm & mlx_nax_sdpa: headless dispatch tests" {
+    _ = qs.mlx_nax_gemm;
+    _ = qs.mlx_nax_sdpa;
+    try std.testing.expectEqual(qs.mlx_nax_gemm.DispatchKind.thin, qs.mlx_nax_gemm.selectKind(17724, 32, 2048, true));
+    try std.testing.expectEqual(qs.mlx_nax_gemm.DispatchKind.splitk, qs.mlx_nax_gemm.selectKind(8, 256, 2048, false));
+    try std.testing.expectEqual(qs.mlx_nax_gemm.DispatchKind.fused, qs.mlx_nax_gemm.selectKind(17724, 256, 2048, false));
+    try std.testing.expect(qs.mlx_nax_sdpa.supportsFullNax(256));
+    try std.testing.expect(qs.mlx_nax_sdpa.supportsFullNax(128));
+    try std.testing.expect(qs.mlx_nax_sdpa.supportsFullNax(64));
+    try std.testing.expect(!qs.mlx_nax_sdpa.supportsFullNax(96));
+}
+
 test "types: Tensor contiguous shape, strides, reshape, and sliceDim0" {
     const t = try qs.Tensor.initContiguous(null, 256, null, &.{ 4, 8, 2048 }, .bfloat16);
     try std.testing.expectEqual(@as(u8, 3), t.ndim);

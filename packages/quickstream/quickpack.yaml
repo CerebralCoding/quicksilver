@@ -1,0 +1,30 @@
+package:
+  name: quickstream
+  version: 0.1.0
+  kind: lib
+  description: "Weight Streaming, Host DMA Staging Transfer Ring & Lock-Free Token/SSE Output Streaming for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+  test: zig build test
+
+libs:
+  quickbatch:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickbatch
+    version: "^0.1.0"
+  quickdraft:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdraft
+    version: "^0.1.0"
+  quickengine:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickengine
+    version: "^0.1.0"

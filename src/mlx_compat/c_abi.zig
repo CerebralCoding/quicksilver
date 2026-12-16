@@ -62,6 +62,20 @@ export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
     return @ptrCast(s.ptr);
 }
 
+export fn qs_ext_set_math_order(math_order: c_int) callconv(.c) c_int {
+    switch (math_order) {
+        -1 => qs.types.setMathOrder(null),
+        0 => qs.types.setMathOrder(.fast_lossless),
+        1 => qs.types.setMathOrder(.mlx),
+        else => return -1,
+    }
+    return 0;
+}
+
+export fn qs_ext_get_math_order() callconv(.c) c_int {
+    return @intCast(@intFromEnum(qs.types.getMathOrder()));
+}
+
 export fn qs_ext_arena_create(capacity_bytes: usize) callconv(.c) ?*anyopaque {
     const ctx = mlx.getContext() catch return null;
     const a = std.heap.c_allocator.create(ext.Arena) catch return null;
@@ -215,60 +229,18 @@ export fn qs_ext_unload_plugins() callconv(.c) void {
 
 comptime {
     if (build_opts.export_mlx_abi) {
-        @export(&mlx.mlx_default_gpu_stream_new, .{ .name = "mlx_default_gpu_stream_new" });
-        @export(&mlx.mlx_stream_free, .{ .name = "mlx_stream_free" });
-        @export(&mlx.mlx_synchronize, .{ .name = "mlx_synchronize" });
-        @export(&mlx.mlx_eval, .{ .name = "mlx_eval" });
-        @export(&mlx.mlx_array_eval, .{ .name = "mlx_array_eval" });
-        @export(&mlx.mlx_array_new, .{ .name = "mlx_array_new" });
-        @export(&mlx.mlx_array_free, .{ .name = "mlx_array_free" });
-        @export(&mlx.mlx_array_set, .{ .name = "mlx_array_set" });
-        @export(&mlx.mlx_array_new_data, .{ .name = "mlx_array_new_data" });
-        @export(&mlx.mlx_array_new_float, .{ .name = "mlx_array_new_float" });
-        @export(&mlx.mlx_array_new_data_managed_payload, .{ .name = "mlx_array_new_data_managed_payload" });
-        @export(&mlx.mlx_array_dtype, .{ .name = "mlx_array_dtype" });
-        @export(&mlx.mlx_array_ndim, .{ .name = "mlx_array_ndim" });
-        @export(&mlx.mlx_array_size, .{ .name = "mlx_array_size" });
-        @export(&mlx.mlx_array_itemsize, .{ .name = "mlx_array_itemsize" });
-        @export(&mlx.mlx_array_nbytes, .{ .name = "mlx_array_nbytes" });
-        @export(&mlx.mlx_array_shape, .{ .name = "mlx_array_shape" });
-        @export(&mlx.mlx_array_strides, .{ .name = "mlx_array_strides" });
-        @export(&mlx.mlx_array_data_float32, .{ .name = "mlx_array_data_float32" });
-        @export(&mlx.mlx_array_data_int32, .{ .name = "mlx_array_data_int32" });
-        @export(&mlx.mlx_array_data_uint16, .{ .name = "mlx_array_data_uint16" });
-        @export(&mlx.mlx_array_data_bfloat16, .{ .name = "mlx_array_data_bfloat16" });
-        @export(&mlx.mlx_array_data_int8, .{ .name = "mlx_array_data_int8" });
-        @export(&mlx.mlx_array_data_uint8, .{ .name = "mlx_array_data_uint8" });
-        @export(&mlx.mlx_array_data_uint32, .{ .name = "mlx_array_data_uint32" });
-        @export(&mlx.mlx_vector_array_new, .{ .name = "mlx_vector_array_new" });
-        @export(&mlx.mlx_vector_array_new_data, .{ .name = "mlx_vector_array_new_data" });
-        @export(&mlx.mlx_vector_array_append_value, .{ .name = "mlx_vector_array_append_value" });
-        @export(&mlx.mlx_vector_array_size, .{ .name = "mlx_vector_array_size" });
-        @export(&mlx.mlx_vector_array_get, .{ .name = "mlx_vector_array_get" });
-        @export(&mlx.mlx_vector_array_free, .{ .name = "mlx_vector_array_free" });
-        @export(&mlx.mlx_vector_string_new_data, .{ .name = "mlx_vector_string_new_data" });
-        @export(&mlx.mlx_vector_string_free, .{ .name = "mlx_vector_string_free" });
-        @export(&mlx.mlx_reshape, .{ .name = "mlx_reshape" });
-        @export(&mlx.mlx_take_axis, .{ .name = "mlx_take_axis" });
-        @export(&mlx.mlx_fast_rms_norm, .{ .name = "mlx_fast_rms_norm" });
-        @export(&mlx.mlx_matmul, .{ .name = "mlx_matmul" });
-        @export(&mlx.mlx_quantized_matmul, .{ .name = "mlx_quantized_matmul" });
-        @export(&mlx.mlx_add, .{ .name = "mlx_add" });
-        @export(&mlx.mlx_multiply, .{ .name = "mlx_multiply" });
-        @export(&mlx.mlx_zeros, .{ .name = "mlx_zeros" });
-        @export(&mlx.mlx_astype, .{ .name = "mlx_astype" });
-        @export(&mlx.mlx_sigmoid, .{ .name = "mlx_sigmoid" });
-        @export(&mlx.mlx_fast_metal_kernel_new, .{ .name = "mlx_fast_metal_kernel_new" });
-        @export(&mlx.mlx_fast_metal_kernel_free, .{ .name = "mlx_fast_metal_kernel_free" });
-        @export(&mlx.mlx_fast_metal_kernel_config_new, .{ .name = "mlx_fast_metal_kernel_config_new" });
-        @export(&mlx.mlx_fast_metal_kernel_config_free, .{ .name = "mlx_fast_metal_kernel_config_free" });
-        @export(&mlx.mlx_fast_metal_kernel_config_set_grid, .{ .name = "mlx_fast_metal_kernel_config_set_grid" });
-        @export(&mlx.mlx_fast_metal_kernel_config_set_thread_group, .{ .name = "mlx_fast_metal_kernel_config_set_thread_group" });
-        @export(&mlx.mlx_fast_metal_kernel_config_set_init_value, .{ .name = "mlx_fast_metal_kernel_config_set_init_value" });
-        @export(&mlx.mlx_fast_metal_kernel_config_add_output_arg, .{ .name = "mlx_fast_metal_kernel_config_add_output_arg" });
-        @export(&mlx.mlx_fast_metal_kernel_config_add_template_arg_int, .{ .name = "mlx_fast_metal_kernel_config_add_template_arg_int" });
-        @export(&mlx.mlx_fast_metal_kernel_config_add_template_arg_bool, .{ .name = "mlx_fast_metal_kernel_config_add_template_arg_bool" });
-        @export(&mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype, .{ .name = "mlx_fast_metal_kernel_config_add_template_arg_dtype" });
-        @export(&mlx.mlx_fast_metal_kernel_apply, .{ .name = "mlx_fast_metal_kernel_apply" });
+        @setEvalBranchQuota(50000);
+        for (@import("exports.zig").names) |name| {
+            const implementation = if (std.mem.eql(u8, name, "mlx_fast_scaled_dot_product_attention"))
+                "mlx_fast_scaled_dot_product_attention_window"
+            else if (std.mem.eql(u8, name, "mlx_fast_metal_kernel_free"))
+                "mlx_fast_metal_kernel_free_c"
+            else if (std.mem.eql(u8, name, "mlx_fast_metal_kernel_config_free"))
+                "mlx_fast_metal_kernel_config_free_c"
+            else
+                name;
+            @export(&@field(mlx, implementation), .{ .name = name });
+        }
+        @export(&mlx.mlx_slice_update_inplace, .{ .name = "mlx_slice_update_inplace" });
     }
 }

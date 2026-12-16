@@ -11,6 +11,60 @@
 
 const std = @import("std");
 
+pub const precompiled_metal_shaders = [_][]const u8{
+    "src/metal/qs_ops.metal",
+    "src/metal/qs_elem_ops.metal",
+    "src/metal/qs_llm.metal",
+    "src/metal/qs_nax_ops.metal",
+    "src/metal/qs_mlx_nax_qmm.metal",
+    "src/metal/qs_mlx_nax_sdpa.metal",
+    "src/metal/qs_mlx_nax_gemm_thin.metal",
+};
+
+pub fn attachPrecompiledMetallibs(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    qs_root: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    precompile_metal: bool,
+) void {
+    if (precompile_metal and target.result.os.tag == .macos) {
+        const cmd = b.addSystemCommand(&.{"bash"});
+        cmd.setName("precompile-metallibs");
+        cmd.addFileArg(qs_root.path(b, "scripts/precompile_metallibs.sh"));
+        const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
+        for (precompiled_metal_shaders) |rel_path| {
+            cmd.addFileArg(qs_root.path(b, rel_path));
+        }
+        const precompiled_mod = b.createModule(.{
+            .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        mod.addImport("precompiled_metallibs", precompiled_mod);
+        return;
+    }
+    const wf = b.addWriteFiles();
+    const stub = wf.add("precompiled_metallibs.zig",
+        \\pub const Entry = struct {
+        \\    name: []const u8,
+        \\    source_sha256: [32]u8,
+        \\    lang_ver: u32,
+        \\    math_mode: c_int,
+        \\    metallib: []const u8,
+        \\};
+        \\pub const entries: []const Entry = &.{};
+        \\
+    );
+    const precompiled_mod = b.createModule(.{
+        .root_source_file = stub,
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addImport("precompiled_metallibs", precompiled_mod);
+}
+
 pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -44,12 +98,18 @@ pub fn createModule(
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
     }
+    attachPrecompiledMetallibs(b, mod, dep.path(""), target, optimize, target.result.os.tag == .macos);
     return mod;
 }
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const precompile_metal = b.option(
+        bool,
+        "precompile-metal",
+        "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
+    ) orelse (target.result.os.tag == .macos);
 
     const qs_mod = b.addModule("quicksilver", .{
         .root_source_file = b.path("src/root.zig"),
@@ -58,6 +118,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     attachMetal(b, qs_mod, target);
+    attachPrecompiledMetallibs(b, qs_mod, b.path(""), target, optimize, precompile_metal);
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
     // `quickbatch` (continuous batching + radix prefix KV cache), and `quickquant` (27-format quant suite).
@@ -89,9 +150,30 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
+    const qe_mod = b.addModule("quickengine", .{
+        .root_source_file = b.path("packages/quickengine/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qdev_mod = b.addModule("quickdevice", .{
+        .root_source_file = b.path("packages/quickdevice/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    qdev_mod.addIncludePath(b.path("packages/quickdevice/src/c"));
+    if (target.result.os.tag == .macos) {
+        qdev_mod.addCSourceFile(.{
+            .file = b.path("packages/quickdevice/src/c/qd_metal.m"),
+            .flags = &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra" },
+        });
+        qdev_mod.linkFramework("Metal", .{});
+        qdev_mod.linkFramework("Foundation", .{});
+    }
 
-    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickquant + quickpack.
-    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickquant, and quickpack");
+    // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickquant + quickpack + quickstream + quickengine + quickdevice.
+    const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickquant, quickpack, quickstream, quickengine, and quickdevice");
     const cpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -172,6 +254,46 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(qst_tests).step);
 
+    const qe_unit_tests = b.addTest(.{
+        .name = "quickengine-unit-test",
+        .root_module = qe_mod,
+    });
+    const qe_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickengine/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickengine", .module = qe_mod }},
+    });
+    const qe_tests = b.addTest(.{
+        .name = "quickengine-test",
+        .root_module = qe_test_mod,
+    });
+    const qe_test_step = b.step("quickengine-test", "Run headless CPU unit and end-to-end contract tests for quickengine");
+    qe_test_step.dependOn(&b.addRunArtifact(qe_unit_tests).step);
+    qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
+    test_step.dependOn(qe_test_step);
+
+    const qdev_unit_tests = b.addTest(.{
+        .name = "quickdevice-unit-test",
+        .root_module = qdev_mod,
+    });
+    const qdev_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickdevice", .module = qdev_mod }},
+    });
+    const qdev_tests = b.addTest(.{
+        .name = "quickdevice-test",
+        .root_module = qdev_test_mod,
+    });
+    const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
+    qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
+    qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
+    test_step.dependOn(qdev_test_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -249,6 +371,30 @@ pub fn build(b: *std.Build) void {
     const qquant_step = b.step("qquant", "Build the Quickquant (`qquant`) quantization & conversion CLI");
     qquant_step.dependOn(&b.addInstallArtifact(qquant_exe, .{}).step);
 
+    // Quickdevice (`quickdevice`) CLI binary (`zig build quickdevice` -> `zig-out/bin/quickdevice`).
+    const qdev_cli_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickdevice", .module = qdev_mod }},
+    });
+    const qdev_cli_exe = b.addExecutable(.{
+        .name = "quickdevice",
+        .root_module = qdev_cli_mod,
+    });
+    const qdev_cli_step = b.step("quickdevice", "Build the Quickdevice (`quickdevice`) hardware capability probe & recipe matcher CLI");
+    qdev_cli_step.dependOn(&b.addInstallArtifact(qdev_cli_exe, .{}).step);
+
+    const qdev_lib = b.addLibrary(.{
+        .name = "quickdevice",
+        .linkage = .dynamic,
+        .root_module = qdev_mod,
+    });
+    const qdev_lib_step = b.step("quickdevice-lib", "Build libquickdevice.{dylib,so} C11 ABI library and install include/quickdevice.h");
+    qdev_lib_step.dependOn(&b.addInstallArtifact(qdev_lib, .{}).step);
+    qdev_lib_step.dependOn(&b.addInstallFile(b.path("packages/quickdevice/include/quickdevice.h"), "include/quickdevice.h").step);
+
     // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna4|hip>`).
     // Each builds a standalone shared library (`libquick<name>.{dylib,so}`) installed by `qpk`
     // into `.quickpack/backends/` and dynamically discovered via `QUICKSILVER_BACKEND_PATH`.
@@ -302,4 +448,13 @@ pub fn build(b: *std.Build) void {
         bstep.dependOn(&binstall.step);
         backends_step.dependOn(&binstall.step);
     }
+
+    // Standalone Lean 4 formal verification checks (`zig build quicklean`) + combined gate (`zig build check`).
+    const quicklean_cmd = b.addSystemCommand(&.{ "bash", "packages/quicklean/check.sh" });
+    const quicklean_step = b.step("quicklean", "Run Lean 4 formal equivalence & barrier soundness checks (0 sorry, optional MLX_SRC pin)");
+    quicklean_step.dependOn(&quicklean_cmd.step);
+
+    const check_step = b.step("check", "Run both headless Zig unit tests (`test`) and Lean 4 formal proofs (`quicklean`)");
+    check_step.dependOn(test_step);
+    check_step.dependOn(quicklean_step);
 }

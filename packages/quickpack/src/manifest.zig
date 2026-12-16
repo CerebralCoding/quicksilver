@@ -4,10 +4,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const yaml = @import("yaml.zig");
+const semver = @import("semver.zig");
+const adapter = @import("adapter.zig");
+const license = @import("license.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const MANIFEST_FILE = "quickpack.yaml";
+pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
 pub const LOCK_FILE = "quickpack.lock";
 pub const STORE_DIR = ".quickpack";
 pub const DEFAULT_QS_REPO = "https://github.com/quicksilver-ai/quicksilver";
@@ -121,6 +125,23 @@ pub fn isSafeCIdent(s: []const u8) bool {
     return true;
 }
 
+/// Validates a resolved patch source file path (either safe relative path or clean absolute path
+/// produced by resolving a relative patch path against an external `--recipe /abs/path/recipe.yaml`).
+/// Strictly rejects `..` / `.` traversal segments, `\`, control chars, NUL, and leading `-`.
+pub fn isSafePatchSourcePath(p: []const u8) bool {
+    if (p.len == 0 or p[0] == '-') return false;
+    for (p) |c| {
+        if (c == '\\' or c < 0x20 or c == 0x7f) return false;
+    }
+    const rest = if (p[0] == '/') p[1..] else p;
+    if (rest.len == 0) return false;
+    var it = std.mem.splitScalar(u8, rest, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 /// Validates safe relative paths inside a repo/store (no leading `/` or `-`, no `\`, no control chars, no `.`/`..` components).
 pub fn isSafeRelPath(p: []const u8) bool {
     if (p.len == 0 or p[0] == '/' or p[0] == '-') return false;
@@ -132,6 +153,40 @@ pub fn isSafeRelPath(p: []const u8) bool {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
     }
     return true;
+}
+
+/// Validates safe monorepo/archive `subdir` paths strictly against path traversal and git pathspec injection:
+/// rejects empty/overlong paths, leading `/` or `-`, `\`, NUL/control chars, `:`, empty segments (`//` or trailing `/`),
+/// `.` / `..` segments, and `.git` metadata directory targeting.
+pub fn isSafeSubdir(p: []const u8) bool {
+    if (p.len == 0 or p.len > 512) return false;
+    if (p[0] == '/' or p[0] == '-') return false;
+    for (p) |c| {
+        if (c == 0 or c == '\\' or c == ':' or c < 0x20 or c == 0x7f) return false;
+    }
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or
+            std.mem.eql(u8, seg, ".") or
+            std.mem.eql(u8, seg, "..") or
+            std.mem.eql(u8, seg, ".git"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Returns true if `s` looks like a quickpack shorthand dependency specifier (used by `qpk add`, `qpk install`, and YAML `source:`).
+pub fn looksLikeShorthandSpec(s: []const u8) bool {
+    return std.mem.startsWith(u8, s, "backend:") or
+        std.mem.startsWith(u8, s, "hf://") or
+        std.mem.startsWith(u8, s, "github:") or
+        std.mem.startsWith(u8, s, "git+") or
+        std.mem.startsWith(u8, s, "git:") or
+        std.mem.startsWith(u8, s, "path:") or
+        std.mem.startsWith(u8, s, "https://") or
+        std.mem.startsWith(u8, s, "http://");
 }
 
 /// Validates safe Git/HTTPS URLs (rejects leading `-`, whitespace/control chars, and `ext::` helper RCE).
@@ -181,7 +236,7 @@ pub const EntrypointSpec = struct {
 
 pub const EntrypointMap = std.StringArrayHashMapUnmanaged(EntrypointSpec);
 
-fn deinitEntrypointMap(map: *EntrypointMap, a: Allocator) void {
+pub fn deinitEntrypointMap(map: *EntrypointMap, a: Allocator) void {
     var it = map.iterator();
     while (it.next()) |kv| {
         a.free(kv.key_ptr.*);
@@ -261,7 +316,7 @@ pub fn detectActiveEndpointAlloc(
     return allocator.dupe(u8, defaultHostEndpoint());
 }
 
-fn parseEntrypointsMap(a: Allocator, src_map: *const yaml.Map, dst: *EntrypointMap) !void {
+pub fn parseEntrypointsMap(a: Allocator, src_map: *const yaml.Map, dst: *EntrypointMap) !void {
     var it = src_map.entries.iterator();
     while (it.next()) |kv| {
         const ep_name = kv.key_ptr.*;
@@ -309,7 +364,7 @@ fn parseEntrypointsMap(a: Allocator, src_map: *const yaml.Map, dst: *EntrypointM
     }
 }
 
-fn writeSortedEntrypoints(
+pub fn writeSortedEntrypoints(
     w: *std.Io.Writer,
     allocator: Allocator,
     map: *const EntrypointMap,
@@ -358,6 +413,66 @@ fn writeSortedEntrypoints(
 
 // ── Manifest Schema ──────────────────────────────────────────────────────────
 
+pub const PatchRef = struct {
+    /// Relative path to a unified diff `.patch` file OR source overlay file (when `replace != null`).
+    path: []u8,
+    /// When non-null, copies `path` directly over `<dep_dir>/<replace>` instead of applying a unified diff.
+    replace: ?[]u8 = null,
+
+    pub fn deinit(self: *PatchRef, a: Allocator) void {
+        a.free(self.path);
+        if (self.replace) |r| a.free(r);
+    }
+
+    pub fn clone(self: *const PatchRef, a: Allocator) Allocator.Error!PatchRef {
+        const p_d = try a.dupe(u8, self.path);
+        errdefer a.free(p_d);
+        const r_d = if (self.replace) |r| try a.dupe(u8, r) else null;
+        return .{ .path = p_d, .replace = r_d };
+    }
+};
+
+pub const LockedPatch = struct {
+    path: []u8,
+    sha256: []u8,
+
+    pub fn deinit(self: *LockedPatch, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.sha256);
+    }
+};
+
+pub fn parsePatchList(a: Allocator, list: []const yaml.Value, dst: *std.ArrayListUnmanaged(PatchRef)) !void {
+    for (list) |item| {
+        switch (item) {
+            .string => |p_str| {
+                if (!isSafeRelPath(p_str)) return error.InvalidPatch;
+                const p_d = try a.dupe(u8, p_str);
+                errdefer a.free(p_d);
+                try dst.append(a, .{ .path = p_d, .replace = null });
+            },
+            .map => |*pmap| {
+                const p_str = pmap.getString("path") orelse pmap.getString("src") orelse return error.InvalidPatch;
+                if (!isSafeRelPath(p_str)) return error.InvalidPatch;
+                var rep_opt: ?[]const u8 = null;
+                if (pmap.get("replace")) |rv| {
+                    if (!rv.isNull()) {
+                        const rs = rv.asString() orelse return error.InvalidPatch;
+                        if (!isSafeRelPath(rs)) return error.InvalidPatch;
+                        rep_opt = rs;
+                    }
+                }
+                const p_d = try a.dupe(u8, p_str);
+                errdefer a.free(p_d);
+                const r_d = if (rep_opt) |rs| try a.dupe(u8, rs) else null;
+                errdefer if (r_d) |r| a.free(r);
+                try dst.append(a, .{ .path = p_d, .replace = r_d });
+            },
+            else => return error.InvalidPatch,
+        }
+    }
+}
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -365,9 +480,16 @@ pub const DepSpec = struct {
     repo: ?[]u8 = null,
     url: ?[]u8 = null,
     path: ?[]u8 = null,
+    subdir: ?[]u8 = null,
+    version: ?[]u8 = null,
     rev: ?[]u8 = null,
     sha256: ?[]u8 = null,
     build_cmd: ?[]u8 = null,
+    endpoints: std.ArrayListUnmanaged([]u8) = .empty,
+    adapter_recipe: ?[]u8 = null,
+    adapter_overlay: ?adapter.AdapterOverlay = null,
+    patches: std.ArrayListUnmanaged(PatchRef) = .empty,
+    applied_recipe: ?[]u8 = null,
     files: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
 
@@ -376,9 +498,18 @@ pub const DepSpec = struct {
         if (self.repo) |s| a.free(s);
         if (self.url) |s| a.free(s);
         if (self.path) |s| a.free(s);
+        if (self.subdir) |s| a.free(s);
+        if (self.version) |s| a.free(s);
         if (self.rev) |s| a.free(s);
         if (self.sha256) |s| a.free(s);
         if (self.build_cmd) |s| a.free(s);
+        for (self.endpoints.items) |ep| a.free(ep);
+        self.endpoints.deinit(a);
+        if (self.adapter_recipe) |r| a.free(r);
+        if (self.adapter_overlay) |*ov| ov.deinit(a);
+        for (self.patches.items) |*p| p.deinit(a);
+        self.patches.deinit(a);
+        if (self.applied_recipe) |rn| a.free(rn);
         for (self.files.items) |f| a.free(f);
         self.files.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
@@ -390,6 +521,23 @@ pub const DepSpec = struct {
 
     pub fn resolveEntrypoint(self: *const DepSpec, endpoint: []const u8) ?EntrypointSpec {
         return resolveEntrypointFromMap(&self.entrypoints, endpoint);
+    }
+
+    /// Returns true when this dependency applies to `active_endpoint`.
+    /// Empty `endpoints:` applies to all endpoints; otherwise matches exact endpoint,
+    /// `default`, or hierarchical `'-'` prefix (e.g. `rdna4` matches `rdna4-gfx1201`).
+    pub fn matchesEndpoint(self: *const DepSpec, active_endpoint: []const u8) bool {
+        if (self.endpoints.items.len == 0) return true;
+        for (self.endpoints.items) |ep| {
+            if (std.mem.eql(u8, ep, "default") or std.mem.eql(u8, ep, active_endpoint)) return true;
+            if (active_endpoint.len > ep.len and
+                std.mem.startsWith(u8, active_endpoint, ep) and
+                active_endpoint[ep.len] == '-')
+            {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -420,6 +568,8 @@ pub const Manifest = struct {
     name: []u8,
     version: []u8,
     description: ?[]u8 = null,
+    license: ?[]u8 = null,
+    license_policy: ?license.LicensePolicy = null,
     toolchain: ?ToolchainSpec = null,
     entrypoints: EntrypointMap = .empty,
     scripts: std.ArrayListUnmanaged(ScriptEntry) = .empty,
@@ -449,6 +599,8 @@ pub const Manifest = struct {
         a.free(self.name);
         a.free(self.version);
         if (self.description) |d| a.free(d);
+        if (self.license) |l| a.free(l);
+        if (self.license_policy) |*lp| lp.deinit(a);
         if (self.toolchain) |*tc| tc.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
         for (self.scripts.items) |*s| s.deinit(a);
@@ -526,6 +678,16 @@ pub const Manifest = struct {
         }
         if (pkg_map.getString("description")) |d| {
             m.description = try allocator.dupe(u8, d);
+        }
+        if (pkg_map.getString("license")) |l| {
+            m.license = try allocator.dupe(u8, l);
+        }
+
+        if (root_map.get("licenses") orelse root_map.get("license_policy")) |lp_val| {
+            if (!lp_val.isNull()) {
+                const lp_map = lp_val.asMap() orelse return error.InvalidLicensePolicy;
+                m.license_policy = try license.LicensePolicy.parseFromMap(allocator, lp_map);
+            }
         }
 
         if (root_map.getMap("toolchain")) |tc| {
@@ -611,6 +773,15 @@ pub const Manifest = struct {
             try yaml.writeYamlString(w, d);
             try w.writeByte('\n');
         }
+        if (self.license) |l| {
+            try w.writeAll("  license: ");
+            try yaml.writeYamlString(w, l);
+            try w.writeByte('\n');
+        }
+
+        if (self.license_policy) |*lp| {
+            try lp.serializeInto(w, allocator);
+        }
 
         if (self.toolchain) |tc| {
             try w.writeAll("\ntoolchain:\n  quicksilver: ");
@@ -689,6 +860,16 @@ pub const Manifest = struct {
                     try yaml.writeYamlString(w, p);
                     try w.writeByte('\n');
                 }
+                if (d.subdir) |sd| {
+                    try w.writeAll("    subdir: ");
+                    try yaml.writeYamlString(w, sd);
+                    try w.writeByte('\n');
+                }
+                if (d.version) |ver| {
+                    try w.writeAll("    version: ");
+                    try yaml.writeYamlString(w, ver);
+                    try w.writeByte('\n');
+                }
                 if (d.rev) |rv| {
                     try w.writeAll("    rev: ");
                     try yaml.writeYamlString(w, rv);
@@ -703,6 +884,38 @@ pub const Manifest = struct {
                     try w.writeAll("    build: ");
                     try yaml.writeYamlString(w, bc);
                     try w.writeByte('\n');
+                }
+                if (d.endpoints.items.len > 0) {
+                    try w.writeAll("    endpoints:\n");
+                    for (d.endpoints.items) |ep| {
+                        try w.writeAll("      - ");
+                        try yaml.writeYamlString(w, ep);
+                        try w.writeByte('\n');
+                    }
+                }
+                if (d.adapter_recipe) |rec| {
+                    try w.writeAll("    adapter: ");
+                    try yaml.writeYamlString(w, rec);
+                    try w.writeByte('\n');
+                } else if (d.adapter_overlay) |*ov| {
+                    try w.writeAll("    adapter:\n");
+                    try ov.serializeInto(w, allocator, "    ");
+                }
+                if (d.patches.items.len > 0) {
+                    try w.writeAll("    patches:\n");
+                    for (d.patches.items) |p| {
+                        if (p.replace) |rep| {
+                            try w.writeAll("      - path: ");
+                            try yaml.writeYamlString(w, p.path);
+                            try w.writeAll("\n        replace: ");
+                            try yaml.writeYamlString(w, rep);
+                            try w.writeByte('\n');
+                        } else {
+                            try w.writeAll("      - ");
+                            try yaml.writeYamlString(w, p.path);
+                            try w.writeByte('\n');
+                        }
+                    }
                 }
                 if (d.files.items.len > 0) {
                     try w.writeAll("    files:\n");
@@ -721,7 +934,41 @@ pub const Manifest = struct {
 
         return aw.toOwnedSlice();
     }
+
+    /// Deterministically generates `THIRD_PARTY_NOTICES.md` for all direct + transitive entries in this lockfile.
+    pub fn generateNotices(
+        self: *const Lockfile,
+        allocator: Allocator,
+        io: std.Io,
+        project_name: []const u8,
+        project_version: []const u8,
+    ) ![]u8 {
+        const inputs = try allocator.alloc(license.NoticeEntryInput, self.entries.items.len);
+        defer allocator.free(inputs);
+        for (self.entries.items, 0..) |*e, i| {
+            inputs[i] = .{
+                .name = e.name,
+                .kind = e.kind.sectionPrefix(),
+                .source = e.source.asString(),
+                .resolved = e.resolved,
+                .subdir = e.subdir,
+                .version = e.version,
+                .commit = e.commit,
+                .license = e.license,
+                .install_path = e.install_path,
+                .sha256 = e.sha256,
+                .transitive = e.transitive,
+            };
+        }
+        return license.generateNotices(allocator, io, project_name, project_version, inputs);
+    }
 };
+
+fn setOptDup(a: Allocator, slot: *?[]u8, value: []const u8) !void {
+    const dup = try a.dupe(u8, value);
+    if (slot.*) |old| a.free(old);
+    slot.* = dup;
+}
 
 fn parseDepFromMap(
     a: Allocator,
@@ -730,29 +977,120 @@ fn parseDepFromMap(
     entries: *const yaml.Map,
 ) !DepSpec {
     if (!isSafeName(name)) return error.InvalidName;
-    var dep: DepSpec = .{
-        .name = try a.dupe(u8, name),
-        .kind = default_kind,
-        .source = .github,
+    var kind = default_kind;
+    if (entries.getString("kind")) |ks| {
+        kind = DepKind.fromString(ks) orelse default_kind;
+    }
+
+    var dep: DepSpec = blk_init: {
+        if (entries.getString("source")) |ss| {
+            if (SourceKind.fromString(ss)) |sk| {
+                break :blk_init .{
+                    .name = try a.dupe(u8, name),
+                    .kind = kind,
+                    .source = sk,
+                };
+            }
+            if (looksLikeShorthandSpec(ss)) {
+                break :blk_init try parseShorthandSpec(a, ss, name, kind);
+            }
+            return error.InvalidSource;
+        } else if (entries.get("path") != null) {
+            break :blk_init .{
+                .name = try a.dupe(u8, name),
+                .kind = kind,
+                .source = .path,
+            };
+        } else if (entries.get("url") != null) {
+            break :blk_init .{
+                .name = try a.dupe(u8, name),
+                .kind = kind,
+                .source = .url,
+            };
+        } else {
+            break :blk_init .{
+                .name = try a.dupe(u8, name),
+                .kind = kind,
+                .source = .github,
+            };
+        }
     };
     errdefer dep.deinit(a);
 
-    if (entries.getString("kind")) |ks| {
-        dep.kind = DepKind.fromString(ks) orelse default_kind;
+    if (entries.getString("repo")) |s| {
+        const split = try splitSubdir(s, 0);
+        try setOptDup(a, &dep.repo, split.base);
+        if (split.subdir) |sd| {
+            try setOptDup(a, &dep.subdir, sd);
+        }
     }
-    if (entries.getString("source")) |ss| {
-        dep.source = SourceKind.fromString(ss) orelse return error.InvalidSource;
-    } else if (entries.get("path") != null) {
-        dep.source = .path;
-    } else if (entries.get("url") != null) {
-        dep.source = .url;
+    if (entries.getString("url")) |s| {
+        const start_pos = if (std.mem.indexOf(u8, s, "://")) |si|
+            (std.mem.indexOfScalarPos(u8, s, si + 3, '/') orelse s.len)
+        else
+            0;
+        const split = try splitSubdir(s, start_pos);
+        try setOptDup(a, &dep.url, split.base);
+        if (split.subdir) |sd| {
+            try setOptDup(a, &dep.subdir, sd);
+        }
     }
-    if (entries.getString("repo")) |s| dep.repo = try a.dupe(u8, s);
-    if (entries.getString("url")) |s| dep.url = try a.dupe(u8, s);
-    if (entries.getString("path")) |s| dep.path = try a.dupe(u8, s);
-    if (entries.getString("rev")) |s| dep.rev = try a.dupe(u8, s);
-    if (entries.getString("sha256")) |s| dep.sha256 = try a.dupe(u8, s);
-    if (entries.getString("build")) |s| dep.build_cmd = try a.dupe(u8, s);
+    if (entries.getString("path")) |s| try setOptDup(a, &dep.path, s);
+    if (entries.get("subdir")) |sub_val| {
+        if (!sub_val.isNull()) {
+            const s = sub_val.asString() orelse return error.InvalidSubdir;
+            if (!isSafeSubdir(s)) return error.InvalidSubdir;
+            try setOptDup(a, &dep.subdir, s);
+        }
+    }
+    if (entries.get("version")) |ver_val| {
+        if (!ver_val.isNull()) {
+            const v = ver_val.asString() orelse return error.InvalidVersion;
+            var parsed_range = semver.Range.parse(a, v) catch return error.InvalidVersion;
+            parsed_range.deinit(a);
+            try setOptDup(a, &dep.version, v);
+            if (entries.get("rev") == null) {
+                if (dep.rev) |old_rev| {
+                    a.free(old_rev);
+                    dep.rev = null;
+                }
+            }
+        }
+    }
+    if (entries.getString("rev")) |s| try setOptDup(a, &dep.rev, s);
+    if (entries.getString("sha256")) |s| try setOptDup(a, &dep.sha256, s);
+    if (entries.getString("build")) |s| try setOptDup(a, &dep.build_cmd, s);
+    if (entries.get("endpoints")) |eps_val| {
+        if (!eps_val.isNull()) {
+            const arr = eps_val.asList() orelse return error.InvalidEndpoint;
+            for (arr) |item| {
+                const ep_s = item.asString() orelse return error.InvalidEndpoint;
+                if (!isSafeEndpointName(ep_s)) return error.InvalidEndpoint;
+                const ep_dup = try a.dupe(u8, ep_s);
+                errdefer a.free(ep_dup);
+                try dep.endpoints.append(a, ep_dup);
+            }
+        }
+    }
+    if (entries.get("adapter")) |ad_val| {
+        switch (ad_val.*) {
+            .null_ => {},
+            .string => |recipe| {
+                if (!isSafeRelPath(recipe)) return error.InvalidAdapter;
+                try setOptDup(a, &dep.adapter_recipe, recipe);
+            },
+            .map => |*amap| {
+                dep.adapter_overlay = try adapter.AdapterOverlay.parseFromMap(a, amap);
+            },
+            else => return error.InvalidAdapter,
+        }
+    }
+    if (entries.get("patches")) |pv| {
+        if (!pv.isNull()) {
+            const arr = pv.asList() orelse return error.InvalidPatch;
+            try parsePatchList(a, arr, &dep.patches);
+        }
+    }
     if (entries.get("files")) |files_val| {
         if (!files_val.isNull()) {
             const arr = files_val.asList() orelse return error.InvalidManifest;
@@ -779,13 +1117,21 @@ fn parseDepFromMap(
     return dep;
 }
 
-/// Loads an installed dependency's own `<dep_dir>/quickpack.yaml`, returning `null` if absent.
+/// Loads an installed dependency's own `<dep_dir>/quickpack.yaml`, falling back to
+/// `<dep_dir>/.quickpack-adapted.yaml` (synthesized by the Package Adapter Layer), or `null` if absent.
 pub fn loadDepManifest(allocator: Allocator, io: std.Io, dep_dir: []const u8) !?Manifest {
     const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dep_dir, MANIFEST_FILE });
     defer allocator.free(mpath);
-    const text = std.Io.Dir.cwd().readFileAlloc(io, mpath, allocator, .limited(4 * 1024 * 1024)) catch return null;
-    defer allocator.free(text);
-    return try Manifest.parseFromYaml(allocator, text);
+    if (std.Io.Dir.cwd().readFileAlloc(io, mpath, allocator, .limited(4 * 1024 * 1024))) |text| {
+        defer allocator.free(text);
+        return try Manifest.parseFromYaml(allocator, text);
+    } else |_| {}
+
+    const apath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dep_dir, ADAPTED_MANIFEST_FILE });
+    defer allocator.free(apath);
+    const atext = std.Io.Dir.cwd().readFileAlloc(io, apath, allocator, .limited(4 * 1024 * 1024)) catch return null;
+    defer allocator.free(atext);
+    return try Manifest.parseFromYaml(allocator, atext);
 }
 
 /// Resolves an entrypoint for a dependency on `endpoint`:
@@ -840,13 +1186,50 @@ fn sanitizeName(a: Allocator, raw: []const u8) ![]u8 {
     return out;
 }
 
-/// Parses npm/cargo-style shorthand package specs:
-/// - `backend:<metal|cuda|rdna4|hip>[@rev]` -> Quicksilver GPU backend extension
-/// - `hf://org/model@rev` -> Hugging Face weight package
-/// - `github:owner/repo@ref` -> GitHub kernel/lib package
-/// - `git+https://host/org/repo.git@rev` or `git+ssh://...` -> custom Git server
-/// - `https://host/path/file.bin#sha256=<hex>` -> direct URL asset
-/// - `path:../local-pkg` -> local path package
+const SplitSubdir = struct {
+    base: []const u8,
+    subdir: ?[]const u8,
+};
+
+fn splitSubdir(raw: []const u8, start_pos: usize) !SplitSubdir {
+    if (start_pos <= raw.len) {
+        if (std.mem.indexOfPos(u8, raw, start_pos, "//")) |ds| {
+            const base = raw[0..ds];
+            const sub = raw[ds + 2 ..];
+            if (!isSafeSubdir(sub)) return error.InvalidSubdir;
+            return .{ .base = base, .subdir = sub };
+        }
+    }
+    return .{ .base = raw, .subdir = null };
+}
+
+fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_rev: []const u8) !void {
+    const ref_str = ref_opt orelse {
+        dep.rev = try a.dupe(u8, default_rev);
+        return;
+    };
+    if (ref_str.len == 0) return error.InvalidSpec;
+    const kind = semver.classifyShorthandRef(a, ref_str) catch return error.InvalidVersion;
+    switch (kind) {
+        .version_range => {
+            dep.version = try a.dupe(u8, ref_str);
+            dep.rev = null;
+        },
+        .literal_ref => {
+            dep.rev = try a.dupe(u8, ref_str);
+            dep.version = null;
+        },
+    }
+}
+
+/// Parses npm/cargo/terraform-style shorthand package specs (with optional `//<subdir>` monorepo subpath
+/// and `@<ref_or_semver_range>`):
+/// - `backend:<metal|cuda|rdna4|hip>[@rev|^range]` -> Quicksilver GPU backend extension
+/// - `hf://org/model[//subdir][@rev]` -> Hugging Face weight package
+/// - `github:owner/repo[//subdir][@ref|^range]` -> GitHub kernel/lib/backend package
+/// - `git+https://host/org/repo.git[//subdir][@rev|^range]` or `git:https://...` or `git+ssh://...` -> custom Git server
+/// - `https://host/path/file.tar.gz[//subdir][#sha256=<hex>]` -> direct URL asset or archive
+/// - `path:../local-pkg[//subdir]` -> local path package
 pub fn parseShorthandSpec(
     a: Allocator,
     spec_in: []const u8,
@@ -868,7 +1251,7 @@ pub fn parseShorthandSpec(
         const rest = spec["backend:".len..];
         const at = std.mem.lastIndexOfScalar(u8, rest, '@');
         const bname = if (at) |i| rest[0..i] else rest;
-        const rev = if (at) |i| rest[i + 1 ..] else "main";
+        const ref_opt: ?[]const u8 = if (at) |i| rest[i + 1 ..] else null;
         if (std.mem.eql(u8, bname, "rdna")) {
             return error.UnsupportedBackendRdna;
         }
@@ -881,7 +1264,7 @@ pub fn parseShorthandSpec(
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
-        dep.rev = try a.dupe(u8, rev);
+        try applyShorthandRef(a, &dep, ref_opt, "main");
         dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
@@ -890,12 +1273,16 @@ pub fn parseShorthandSpec(
     if (std.mem.startsWith(u8, spec, "hf://")) {
         const rest = spec["hf://".len..];
         const at = std.mem.lastIndexOfScalar(u8, rest, '@');
-        const repo = if (at) |i| rest[0..i] else rest;
+        const before_ref = if (at) |i| rest[0..i] else rest;
         const rev = if (at) |i| rest[i + 1 ..] else "main";
-        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, repo);
+        if (rev.len == 0) return error.InvalidSpec;
+        const split = try splitSubdir(before_ref, 0);
+        if (!isSafeRelPath(split.base)) return error.InvalidSpec;
+        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, split.subdir orelse split.base);
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .weight, .source = .hf };
         errdefer dep.deinit(a);
-        dep.repo = try a.dupe(u8, repo);
+        dep.repo = try a.dupe(u8, split.base);
+        dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
         dep.rev = try a.dupe(u8, rev);
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
@@ -904,49 +1291,70 @@ pub fn parseShorthandSpec(
     if (std.mem.startsWith(u8, spec, "github:")) {
         const rest = spec["github:".len..];
         const at = std.mem.lastIndexOfScalar(u8, rest, '@');
-        const repo = if (at) |i| rest[0..i] else rest;
-        const rev = if (at) |i| rest[i + 1 ..] else "main";
-        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, repo);
+        const before_ref = if (at) |i| rest[0..i] else rest;
+        const ref_opt: ?[]const u8 = if (at) |i| rest[i + 1 ..] else null;
+        const split = try splitSubdir(before_ref, 0);
+        if (!isSafeRelPath(split.base)) return error.InvalidSpec;
+        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, split.subdir orelse split.base);
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .kernel, .source = .github };
         errdefer dep.deinit(a);
-        dep.repo = try a.dupe(u8, repo);
-        dep.rev = try a.dupe(u8, rev);
+        dep.repo = try a.dupe(u8, split.base);
+        dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
+        try applyShorthandRef(a, &dep, ref_opt, "main");
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
 
-    if (std.mem.startsWith(u8, spec, "git+")) {
-        const rest = spec["git+".len..];
-        const scheme_end = if (std.mem.indexOf(u8, rest, "://")) |si| si + 3 else 0;
-        const first_slash = std.mem.indexOfScalarPos(u8, rest, scheme_end, '/') orelse rest.len;
-        const rev_at = if (first_slash < rest.len) std.mem.indexOfScalarPos(u8, rest, first_slash, '@') else null;
-        const url = if (rev_at) |i| rest[0..i] else rest;
-        const rev = if (rev_at) |i| rest[i + 1 ..] else "HEAD";
-        if (!isSafeGitUrl(url)) return error.InvalidSpec;
-        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, url);
+    if (std.mem.startsWith(u8, spec, "git+") or std.mem.startsWith(u8, spec, "git:")) {
+        const rest = spec[4..];
+        const path_start: usize = if (std.mem.indexOf(u8, rest, "://")) |si|
+            (std.mem.indexOfScalarPos(u8, rest, si + 3, '/') orelse rest.len)
+        else if (std.mem.startsWith(u8, rest, "git@"))
+            (std.mem.indexOfScalarPos(u8, rest, 4, ':') orelse rest.len)
+        else
+            return error.InvalidSpec;
+
+        const rev_at: ?usize = if (path_start < rest.len) blk_at: {
+            const local_at = std.mem.lastIndexOfScalar(u8, rest[path_start..], '@') orelse break :blk_at null;
+            break :blk_at path_start + local_at;
+        } else null;
+
+        const before_ref = if (rev_at) |i| rest[0..i] else rest;
+        const ref_opt: ?[]const u8 = if (rev_at) |i| rest[i + 1 ..] else null;
+        const split = try splitSubdir(before_ref, path_start);
+        if (!isSafeGitUrl(split.base)) return error.InvalidSpec;
+        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, split.subdir orelse split.base);
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .kernel, .source = .git };
         errdefer dep.deinit(a);
-        dep.url = try a.dupe(u8, url);
-        dep.rev = try a.dupe(u8, rev);
+        dep.url = try a.dupe(u8, split.base);
+        dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
+        try applyShorthandRef(a, &dep, ref_opt, "HEAD");
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
 
     if (std.mem.startsWith(u8, spec, "path:")) {
         const p = spec["path:".len..];
-        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, p);
+        const split = try splitSubdir(p, 0);
+        if (split.base.len == 0 or split.base[0] == '-') return error.InvalidSpec;
+        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, split.subdir orelse split.base);
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .lib, .source = .path };
         errdefer dep.deinit(a);
-        dep.path = try a.dupe(u8, p);
+        dep.path = try a.dupe(u8, split.base);
+        dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
         return dep;
     }
 
     if (std.mem.startsWith(u8, spec, "https://") or std.mem.startsWith(u8, spec, "http://")) {
-        if (!isSafeGitUrl(spec)) return error.InvalidSpec;
-        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, spec);
+        const scheme_end = (std.mem.indexOf(u8, spec, "://") orelse 0) + 3;
+        const path_start = std.mem.indexOfScalarPos(u8, spec, scheme_end, '/') orelse spec.len;
+        const split = try splitSubdir(spec, path_start);
+        if (!isSafeGitUrl(split.base)) return error.InvalidSpec;
+        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, split.subdir orelse split.base);
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .asset, .source = .url };
         errdefer dep.deinit(a);
-        dep.url = try a.dupe(u8, spec);
+        dep.url = try a.dupe(u8, split.base);
+        dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
@@ -961,14 +1369,54 @@ pub const LockEntry = struct {
     kind: DepKind,
     source: SourceKind,
     resolved: []u8,
+    subdir: ?[]u8 = null,
+    version: ?[]u8 = null,
+    commit: ?[]u8 = null,
+    adapter: ?[]u8 = null,
+    license: ?[]u8 = null,
+    recipe: ?[]u8 = null,
+    patches: std.ArrayListUnmanaged(LockedPatch) = .empty,
     install_path: []u8,
     sha256: []u8,
+    transitive: bool = false,
+    required_by: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn deinit(self: *LockEntry, a: Allocator) void {
         a.free(self.name);
         a.free(self.resolved);
+        if (self.subdir) |s| a.free(s);
+        if (self.version) |s| a.free(s);
+        if (self.commit) |s| a.free(s);
+        if (self.adapter) |s| a.free(s);
+        if (self.license) |s| a.free(s);
+        if (self.recipe) |s| a.free(s);
+        for (self.patches.items) |*lp| lp.deinit(a);
+        self.patches.deinit(a);
         a.free(self.install_path);
         a.free(self.sha256);
+        for (self.required_by.items) |r| a.free(r);
+        self.required_by.deinit(a);
+    }
+
+    pub fn addRequester(self: *LockEntry, a: Allocator, requester: []const u8) Allocator.Error!void {
+        for (self.required_by.items) |existing| {
+            if (std.mem.eql(u8, existing, requester)) return;
+        }
+        const dup = try a.dupe(u8, requester);
+        errdefer a.free(dup);
+        try self.required_by.append(a, dup);
+        std.mem.sort([]u8, self.required_by.items, {}, struct {
+            fn lessThan(_: void, x: []u8, y: []u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
+    }
+
+    pub fn hasRequester(self: *const LockEntry, requester: []const u8) bool {
+        for (self.required_by.items) |existing| {
+            if (std.mem.eql(u8, existing, requester)) return true;
+        }
+        return false;
     }
 };
 
@@ -983,6 +1431,20 @@ pub const Lockfile = struct {
     pub fn deinit(self: *Lockfile) void {
         for (self.entries.items) |*e| e.deinit(self.allocator);
         self.entries.deinit(self.allocator);
+    }
+
+    pub fn findEntry(self: *const Lockfile, name: []const u8) ?*const LockEntry {
+        for (self.entries.items) |*e| {
+            if (std.mem.eql(u8, e.name, name)) return e;
+        }
+        return null;
+    }
+
+    pub fn findEntryMut(self: *Lockfile, name: []const u8) ?*LockEntry {
+        for (self.entries.items) |*e| {
+            if (std.mem.eql(u8, e.name, name)) return e;
+        }
+        return null;
     }
 
     pub fn upsert(self: *Lockfile, entry: LockEntry) !void {
@@ -1018,17 +1480,129 @@ pub const Lockfile = struct {
             errdefer allocator.free(n_d);
             const r_d = try allocator.dupe(u8, tbl.getString("resolved") orelse "");
             errdefer allocator.free(r_d);
+
+            var sd_d: ?[]u8 = null;
+            errdefer if (sd_d) |s| allocator.free(s);
+            if (tbl.get("subdir")) |sd_val| {
+                if (!sd_val.isNull()) {
+                    const sd = sd_val.asString() orelse return error.InvalidSubdir;
+                    if (!isSafeSubdir(sd)) return error.InvalidSubdir;
+                    sd_d = try allocator.dupe(u8, sd);
+                }
+            }
+
+            var ver_d: ?[]u8 = null;
+            errdefer if (ver_d) |s| allocator.free(s);
+            if (tbl.get("version")) |ver_val| {
+                if (!ver_val.isNull()) {
+                    const ver_s = ver_val.asString() orelse return error.InvalidLockfile;
+                    ver_d = try allocator.dupe(u8, ver_s);
+                }
+            }
+
+            var com_d: ?[]u8 = null;
+            errdefer if (com_d) |s| allocator.free(s);
+            if (tbl.get("commit")) |com_val| {
+                if (!com_val.isNull()) {
+                    const com_s = com_val.asString() orelse return error.InvalidLockfile;
+                    com_d = try allocator.dupe(u8, com_s);
+                }
+            }
+
+            var ad_d: ?[]u8 = null;
+            errdefer if (ad_d) |s| allocator.free(s);
+            if (tbl.get("adapter")) |ad_val| {
+                if (!ad_val.isNull()) {
+                    const ad_s = ad_val.asString() orelse return error.InvalidLockfile;
+                    ad_d = try allocator.dupe(u8, ad_s);
+                }
+            }
+
+            var lic_d: ?[]u8 = null;
+            errdefer if (lic_d) |s| allocator.free(s);
+            if (tbl.get("license")) |lic_val| {
+                if (!lic_val.isNull()) {
+                    const lic_s = lic_val.asString() orelse return error.InvalidLockfile;
+                    lic_d = try allocator.dupe(u8, lic_s);
+                }
+            }
+
+            var rec_d: ?[]u8 = null;
+            errdefer if (rec_d) |s| allocator.free(s);
+            if (tbl.get("recipe")) |rec_val| {
+                if (!rec_val.isNull()) {
+                    const rec_s = rec_val.asString() orelse return error.InvalidLockfile;
+                    rec_d = try allocator.dupe(u8, rec_s);
+                }
+            }
+
+            var locked_patches: std.ArrayListUnmanaged(LockedPatch) = .empty;
+            errdefer {
+                for (locked_patches.items) |*lp| lp.deinit(allocator);
+                locked_patches.deinit(allocator);
+            }
+            if (tbl.get("patches")) |pv| {
+                if (!pv.isNull()) {
+                    const arr = pv.asList() orelse return error.InvalidLockfile;
+                    for (arr) |item| {
+                        const pm = item.asMap() orelse return error.InvalidLockfile;
+                        const pp = pm.getString("path") orelse return error.InvalidLockfile;
+                        if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
+                        const ps = pm.getString("sha256") orelse return error.InvalidLockfile;
+                        const pp_d = try allocator.dupe(u8, pp);
+                        errdefer allocator.free(pp_d);
+                        const ps_d = try allocator.dupe(u8, ps);
+                        errdefer allocator.free(ps_d);
+                        try locked_patches.append(allocator, .{ .path = pp_d, .sha256 = ps_d });
+                    }
+                }
+            }
+
             const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse "");
             errdefer allocator.free(ip_d);
             const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse "");
             errdefer allocator.free(s_d);
+
+            var transitive = false;
+            if (tbl.get("transitive")) |tr_val| {
+                if (!tr_val.isNull()) {
+                    transitive = tr_val.asBool() orelse return error.InvalidLockfile;
+                }
+            }
+
+            var req_by: std.ArrayListUnmanaged([]u8) = .empty;
+            errdefer {
+                for (req_by.items) |r| allocator.free(r);
+                req_by.deinit(allocator);
+            }
+            if (tbl.get("required_by")) |rb_val| {
+                if (!rb_val.isNull()) {
+                    const arr = rb_val.asList() orelse return error.InvalidLockfile;
+                    for (arr) |item| {
+                        const rs = item.asString() orelse return error.InvalidLockfile;
+                        const r_dup = try allocator.dupe(u8, rs);
+                        errdefer allocator.free(r_dup);
+                        try req_by.append(allocator, r_dup);
+                    }
+                }
+            }
+
             try lf.entries.append(allocator, .{
                 .name = n_d,
                 .kind = kind,
                 .source = source,
                 .resolved = r_d,
+                .subdir = sd_d,
+                .version = ver_d,
+                .commit = com_d,
+                .adapter = ad_d,
+                .license = lic_d,
+                .recipe = rec_d,
+                .patches = locked_patches,
                 .install_path = ip_d,
                 .sha256 = s_d,
+                .transitive = transitive,
+                .required_by = req_by,
             });
         }
         return lf;
@@ -1056,7 +1630,7 @@ pub const Lockfile = struct {
 
         try w.writeAll("packages:\n");
         for (order) |ei| {
-            const e = self.entries.items[ei];
+            const e = &self.entries.items[ei];
             try w.writeAll("  ");
             try yaml.writeYamlString(w, e.name);
             try w.writeAll(":\n    kind: ");
@@ -1065,12 +1639,91 @@ pub const Lockfile = struct {
             try yaml.writeYamlString(w, e.source.asString());
             try w.writeAll("\n    resolved: ");
             try yaml.writeYamlString(w, e.resolved);
+            if (e.subdir) |sd| {
+                try w.writeAll("\n    subdir: ");
+                try yaml.writeYamlString(w, sd);
+            }
+            if (e.version) |ver| {
+                try w.writeAll("\n    version: ");
+                try yaml.writeYamlString(w, ver);
+            }
+            if (e.commit) |com| {
+                try w.writeAll("\n    commit: ");
+                try yaml.writeYamlString(w, com);
+            }
+            if (e.adapter) |ad| {
+                try w.writeAll("\n    adapter: ");
+                try yaml.writeYamlString(w, ad);
+            }
+            if (e.license) |lic| {
+                try w.writeAll("\n    license: ");
+                try yaml.writeYamlString(w, lic);
+            }
+            if (e.recipe) |rec| {
+                try w.writeAll("\n    recipe: ");
+                try yaml.writeYamlString(w, rec);
+            }
+            if (e.patches.items.len > 0) {
+                try w.writeAll("\n    patches:");
+                for (e.patches.items) |lp| {
+                    try w.writeAll("\n      - path: ");
+                    try yaml.writeYamlString(w, lp.path);
+                    try w.writeAll("\n        sha256: ");
+                    try yaml.writeYamlString(w, lp.sha256);
+                }
+            }
             try w.writeAll("\n    install_path: ");
             try yaml.writeYamlString(w, e.install_path);
             try w.writeAll("\n    sha256: ");
             try yaml.writeYamlString(w, e.sha256);
+            if (e.transitive) {
+                try w.writeAll("\n    transitive: true");
+            }
+            if (e.required_by.items.len > 0) {
+                const rb_order = try allocator.alloc(usize, e.required_by.items.len);
+                defer allocator.free(rb_order);
+                for (rb_order, 0..) |*slot, i| slot.* = i;
+                std.mem.sort(usize, rb_order, e.required_by.items, struct {
+                    fn lessThan(items: []const []u8, a: usize, b: usize) bool {
+                        return std.mem.lessThan(u8, items[a], items[b]);
+                    }
+                }.lessThan);
+                try w.writeAll("\n    required_by:");
+                for (rb_order) |ri| {
+                    try w.writeAll("\n      - ");
+                    try yaml.writeYamlString(w, e.required_by.items[ri]);
+                }
+            }
             try w.writeByte('\n');
         }
         return aw.toOwnedSlice();
+    }
+
+    /// Deterministically generates `THIRD_PARTY_NOTICES.md` for all direct + transitive entries in this lockfile.
+    pub fn generateNotices(
+        self: *const Lockfile,
+        allocator: Allocator,
+        io: std.Io,
+        project_name: []const u8,
+        project_version: []const u8,
+    ) ![]u8 {
+        const inputs = try allocator.alloc(license.NoticeEntryInput, self.entries.items.len);
+        defer allocator.free(inputs);
+        for (self.entries.items, 0..) |*e, i| {
+            inputs[i] = .{
+                .name = e.name,
+                .kind = e.kind.sectionPrefix(),
+                .source = e.source.asString(),
+                .resolved = e.resolved,
+                .subdir = e.subdir,
+                .version = e.version,
+                .commit = e.commit,
+                .license = e.license,
+                .install_path = e.install_path,
+                .sha256 = e.sha256,
+                .transitive = e.transitive,
+            };
+        }
+        return license.generateNotices(allocator, io, project_name, project_version, inputs);
     }
 };

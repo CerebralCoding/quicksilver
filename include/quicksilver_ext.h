@@ -37,6 +37,11 @@ typedef enum QsDType {
     QS_DTYPE_BFLOAT16 = 11,
 } QsDType;
 
+typedef enum QsMathOrder {
+    QS_MATH_ORDER_FAST_LOSSLESS = 0,
+    QS_MATH_ORDER_MLX = 1,
+} QsMathOrder;
+
 #define QS_PLUGIN_ABI_VERSION 1u
 
 #define QS_BACKEND_MASK_METAL (1u << 0)
@@ -54,6 +59,11 @@ typedef enum QsDType {
 int qs_ext_init_backend(int backend_kind);
 void qs_ext_shutdown(void);
 const char* qs_ext_last_error(void);
+
+// Runtime math-order selection (`QS_MATH_ORDER_FAST_LOSSLESS = 0`, `QS_MATH_ORDER_MLX = 1`, or `-1` to restore `QUICKSILVER_MATH_ORDER` env default).
+// Returns 0 on success, -1 on invalid value.
+int qs_ext_set_math_order(int math_order);
+int qs_ext_get_math_order(void);
 
 // Static bump-pointer scratch Arena (256-byte aligned, zero per-step malloc).
 void* qs_ext_arena_create(size_t capacity_bytes);

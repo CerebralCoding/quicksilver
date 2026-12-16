@@ -1,0 +1,48 @@
+package:
+  name: quickdraft
+  version: 0.1.0
+  kind: lib
+  header: include/quickdraft.h
+  description: "Deterministic Speculative Decoding, Tree Drafting, EV Width Planning & B=64 Pool (libquickdraft) for Quicksilver"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libquickdraft.dylib
+    symbol: qd_version
+    build: zig build -Doptimize=ReleaseFast
+  macos-arm64:
+    library: zig-out/lib/libquickdraft.dylib
+    symbol: qd_version
+    build: zig build -Doptimize=ReleaseFast
+  metal:
+    library: zig-out/lib/libquickdraft.dylib
+    symbol: qd_version
+    build: zig build -Doptimize=ReleaseFast
+  linux-x86_64:
+    library: zig-out/lib/libquickdraft.so
+    symbol: qd_version
+    build: zig build -Doptimize=ReleaseFast
+  linux-arm64:
+    library: zig-out/lib/libquickdraft.so
+    symbol: qd_version
+    build: zig build -Doptimize=ReleaseFast
+  cuda:
+    library: zig-out/lib/libquickdraft.so
+    symbol: qd_version
+    build: zig build -Doptimize=ReleaseFast
+  rdna4:
+    library: zig-out/lib/libquickdraft.so
+    symbol: qd_version
+    build: zig build -Doptimize=ReleaseFast
+  hip:
+    library: zig-out/lib/libquickdraft.so
+    symbol: qd_version
+    build: zig build -Doptimize=ReleaseFast
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+  test: zig build test
