@@ -92,7 +92,8 @@ kernel void qs_bf16_gemm_nt_nax(
 // 2. Hardware-Accelerated NAX Tiled Affine Q4-G64 GEMM (`qs_q4_g64_gemm_nax_bf16`)
 //    Y[M, N] = X[M, K] @ dequant(W_q[N, K/8], scales[N, K/64], biases[N, K/64])^T
 //    Tile: BM = 64, BN = 64, BK = 64 (exact 1 group_size=64 block per K-step),
-//    4 simdgroups (128 threads/TG), 8 KiB TG mem -> max occupancy + 64x weight reuse!
+//    4 simdgroups (128 threads/TG), 18 KiB padded double-buffered TG SRAM (stride 72 bf16 =
+//    9 uint4 -> zero bank conflicts), software-pipelined dequant overlapped with NAX matmul2d.
 //    Grid: (ceil(M / 64), ceil(N / 64), 1), TG: (128, 1, 1).
 // ---------------------------------------------------------------------------
 kernel void qs_q4_g64_gemm_nax_bf16(
@@ -116,7 +117,8 @@ kernel void qs_q4_g64_gemm_nax_bf16(
     const int ng64 = K >> 6;
     const int k_words = K >> 3;
 
-    threadgroup bfloat16_t smB[2][64 * 64];
+    constexpr uint SMB_STRIDE = 72u;
+    alignas(16) threadgroup bfloat16_t smB[2][64 * SMB_STRIDE];
 
     constexpr auto desc = matmul2d_descriptor(
         64,
@@ -135,7 +137,7 @@ kernel void qs_q4_g64_gemm_nax_bf16(
     auto tB0 = tensor<threadgroup bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
         smB[0],
         dextents<int32_t, 2>(64, 64),
-        array<int32_t, 2>({1, 64}));
+        array<int32_t, 2>({1, int(SMB_STRIDE)}));
     auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
     for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
         if (cT.is_valid_element(i)) {
@@ -151,42 +153,85 @@ kernel void qs_q4_g64_gemm_nax_bf16(
     const ushort4 q4_mask = ushort4(0x6400u);
     const half4 q4_bias = half4(1024.0h);
 
-    for (int g = 0; g < ng64; ++g) {
-        const int buf_idx = g & 1;
-        threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[buf_idx] + row_b * 64u + half_idx * 32u);
-        if (valid_n) {
-            const float ws = float(scales[size_t(gn) * size_t(ng64) + size_t(g)]);
-            const float wb = float(biases[size_t(gn) * size_t(ng64) + size_t(g)]);
-            const device uint* wp = w_q + size_t(gn) * size_t(k_words) + size_t(g) * 8ul + size_t(half_idx) * 4ul;
-            const uint4 w4 = w_al16 ? (*(const device uint4*)wp) : uint4(wp[0], wp[1], wp[2], wp[3]);
-            #pragma clang loop unroll(full)
-            for (int wi = 0; wi < 4; ++wi) {
-                const uint uv = w4[wi];
-                const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-                const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-                const float4 q0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
-                const float4 q1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
-                const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(metal::fma(q0, ws, wb));
-                const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(metal::fma(q1, ws, wb));
-                dst_u4[wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
-            }
-        } else {
-            #pragma clang loop unroll(full)
-            for (int wi = 0; wi < 4; ++wi) {
-                dst_u4[wi] = uint4(0u);
+    const device uint* w_row = w_q + size_t(gn) * size_t(k_words) + size_t(half_idx) * 4ul;
+    const device bfloat16_t* s_row = scales + size_t(gn) * size_t(ng64);
+    const device bfloat16_t* b_row = biases + size_t(gn) * size_t(ng64);
+    device bfloat16_t* x_m0 = x + size_t(m0) * size_t(K);
+
+    if (ng64 > 0) {
+        // Prologue: cooperatively dequantize group g = 0 into smB[0].
+        {
+            threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[0] + row_b * SMB_STRIDE + half_idx * 32u);
+            if (valid_n) {
+                const float ws = float(s_row[0]);
+                const float wb = float(b_row[0]);
+                const uint4 w4 = w_al16 ? (*(const device uint4*)w_row) : uint4(w_row[0], w_row[1], w_row[2], w_row[3]);
+                #pragma clang loop unroll(full)
+                for (int wi = 0; wi < 4; ++wi) {
+                    const uint uv = w4[wi];
+                    const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
+                    const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
+                    const float4 q0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
+                    const float4 q1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                    const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(metal::fma(q0, ws, wb));
+                    const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(metal::fma(q1, ws, wb));
+                    dst_u4[wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (int wi = 0; wi < 4; ++wi) {
+                    dst_u4[wi] = uint4(0u);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        auto tA = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
-            x + size_t(m0) * size_t(K) + size_t(g) * 64ul,
-            dextents<int32_t, 2>(64, m_len),
-            array<int32_t, 2>({1, K}));
-        auto tB = tensor<threadgroup bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
-            smB[buf_idx],
-            dextents<int32_t, 2>(64, 64),
-            array<int32_t, 2>({1, 64}));
-        op.run(tA, tB, cT);
+        for (int g = 0; g < ng64; ++g) {
+            const int cur_buf = g & 1;
+            const int nxt_buf = cur_buf ^ 1;
+            const bool has_nxt = (g + 1 < ng64);
+
+            // Software-pipelined dequant of group g + 1 into disjoint buffer smB[nxt_buf].
+            if (has_nxt) {
+                threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[nxt_buf] + row_b * SMB_STRIDE + half_idx * 32u);
+                if (valid_n) {
+                    const float ws = float(s_row[g + 1]);
+                    const float wb = float(b_row[g + 1]);
+                    const device uint* wp = w_row + size_t(g + 1) * 8ul;
+                    const uint4 w4 = w_al16 ? (*(const device uint4*)wp) : uint4(wp[0], wp[1], wp[2], wp[3]);
+                    #pragma clang loop unroll(full)
+                    for (int wi = 0; wi < 4; ++wi) {
+                        const uint uv = w4[wi];
+                        const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
+                        const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
+                        const float4 q0 = float4(as_type<half4>(nl | q4_mask) - q4_bias);
+                        const float4 q1 = float4(as_type<half4>(nh | q4_mask) - q4_bias);
+                        const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(metal::fma(q0, ws, wb));
+                        const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(metal::fma(q1, ws, wb));
+                        dst_u4[wi] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+                    }
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (int wi = 0; wi < 4; ++wi) {
+                        dst_u4[wi] = uint4(0u);
+                    }
+                }
+            }
+
+            auto tA = tensor<device bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
+                x_m0 + size_t(g) * 64ul,
+                dextents<int32_t, 2>(64, m_len),
+                array<int32_t, 2>({1, K}));
+            auto tB = tensor<threadgroup bfloat16_t, dextents<int32_t, 2>, tensor_inline>(
+                smB[cur_buf],
+                dextents<int32_t, 2>(64, 64),
+                array<int32_t, 2>({1, int(SMB_STRIDE)}));
+            op.run(tA, tB, cT);
+
+            if (has_nxt) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
     }
 
     if (m_len == 64 && n_len == 64) {
@@ -878,7 +923,8 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
     const device bfloat16_t* x_base = x + size_t(fm) * size_t(K) + size_t(k_lane);
     device bfloat16_t* y_out = y + size_t(y_col);
 
-    const bool x_rows[2] = { int(fm) < M, int(fm) + 8 < M };
+    const bool x_row0 = int(fm) < M;
+    const bool x_row1 = int(fm) + 8 < M;
 
     constexpr auto desc = matmul2d_descriptor(
         16,
@@ -901,25 +947,6 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
     }
 
     for (int k = int(sgi) * BK; k < K; k += WK * BK) {
-        vec<bfloat16_t, 4> xs[2][8];
-        #pragma clang loop unroll(full)
-        for (short r = 0; r < 2; ++r) {
-            if (x_rows[r]) {
-                const device uint4* xp = (const device uint4*)(x_base + size_t(r) * 8ul * size_t(K) + size_t(k));
-                #pragma clang loop unroll(full)
-                for (short i = 0; i < 4; ++i) {
-                    const uint4 v = xp[i];
-                    xs[r][2 * i + 0] = as_type<vec<bfloat16_t, 4>>(v.xy);
-                    xs[r][2 * i + 1] = as_type<vec<bfloat16_t, 4>>(v.zw);
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (short i = 0; i < 8; ++i) {
-                    xs[r][i] = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
-                }
-            }
-        }
-
         const int g = (k + k_lane) >> 6;
         uint ws[TN][2][4];
         float ss[TN][2];
@@ -941,68 +968,71 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
             }
         }
 
-        #pragma clang loop unroll(full)
-        for (short f = 0; f < TK; ++f) {
-            #pragma clang loop unroll(full)
-            for (short r = 0; r < 2; ++r) {
-                const vec<bfloat16_t, 4> xv = xs[r][f];
-                ct_a[4 * r + 0] = xv[0];
-                ct_a[4 * r + 1] = xv[1];
-                ct_a[4 * r + 2] = xv[2];
-                ct_a[4 * r + 3] = xv[3];
-            }
+        const device uint4* xp0 = (const device uint4*)(x_base + size_t(k));
+        const device uint4* xp1 = (const device uint4*)(x_base + 8ul * size_t(K) + size_t(k));
 
-            const short word = f >> 1;
-            const short shift = (f & 1) ? 16 : 0;
+        #pragma clang loop unroll(full)
+        for (short word = 0; word < TK / 2; ++word) {
+            const uint4 xv0 = x_row0 ? xp0[word] : uint4(0u);
+            const uint4 xv1 = x_row1 ? xp1[word] : uint4(0u);
+
             #pragma clang loop unroll(full)
-            for (short t = 0; t < TN; ++t) {
+            for (short sub = 0; sub < 2; ++sub) {
+                const vec<bfloat16_t, 4> a0 = as_type<vec<bfloat16_t, 4>>(sub == 0 ? xv0.xy : xv0.zw);
+                const vec<bfloat16_t, 4> a1 = as_type<vec<bfloat16_t, 4>>(sub == 0 ? xv1.xy : xv1.zw);
+                ct_a[0] = a0[0];
+                ct_a[1] = a0[1];
+                ct_a[2] = a0[2];
+                ct_a[3] = a0[3];
+                ct_a[4] = a1[0];
+                ct_a[5] = a1[1];
+                ct_a[6] = a1[2];
+                ct_a[7] = a1[3];
+
+                const short shift = sub ? 16 : 0;
                 #pragma clang loop unroll(full)
-                for (short r = 0; r < 2; ++r) {
-                    const uint q = ws[t][r][word] >> shift;
-                    const float sc = ss[t][r];
-                    const float bi = bs[t][r];
+                for (short t = 0; t < TN; ++t) {
                     #pragma clang loop unroll(full)
-                    for (short j = 0; j < 4; ++j) {
-                        ct_b[8 * t + 4 * r + j] = bfloat16_t(sc * float((q >> (4 * j)) & 0xFu) + bi);
+                    for (short r = 0; r < 2; ++r) {
+                        const uint q = ws[t][r][word] >> shift;
+                        const float sc = ss[t][r];
+                        const float bi = bs[t][r];
+                        #pragma clang loop unroll(full)
+                        for (short j = 0; j < 4; ++j) {
+                            ct_b[8 * t + 4 * r + j] = bfloat16_t(sc * float((q >> (4 * j)) & 0xFu) + bi);
+                        }
                     }
                 }
+                gemm_op.run(ct_a, ct_b, ct_c);
             }
-            gemm_op.run(ct_a, ct_b, ct_c);
         }
     }
 
-    float d0[8];
-    float d1[8];
-    #pragma clang loop unroll(full)
-    for (short i = 0; i < 8; ++i) {
-        d0[i] = ct_c[i];
-        d1[i] = ct_c[8 + i];
-    }
-
-    threadgroup float Ps[(WK - 1) * 16 * BN];
+    constexpr int BN_STRIDE = BN + 1;
+    threadgroup float Ps[(WK - 1) * 16 * BN_STRIDE];
     if (sgi > 0u) {
-        threadgroup float* dst = Ps + (sgi - 1u) * 16u * uint(BN);
+        threadgroup float* dst = Ps + (sgi - 1u) * 16u * uint(BN_STRIDE);
         #pragma clang loop unroll(full)
         for (short r = 0; r < 2; ++r) {
             const int row = int(fm) + int(r) * 8;
             #pragma clang loop unroll(full)
             for (short j = 0; j < 4; ++j) {
-                dst[row * BN + int(fn) + int(j)] = d0[r * 4 + j];
-                dst[row * BN + 16 + int(fn) + int(j)] = d1[r * 4 + j];
+                dst[row * BN_STRIDE + int(fn) + int(j)] = ct_c[r * 4 + j];
+                dst[row * BN_STRIDE + 16 + int(fn) + int(j)] = ct_c[8 + r * 4 + j];
             }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgi == 0u) {
         for (int i = 0; i < WK - 1; ++i) {
-            const threadgroup float* src = Ps + i * 16 * BN;
+            const threadgroup float* src = Ps + i * 16 * BN_STRIDE;
             #pragma clang loop unroll(full)
             for (short r = 0; r < 2; ++r) {
                 const int row = int(fm) + int(r) * 8;
                 #pragma clang loop unroll(full)
                 for (short j = 0; j < 4; ++j) {
-                    d0[r * 4 + j] += src[row * BN + int(fn) + int(j)];
-                    d1[r * 4 + j] += src[row * BN + 16 + int(fn) + int(j)];
+                    ct_c[r * 4 + j] += src[row * BN_STRIDE + int(fn) + int(j)];
+                    ct_c[8 + r * 4 + j] += src[row * BN_STRIDE + 16 + int(fn) + int(j)];
                 }
             }
         }
@@ -1013,8 +1043,8 @@ kernel void qs_q4_g64_mlx_qmv_nax_bf16(
                 device bfloat16_t* yr = y_out + size_t(out_r) * size_t(N);
                 #pragma clang loop unroll(full)
                 for (short j = 0; j < 4; ++j) {
-                    yr[int(fn) + int(j)] = bfloat16_t(d0[r * 4 + j]);
-                    yr[16 + int(fn) + int(j)] = bfloat16_t(d1[r * 4 + j]);
+                    yr[int(fn) + int(j)] = bfloat16_t(ct_c[r * 4 + j]);
+                    yr[16 + int(fn) + int(j)] = bfloat16_t(ct_c[8 + r * 4 + j]);
                 }
             }
         }
