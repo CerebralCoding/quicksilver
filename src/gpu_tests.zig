@@ -2510,3 +2510,35 @@ test "native llm: gather, cast, route and update caller-owned recurrent state" {
     try std.testing.expectEqual(@as(f32, 1), state.hostSlice(f32).?[0]);
     try std.testing.expectEqual(qs.f32ToBf16(1), y.hostSlice(u16).?[0]);
 }
+
+test "native llm: grouped projections preserve token-major route order" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var a = try ctx.createArena(65536);
+    defer a.deinit();
+    var arena = try ctx.createArena(65536);
+    defer arena.deinit();
+    const x = try a.allocTensor(&.{ 2, 64 }, .bfloat16);
+    const w = try a.allocTensor(&.{ 2, 8, 64 }, .bfloat16);
+    const codes = try a.allocTensor(&.{ 2, 8, 8 }, .uint32);
+    const scales = try a.allocTensor(&.{ 2, 8, 1 }, .bfloat16);
+    const biases = try a.allocTensor(&.{ 2, 8, 1 }, .bfloat16);
+    const ids = try a.allocTensor(&.{ 2, 2 }, .int32);
+    const weights = try a.allocTensor(&.{ 2, 2 }, .float32);
+    @memcpy(ids.hostSlice(i32).?, &[_]i32{ 1, 0, 0, 1 });
+    @memcpy(weights.hostSlice(f32).?, &[_]f32{ 0.25, 0.75, 0.25, 0.75 });
+    for (x.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(if (i < 64) 1 else 2);
+    for (w.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(if (i < 512) 1 else 3);
+    @memset(codes.hostSlice(u32).?, 0x11111111);
+    @memset(biases.hostSlice(u16).?, 0);
+    for (scales.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(if (i < 8) 1 else 3);
+    var step = try qs.llm.Step.begin(&ctx, &arena);
+    defer step.deinit();
+    const dense = try step.groupedLinear(x, .{ .format = .bf16_nt, .weight = w }, ids);
+    const q4 = try step.groupedLinear(x, .{ .format = .q4_g64_affine, .weight = codes, .scales = scales, .biases = biases }, ids);
+    const out = try step.combine(dense, weights);
+    try step.submit();
+    _ = try step.wait();
+    try std.testing.expectEqualSlices(u16, dense.hostSlice(u16).?, q4.hostSlice(u16).?);
+    for (out.hostSlice(u16).?, 0..) |value, i| try std.testing.expectEqual(qs.f32ToBf16(if (i < 8) 96 else 320), value);
+}

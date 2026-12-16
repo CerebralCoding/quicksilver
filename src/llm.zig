@@ -9,7 +9,7 @@ const Error = qs.Error;
 
 pub const Weight = fused.QuantWeight;
 pub const Activation = enum { silu, gelu };
-pub const Op = enum { gather, rms_norm, linear, gated, add, rope, attention, append_kv, top_k, recurrent, cast };
+pub const Op = enum { gather, rms_norm, linear, gated, add, rope, attention, append_kv, top_k, grouped_linear, combine, recurrent, cast };
 pub const Requirement = struct { op: Op, dtype: qs.DType = .bfloat16 };
 
 /// Check operator and activation dtype before reserving persistent model state.
@@ -232,6 +232,43 @@ pub const Step = struct {
         const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
         errdefer self.phase = .failed;
         try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset);
+        return out;
+    }
+
+    /// [tokens, K] or [tokens, routes, K] times a bank of expert weights.
+    /// ids are token-major expert indices returned by topK for that bank.
+    pub fn groupedLinear(self: *Step, x: Tensor, bank: Weight, ids: Tensor) Error!Tensor {
+        try self.check(.grouped_linear, x);
+        try dense(ids);
+        if (ids.dtype != .int32) return error.InvalidDType;
+        if (ids.ndim != 2 or (x.ndim != 2 and x.ndim != 3) or x.shape[0] != ids.shape[0] or (x.ndim == 3 and x.shape[1] != ids.shape[1])) return error.InvalidShape;
+        const experts = bank.weight.shape[0];
+        const k = x.shape[x.ndim - 1];
+        var sample = bank;
+        inline for (.{ "weight", "scales", "biases" }) |name| {
+            const t: ?Tensor = @field(bank, name);
+            if (t) |v| {
+                try dense(v);
+                if (v.ndim != 3 or v.shape[0] != experts) return error.InvalidShape;
+                @field(sample, name) = try (try v.sliceDim0(0, 1)).reshape(v.shape[1..3]);
+            }
+        }
+        const n = try outputWidth(sample, k);
+        if (ids.elemCount() > std.math.maxInt(u32) / @as(u32, @intCast(n))) return error.InvalidShape;
+        const out = try self.scratch.allocTensor(&.{ ids.shape[0], ids.shape[1], n }, .bfloat16);
+        errdefer self.phase = .failed;
+        try fused.dispatchGrouped(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, bank, ids, out);
+        return out;
+    }
+
+    pub fn combine(self: *Step, x: Tensor, weights: Tensor) Error!Tensor {
+        try self.check(.combine, x);
+        try dense(weights);
+        if (weights.dtype != .float32) return error.InvalidDType;
+        if (x.ndim != 3 or !std.mem.eql(i32, x.shape[0..2], weights.shapeSlice())) return error.InvalidShape;
+        const out = try self.scratch.allocTensor(&.{ x.shape[0], x.shape[2] }, x.dtype);
+        errdefer self.phase = .failed;
+        try fused.dispatchCombine(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weights, out);
         return out;
     }
 

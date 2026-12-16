@@ -2978,7 +2978,7 @@ struct QsGatherMmParams {
     uint K;
     uint E;
     uint lhs_rows; // number of rows in x
-    uint has_lhs_idx;
+    uint has_lhs_idx; // 0 cyclic, 1 explicit indices, 2 repeat each token for its routes
     uint has_rhs_idx;
     uint transpose_w;
     uint group_size;
@@ -3002,7 +3002,7 @@ kernel void qs_gather_mm_bf16(
     const uint lk = lane & 7u;
     if (m >= p.M || n >= p.N) return;
 
-    const uint xr = (p.has_lhs_idx != 0u)
+    const uint xr = p.has_lhs_idx == 2u ? m / (p.M / p.lhs_rows) : (p.has_lhs_idx != 0u)
         ? qs_read_idx(lhs_idx, m, p.lhs_rows, p.lhs_is_u32)
         : (m % p.lhs_rows);
     const uint e = (p.has_rhs_idx != 0u)
@@ -3046,7 +3046,7 @@ kernel void qs_gather_qmm_affine_bf16(
     const uint lk = lane & 7u;
     if (m >= p.M || n >= p.N) return;
 
-    const uint xr = (p.has_lhs_idx != 0u)
+    const uint xr = p.has_lhs_idx == 2u ? m / (p.M / p.lhs_rows) : (p.has_lhs_idx != 0u)
         ? qs_read_idx(lhs_idx, m, p.lhs_rows, p.lhs_is_u32)
         : (m % p.lhs_rows);
     const uint e = (p.has_rhs_idx != 0u)
