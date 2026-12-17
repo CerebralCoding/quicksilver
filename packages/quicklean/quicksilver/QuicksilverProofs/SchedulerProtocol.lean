@@ -232,13 +232,13 @@ private theorem not_hasActiveRecording_slots {st : State} (h : st.hasActiveRecor
 
 theorem init_wellFormed : WellFormed State.init :=
   { timelineBounded := Nat.zero_le _
-  , signalsBounded := fun _ h => by cases h
+  , signalsBounded := fun _ h => (by cases h)
   , signalsDecreasing := List.Pairwise.nil
-  , exclusiveRecording := fun h => by cases h
-  , slot0RecordingSignal := fun h => by cases h
-  , slot1RecordingSignal := fun h => by cases h
-  , slot0Terminal := by simp [State.init, SlotState.init, TerminalStatus.isTerminal]
-  , slot1Terminal := by simp [State.init, SlotState.init, TerminalStatus.isTerminal] }
+  , exclusiveRecording := fun h => (by cases h)
+  , slot0RecordingSignal := fun h => (by cases h)
+  , slot1RecordingSignal := fun h => (by cases h)
+  , slot0Terminal := (by simp [State.init, SlotState.init, TerminalStatus.isTerminal])
+  , slot1Terminal := (by simp [State.init, SlotState.init, TerminalStatus.isTerminal]) }
 
 theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
     (hwf : WellFormed st) (h : step st ev = .ok st') : WellFormed st' := by
@@ -253,7 +253,6 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
     rw [if_neg hrec] at h
     by_cases hslot : t.slot = st.nextSlot
     · rw [if_pos hslot] at h
-      dsimp only at h
       by_cases hidle : (st.getSlot t.slot).phase = .idle
       · rw [if_pos hidle] at h
         by_cases hlt : st.committedTimeline < maxTimeline
@@ -277,7 +276,7 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
                     , exclusiveRecording := fun _ => h1nr
                     , slot0RecordingSignal := fun _ => hsig
                     , slot1RecordingSignal := fun h1 => False.elim (h1nr h1)
-                    , slot0Terminal := by simp [TerminalStatus.isTerminal]
+                    , slot0Terminal := (by simp [TerminalStatus.isTerminal])
                     , slot1Terminal := hwf.slot1Terminal }
                 | s1 =>
                   dsimp only [State.setSlot]
@@ -289,7 +288,7 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
                     , slot0RecordingSignal := fun h0 => False.elim (h0nr h0)
                     , slot1RecordingSignal := fun _ => hsig
                     , slot0Terminal := hwf.slot0Terminal
-                    , slot1Terminal := by simp [TerminalStatus.isTerminal] }
+                    , slot1Terminal := (by simp [TerminalStatus.isTerminal]) }
               · rw [if_neg hsig] at h; cases h
             · rw [if_neg hwait] at h; cases h
           · rw [if_neg hgen] at h; cases h
@@ -298,7 +297,6 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
     · rw [if_neg hslot] at h; cases h
   | abort t =>
     simp only [step] at h
-    dsimp only at h
     by_cases hrec : (st.getSlot t.slot).phase = .recording
     · rw [if_pos hrec] at h
       by_cases hgen : t.gen = (st.getSlot t.slot).gen
@@ -314,10 +312,10 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
               { timelineBounded := hwf.timelineBounded
               , signalsBounded := hwf.signalsBounded
               , signalsDecreasing := hwf.signalsDecreasing
-              , exclusiveRecording := fun h0 => by cases h0
-              , slot0RecordingSignal := fun h0 => by cases h0
+              , exclusiveRecording := fun h0 => (by cases h0)
+              , slot0RecordingSignal := fun h0 => (by cases h0)
               , slot1RecordingSignal := hwf.slot1RecordingSignal
-              , slot0Terminal := by simp [TerminalStatus.isTerminal]
+              , slot0Terminal := (by simp [TerminalStatus.isTerminal])
               , slot1Terminal := hwf.slot1Terminal }
           | s1 =>
             dsimp only [State.setSlot]
@@ -325,11 +323,11 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
               { timelineBounded := hwf.timelineBounded
               , signalsBounded := hwf.signalsBounded
               , signalsDecreasing := hwf.signalsDecreasing
-              , exclusiveRecording := fun _ h1 => by cases h1
+              , exclusiveRecording := fun _ h1 => (by cases h1)
               , slot0RecordingSignal := hwf.slot0RecordingSignal
-              , slot1RecordingSignal := fun h1 => by cases h1
+              , slot1RecordingSignal := fun h1 => (by cases h1)
               , slot0Terminal := hwf.slot0Terminal
-              , slot1Terminal := by simp [TerminalStatus.isTerminal] }
+              , slot1Terminal := (by simp [TerminalStatus.isTerminal]) }
         · rw [if_neg hsig] at h; cases h
       · rw [if_neg hgen] at h; cases h
     · rw [if_neg hrec] at h; cases h
@@ -338,7 +336,6 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
     by_cases hpois : st.poisoned = true
     · rw [if_pos hpois] at h; cases h
     rw [if_neg hpois] at h
-    dsimp only at h
     by_cases hrec : (st.getSlot t.slot).phase = .recording
     · rw [if_pos hrec] at h
       by_cases hgen : t.gen = (st.getSlot t.slot).gen
@@ -373,10 +370,10 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
                     { timelineBounded := htb
                     , signalsBounded := hsb
                     , signalsDecreasing := hsd
-                    , exclusiveRecording := fun h0 => by cases h0
-                    , slot0RecordingSignal := fun h0 => by cases h0
+                    , exclusiveRecording := fun h0 => (by cases h0)
+                    , slot0RecordingSignal := fun h0 => (by cases h0)
                     , slot1RecordingSignal := fun h1 => False.elim (h1nr h1)
-                    , slot0Terminal := by simp [TerminalStatus.isTerminal]
+                    , slot0Terminal := (by simp [TerminalStatus.isTerminal])
                     , slot1Terminal := hwf.slot1Terminal }
                 | s1 =>
                   rw [ht] at hrec
@@ -388,9 +385,9 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
                     , signalsDecreasing := hsd
                     , exclusiveRecording := fun h0 => False.elim (h0nr h0)
                     , slot0RecordingSignal := fun h0 => False.elim (h0nr h0)
-                    , slot1RecordingSignal := fun h1 => by cases h1
+                    , slot1RecordingSignal := fun h1 => (by cases h1)
                     , slot0Terminal := hwf.slot0Terminal
-                    , slot1Terminal := by simp [TerminalStatus.isTerminal] }
+                    , slot1Terminal := (by simp [TerminalStatus.isTerminal]) }
               · rw [if_neg hss] at h; cases h
             · rw [if_neg hsig] at h; cases h
           · rw [if_neg hwait] at h; cases h
@@ -399,7 +396,6 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
     · rw [if_neg hrec] at h; cases h
   | complete s succeeded =>
     simp only [step] at h
-    dsimp only at h
     by_cases hinf : (st.getSlot s).phase = .inflight
     · rw [if_pos hinf] at h
       by_cases hok : succeeded = true
@@ -413,10 +409,10 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
             { timelineBounded := hwf.timelineBounded
             , signalsBounded := hwf.signalsBounded
             , signalsDecreasing := hwf.signalsDecreasing
-            , exclusiveRecording := fun h0 => by cases h0
-            , slot0RecordingSignal := fun h0 => by cases h0
+            , exclusiveRecording := fun h0 => (by cases h0)
+            , slot0RecordingSignal := fun h0 => (by cases h0)
             , slot1RecordingSignal := hwf.slot1RecordingSignal
-            , slot0Terminal := by simp [TerminalStatus.isTerminal]
+            , slot0Terminal := (by simp [TerminalStatus.isTerminal])
             , slot1Terminal := hwf.slot1Terminal }
         | s1 =>
           dsimp only [State.setSlot]
@@ -424,11 +420,11 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
             { timelineBounded := hwf.timelineBounded
             , signalsBounded := hwf.signalsBounded
             , signalsDecreasing := hwf.signalsDecreasing
-            , exclusiveRecording := fun _ h1 => by cases h1
+            , exclusiveRecording := fun _ h1 => (by cases h1)
             , slot0RecordingSignal := hwf.slot0RecordingSignal
-            , slot1RecordingSignal := fun h1 => by cases h1
+            , slot1RecordingSignal := fun h1 => (by cases h1)
             , slot0Terminal := hwf.slot0Terminal
-            , slot1Terminal := by simp [TerminalStatus.isTerminal] }
+            , slot1Terminal := (by simp [TerminalStatus.isTerminal]) }
       · rw [if_neg hok] at h
         injection h with hst
         subst hst
@@ -439,10 +435,10 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
             { timelineBounded := hwf.timelineBounded
             , signalsBounded := hwf.signalsBounded
             , signalsDecreasing := hwf.signalsDecreasing
-            , exclusiveRecording := fun h0 => by cases h0
-            , slot0RecordingSignal := fun h0 => by cases h0
+            , exclusiveRecording := fun h0 => (by cases h0)
+            , slot0RecordingSignal := fun h0 => (by cases h0)
             , slot1RecordingSignal := hwf.slot1RecordingSignal
-            , slot0Terminal := by simp [TerminalStatus.isTerminal]
+            , slot0Terminal := (by simp [TerminalStatus.isTerminal])
             , slot1Terminal := hwf.slot1Terminal }
         | s1 =>
           dsimp only [State.setSlot]
@@ -450,15 +446,14 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
             { timelineBounded := hwf.timelineBounded
             , signalsBounded := hwf.signalsBounded
             , signalsDecreasing := hwf.signalsDecreasing
-            , exclusiveRecording := fun _ h1 => by cases h1
+            , exclusiveRecording := fun _ h1 => (by cases h1)
             , slot0RecordingSignal := hwf.slot0RecordingSignal
-            , slot1RecordingSignal := fun h1 => by cases h1
+            , slot1RecordingSignal := fun h1 => (by cases h1)
             , slot0Terminal := hwf.slot0Terminal
-            , slot1Terminal := by simp [TerminalStatus.isTerminal] }
+            , slot1Terminal := (by simp [TerminalStatus.isTerminal]) }
     · rw [if_neg hinf] at h; cases h
   | retire s =>
     simp only [step] at h
-    dsimp only at h
     by_cases hterm : (st.getSlot s).terminal.isTerminal = true
     · rw [if_pos hterm] at h
       by_cases hcomp : (st.getSlot s).phase = .completed
@@ -472,10 +467,10 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
             { timelineBounded := hwf.timelineBounded
             , signalsBounded := hwf.signalsBounded
             , signalsDecreasing := hwf.signalsDecreasing
-            , exclusiveRecording := fun h0 => by cases h0
-            , slot0RecordingSignal := fun h0 => by cases h0
+            , exclusiveRecording := fun h0 => (by cases h0)
+            , slot0RecordingSignal := fun h0 => (by cases h0)
             , slot1RecordingSignal := hwf.slot1RecordingSignal
-            , slot0Terminal := by simp [TerminalStatus.isTerminal]
+            , slot0Terminal := (by simp [TerminalStatus.isTerminal])
             , slot1Terminal := hwf.slot1Terminal }
         | s1 =>
           dsimp only [State.setSlot]
@@ -483,11 +478,11 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
             { timelineBounded := hwf.timelineBounded
             , signalsBounded := hwf.signalsBounded
             , signalsDecreasing := hwf.signalsDecreasing
-            , exclusiveRecording := fun _ h1 => by cases h1
+            , exclusiveRecording := fun _ h1 => (by cases h1)
             , slot0RecordingSignal := hwf.slot0RecordingSignal
-            , slot1RecordingSignal := fun h1 => by cases h1
+            , slot1RecordingSignal := fun h1 => (by cases h1)
             , slot0Terminal := hwf.slot0Terminal
-            , slot1Terminal := by simp [TerminalStatus.isTerminal] }
+            , slot1Terminal := (by simp [TerminalStatus.isTerminal]) }
       · rw [if_neg hcomp] at h
         by_cases hfail : (st.getSlot s).phase = .failed
         · rw [if_pos hfail] at h
@@ -500,10 +495,10 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
               { timelineBounded := hwf.timelineBounded
               , signalsBounded := hwf.signalsBounded
               , signalsDecreasing := hwf.signalsDecreasing
-              , exclusiveRecording := fun h0 => by cases h0
-              , slot0RecordingSignal := fun h0 => by cases h0
+              , exclusiveRecording := fun h0 => (by cases h0)
+              , slot0RecordingSignal := fun h0 => (by cases h0)
               , slot1RecordingSignal := hwf.slot1RecordingSignal
-              , slot0Terminal := by simp [TerminalStatus.isTerminal]
+              , slot0Terminal := (by simp [TerminalStatus.isTerminal])
               , slot1Terminal := hwf.slot1Terminal }
           | s1 =>
             dsimp only [State.setSlot]
@@ -511,11 +506,11 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
               { timelineBounded := hwf.timelineBounded
               , signalsBounded := hwf.signalsBounded
               , signalsDecreasing := hwf.signalsDecreasing
-              , exclusiveRecording := fun _ h1 => by cases h1
+              , exclusiveRecording := fun _ h1 => (by cases h1)
               , slot0RecordingSignal := hwf.slot0RecordingSignal
-              , slot1RecordingSignal := fun h1 => by cases h1
+              , slot1RecordingSignal := fun h1 => (by cases h1)
               , slot0Terminal := hwf.slot0Terminal
-              , slot1Terminal := by simp [TerminalStatus.isTerminal] }
+              , slot1Terminal := (by simp [TerminalStatus.isTerminal]) }
         · rw [if_neg hfail] at h; cases h
     · rw [if_neg hterm] at h; cases h
   | reset =>
@@ -528,11 +523,11 @@ theorem step_preserves_wellFormed (st : State) (ev : Event) (st' : State)
         subst hst
         exact
           { timelineBounded := Nat.zero_le _
-          , signalsBounded := fun _ hm => by cases hm
+          , signalsBounded := fun _ hm => (by cases hm)
           , signalsDecreasing := List.Pairwise.nil
-          , exclusiveRecording := fun hr => by rw [h0] at hr; cases hr
-          , slot0RecordingSignal := fun hr => by rw [h0] at hr; cases hr
-          , slot1RecordingSignal := fun hr => by rw [h1] at hr; cases hr
+          , exclusiveRecording := fun hr => (by rw [h0] at hr; cases hr)
+          , slot0RecordingSignal := fun hr => (by rw [h0] at hr; cases hr)
+          , slot1RecordingSignal := fun hr => (by rw [h1] at hr; cases hr)
           , slot0Terminal := hwf.slot0Terminal
           , slot1Terminal := hwf.slot1Terminal }
       · rw [if_neg h1] at h; cases h
@@ -602,7 +597,6 @@ theorem commit_advances_timeline (st st' : State) (t : Ticket)
   by_cases hpois : st.poisoned = true
   · rw [if_pos hpois] at h; cases h
   rw [if_neg hpois] at h
-  dsimp only at h
   by_cases hrec : (st.getSlot t.slot).phase = .recording
   · rw [if_pos hrec] at h
     by_cases hgen : t.gen = (st.getSlot t.slot).gen
@@ -631,7 +625,6 @@ theorem abort_preserves_timeline (st st' : State) (t : Ticket)
     st'.emittedSignals = st.emittedSignals ∧
     (st'.getSlot t.slot).phase = .idle := by
   simp only [step] at h
-  dsimp only at h
   by_cases hrec : (st.getSlot t.slot).phase = .recording
   · rw [if_pos hrec] at h
     by_cases hgen : t.gen = (st.getSlot t.slot).gen
@@ -651,7 +644,6 @@ theorem retire_requires_terminal (st st' : State) (s : Slot)
     ((st.getSlot s).phase = .completed ∨ (st.getSlot s).phase = .failed) ∧
     (st'.getSlot s).phase = .idle := by
   simp only [step] at h
-  dsimp only at h
   by_cases hterm : (st.getSlot s).terminal.isTerminal = true
   · rw [if_pos hterm] at h
     by_cases hcomp : (st.getSlot s).phase = .completed
@@ -672,7 +664,6 @@ theorem failure_poisons_timeline (st st' : State) (s : Slot)
     (h : step st (.complete s false) = .ok st') :
     st'.poisoned = true ∧ (st'.getSlot s).phase = .failed ∧ (st'.getSlot s).terminal = .failed := by
   simp only [step] at h
-  dsimp only at h
   by_cases hinf : (st.getSlot s).phase = .inflight
   · rw [if_pos hinf] at h
     have hf : ¬(false = true) := by decide
