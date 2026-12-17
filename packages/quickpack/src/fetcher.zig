@@ -70,6 +70,9 @@ pub const InstallOptions = struct {
     remove_root: ?[]const u8 = null,
     device: ?[]const u8 = null,
     expected_fingerprint: ?[64]u8 = null,
+    /// False only for locked replay of a lock written before unordered manifest
+    /// lists were sorted, so derived request and identity digests stay valid.
+    sort_lists: bool = true,
     recipe_digest: [32]u8 = @splat(0),
     /// Optional license compliance policy (`licenses:` / `license_policy:` from `quickpack.yaml`).
     license_policy: ?*const license.LicensePolicy = null,
@@ -1319,7 +1322,7 @@ pub fn installDepWithOptions(
         if (options.request != null or (options.enforce_approval and options.run_builds)) {
             const project = try realpathAlloc(allocator, ".");
             defer allocator.free(project);
-            const id = try installIdentity(allocator, dep);
+            const id = try installIdentity(allocator, dep, options.sort_lists);
             const token = approval.digest(project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
@@ -1423,10 +1426,10 @@ fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u
     deps.appendAssumeCapacity(dep.*);
     const view: manifest.Manifest = .{ .allocator = a, .name = dep.name, .version = dep.name, .deps = deps };
     const empty: manifest.Lockfile = .{ .allocator = a };
-    return empty.fingerprint(&view, endpoint, options.device, options.run_builds, options.recipe_digest) catch return FetchError.OutOfMemory;
+    return empty.fingerprintOrder(&view, endpoint, options.device, options.run_builds, options.recipe_digest, options.sort_lists) catch return FetchError.OutOfMemory;
 }
 
-fn installIdentity(a: Allocator, dep: *const manifest.DepSpec) FetchError![32]u8 {
+fn installIdentity(a: Allocator, dep: *const manifest.DepSpec, sort_lists: bool) FetchError![32]u8 {
     var input = dep.*;
     input.version = null;
     input.endpoints = .empty;
@@ -1435,7 +1438,7 @@ fn installIdentity(a: Allocator, dep: *const manifest.DepSpec) FetchError![32]u8
         .allocator = a, .name = input.name, .version = input.name,
         .deps = deps,
     };
-    const bytes = view.serialize(a) catch return FetchError.OutOfMemory;
+    const bytes = view.serializeOrder(a, sort_lists) catch return FetchError.OutOfMemory;
     defer a.free(bytes);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -1675,7 +1678,7 @@ const GraphResolver = struct {
             parsed_r.deinit(self.allocator);
         }
 
-        const identity = try installIdentity(self.allocator, dep);
+        const identity = try installIdentity(self.allocator, dep, self.options.sort_lists);
         var buf: [128]u8 = undefined;
         const key = try self.slot(dep, identity, requester_name, is_transitive, &buf);
         if (self.resolved_nodes.getPtr(key)) |existing| {
@@ -1723,7 +1726,7 @@ const GraphResolver = struct {
                 for (frame.project.deps.items[frame.next..]) |*other| {
                     if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
                     const range = other.version orelse continue;
-                    if (!std.mem.eql(u8, &identity, &try installIdentity(self.allocator, other))) continue;
+                    if (!std.mem.eql(u8, &identity, &try installIdentity(self.allocator, other, self.options.sort_lists))) continue;
                     try peers.ensureUnusedCapacity(self.allocator, 1);
                     peers.appendAssumeCapacity(semver.Range.parse(self.allocator, range) catch return FetchError.InvalidVersion);
                 }
@@ -1742,6 +1745,7 @@ const GraphResolver = struct {
             .defer_wiring = self.options.defer_wiring,
             .request = self.options.request,
             .device = self.options.device,
+            .sort_lists = self.options.sort_lists,
             .recipe_digest = self.options.recipe_digest,
             .license_policy = self.options.license_policy,
             .recipe_env = self.options.recipe_env,
@@ -2200,7 +2204,7 @@ pub fn installTransactional(
         if (!e.hasRequester(m.name) or e.kind != d.kind or e.source != d.source) break false;
     } else true;
     lf.resolution = if (complete)
-        try lf.fingerprint(m, endpoint, options.device, options.run_builds, options.recipe_digest)
+        try lf.fingerprintOrder(m, endpoint, options.device, options.run_builds, options.recipe_digest, options.sort_lists)
     else
         null;
     if (options.expected_fingerprint) |expected| {
