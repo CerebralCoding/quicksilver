@@ -7,19 +7,19 @@ case "$mode" in --check|--write|--test) ;; *) echo 'Usage: extract.sh [--write|-
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 source ./dependencies.sh
-bash "$ZIGLEAN/build-profile.sh" "$work/host"
-bash "$METALEAN/build-profile.sh" "$work/metal"
+zig build-exe "$ZIGLEAN/extract.zig" -O Debug -femit-bin="$work/ziglean-extract"
+zig build-exe "$METALEAN/extract.zig" -O Debug -femit-bin="$work/metalean-extract"
 src="${QL_SOURCE:-${QUICKSILVER_ROOT:-../../..}}/src"
 host="$src/mlx_compat/mlx.zig"
 reference="$src/rms_reference.zig"
 elem="$src/metal/qs_elem_ops.metal"
 ops="$src/metal/qs_ops.metal"
 dump() {
-    bash "$METALEAN/quicksilver-dump.sh" native "$1" >"$2"
+    bash "$METALEAN/dump.sh" --std 3.2 --prefix qs_ --select targets/metal.json "$1" >"$2"
 }
 generate() {
-    "$work/host" "$1" "$work" "${6:-$reference}" || return 1
-    "$work/metal" "$2" "$work" "$3" "$4" "$5" || return 1
+    "$work/ziglean-extract" targets/zig.json "$work" host="$1" reference="${6:-$reference}" || return 1
+    "$work/metalean-extract" targets/metal.json "$work" "$2" "$3" "$4" "$5" || return 1
     cat "$work/Host.tsv" "$work/Metal.tsv" > "$work/links.tsv" || return 1
     local digest
     digest=$(cat "$work/Host.spans" "$work/Metal.spans" | shasum -a 256) || return 1
@@ -64,41 +64,37 @@ for pair in 'Alias GuardContract' 'MathOrder MathOrder'; do
 done
 # Only the mutation fixture changes source text. Run the same compiler and
 # extractor as the positive control. Parser failures never count as proofs.
-cat "$ZIGLEAN/quicksilver-mutations.txt" "$METALEAN/quicksilver-mutations.txt" > "$work/mutations"
-while IFS='|' read -r unit before after theorem; do
+while IFS='|' read -r unit contract before after theorem allowed_extra; do
     case $unit in
-        host) file=$host ;;
-        reference) file=$reference ;;
-        elem) file=$elem ;;
-        ops) file=$ops ;;
+        host) file=$host mutator="$ZIGLEAN/mutate.sh" ;;
+        reference) file=$reference mutator="$ZIGLEAN/mutate.sh" ;;
+        elem) file=$elem mutator="$METALEAN/mutate.sh" ;;
+        ops) file=$ops mutator="$METALEAN/mutate.sh" ;;
         *) exit 2 ;;
     esac
     changed="$work/fixture.${file##*.}"
-    BEFORE="$before" AFTER="$after" perl -pe 's/\Q$ENV{BEFORE}\E/$ENV{AFTER}/g' "$file" > "$changed"
-    if cmp -s "$changed" "$file"; then echo "Missing mutation site for $theorem" >&2; exit 1; fi
-    if [[ $unit == host ]]; then
-        generate "$changed" "$elem" "$work/elem" "$ops" "$work/ops"
-        combine Alias GuardContract
-    elif [[ $unit == reference ]]; then
-        generate "$host" "$elem" "$work/elem" "$ops" "$work/ops" "$changed"
-        combine MathOrder MathOrder
-    else
-        dump "$changed" "$work/modified"
-        if [[ $unit == elem ]]; then
-            generate "$host" "$changed" "$work/modified" "$ops" "$work/ops"
-        else
-            generate "$host" "$elem" "$work/elem" "$changed" "$work/modified"
-        fi
-        combine MathOrder MathOrder
-    fi
+    bash "$mutator" "$file" "$before" "$after" "$changed"
+    case $unit in
+        host)
+            generate "$changed" "$elem" "$work/elem" "$ops" "$work/ops" ;;
+        reference)
+            generate "$host" "$elem" "$work/elem" "$ops" "$work/ops" "$changed" ;;
+        elem)
+            dump "$changed" "$work/modified"
+            generate "$host" "$changed" "$work/modified" "$ops" "$work/ops" ;;
+        ops)
+            dump "$changed" "$work/modified"
+            generate "$host" "$elem" "$work/elem" "$changed" "$work/modified" ;;
+    esac
+    combine $contract
     rc=0
     "$lake" env lean "$work/Fixture.lean" >"$work/log" 2>&1 || rc=$?
-    if [[ $rc != 1 ]] || ! awk -v expected="$theorem" '
+    if [[ $rc != 1 ]] || ! awk -v expected="$theorem" -v extra="$allowed_extra" '
         NR==FNR { if ($1=="theorem") name=$2; theorem[FNR]=name; next }
         /Fixture.lean:[0-9]+:[0-9]+: error:/ {
             split($0,f,":"); got=theorem[f[2]]
             if (got==expected) found=1
-            else if (expected!="layer_order" || got!="cast_position_matters") bad=1
+            else if (extra=="" || got!=extra) bad=1
         }
         END {exit !(found && !bad)}
     ' "$work/Fixture.lean" "$work/log"; then
@@ -107,7 +103,6 @@ while IFS='|' read -r unit before after theorem; do
         exit 1
     fi
     echo "Rejected AST mutation for $theorem"
-done < "$work/mutations"
+done < targets/mutations.txt
 
-bash "$ZIGLEAN/quicksilver-negative.sh" "$work" "$host" "$reference"
-bash "$METALEAN/quicksilver-negative.sh" "$work" "$elem" "$ops"
+bash targets/negative-tests.sh "$work" "$host" "$reference" "$elem" "$ops"

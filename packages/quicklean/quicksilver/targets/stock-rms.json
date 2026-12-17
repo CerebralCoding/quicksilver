@@ -1,0 +1,43 @@
+{
+  "lean_output": "StockRms.lean",
+  "header": "namespace QuicksilverProofs.MathOrder\nvariable {α : Type}\n",
+  "footer": "end QuicksilverProofs.MathOrder\n",
+  "casts": [
+    { "ty": "T", "field": "T" }
+  ],
+  "calls": [
+    { "name": "rsqrt", "arity": 1, "field": "rsqrt" }
+  ],
+  "declarations": [
+    {
+      "name": "rms_single_row",
+      "leaves": [
+        { "from": "acc", "to": "total" },
+        { "from": "axis_size", "to": "width" },
+        { "from": "eps", "to": "eps" },
+        { "from": "local_inv_mean[0]", "to": "inv" },
+        { "from": "w[w_stride*i]", "to": "w" },
+        { "from": "thread_x[i]", "to": "x" }
+      ],
+      "rules": [
+        { "lhs": "local_inv_mean[0]", "op": "=", "name": "stockSingleInv", "args": "total width eps" },
+        { "lhs": "out[i]", "op": "=", "name": "stockSingle", "args": "w x inv", "count": 2 }
+      ]
+    },
+    {
+      "name": "rms_looped",
+      "leaves": [
+        { "from": "acc", "to": "total" },
+        { "from": "axis_size", "to": "width" },
+        { "from": "eps", "to": "eps" },
+        { "from": "local_inv_mean[0]", "to": "inv" },
+        { "from": "w[w_stride*(i+r)]", "to": "w" },
+        { "from": "x[r+i]", "to": "x" }
+      ],
+      "rules": [
+        { "lhs": "local_inv_mean[0]", "op": "=", "name": "stockLoopInv", "args": "total width eps" },
+        { "lhs": "out[r+i]", "op": "=", "name": "stockLoop", "args": "w x inv", "count": 2 }
+      ]
+    }
+  ]
+}

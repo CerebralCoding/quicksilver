@@ -1,0 +1,70 @@
+{
+  "lean_output": "Host.lean",
+  "sites_output": "Host.tsv",
+  "spans_output": "Host.spans",
+  "steps": [
+    {
+      "kind": "guards",
+      "unit": "host",
+      "function": "hasUnmodeledReplayAlias",
+      "output": "GeneratedAlias.lean",
+      "header": "-- Generated from Zig AST\nnamespace QuicksilverProofs.Guards\n",
+      "footer": "end QuicksilverProofs.Guards\n",
+      "specs": [
+        "pair (same writeI writeJ different",
+        "ext (external uncaptured",
+        "kept (writeI retained uncaptured"
+      ],
+      "site_names": ["pair", "ext", "kept"],
+      "atoms": [
+        { "from": "bi==bj", "to": "same" },
+        { "from": "wi", "to": "writeI" },
+        { "from": "self.input_is_write.items[j]", "to": "writeJ" },
+        { "from": "self.in_alias_id.items[i]!=self.in_alias_id.items[j]", "to": "different" },
+        { "from": "bi==eb", "to": "external" },
+        { "from": "cap_ext!=bi", "to": "uncaptured" },
+        { "from": "bi==rb_buf", "to": "retained" }
+      ],
+      "skeleton": "fnhasUnmodeledReplayAlias(self:*constNativeGraph,pts:[]constext.Tensor)bool{constn_in=self.in_count;if(n_in==0)returnfalse;for(0..n_in)|i|{constbi=pts[i].mtl_buforelsecontinue;constwi=self.input_is_write.items[i];for(i+1..n_in)|j|{constbj=pts[j].mtl_buforelsecontinue;if(?){returntrue;}}constcap_ext=if(i<self.in_cap_ext_buf.items.len)self.in_cap_ext_buf.items[i]elsenull;for(self.ext_write_bufs.items)|eb|{if(?){returntrue;}}if(wi){for(self.retained_boxes.items)|rb|{constrb_buf=rb.tensor.mtl_buforelsecontinue;if(?){returntrue;}}}}returnfalse;}"
+    },
+    {
+      "kind": "dispatch_ceil_mul",
+      "unit": "host",
+      "function": "dispatchInference",
+      "binding": "size",
+      "param": "params[0]",
+      "callee": "ceilDiv",
+      "name": "threads",
+      "arg": "w"
+    },
+    {
+      "kind": "numbers",
+      "unit": "host",
+      "function": "splitRandomKey",
+      "binding": "rotations",
+      "name": "hostRotations"
+    },
+    { "kind": "span", "unit": "host", "function": "mlx_fast_layer_norm" },
+    { "kind": "span", "unit": "host", "function": "mlx_fast_gated_delta_update" },
+    { "kind": "span", "unit": "host", "function": "resolveRandomKey" },
+    { "kind": "span", "unit": "host", "function": "mlx_random_seed" },
+    { "kind": "span", "unit": "host", "function": "mlx_random_key" },
+    { "kind": "span", "unit": "host", "function": "mlx_random_split" },
+    {
+      "kind": "single_return_arith",
+      "unit": "reference",
+      "function": "weighted",
+      "name": "zigRmsScale",
+      "args": "w x inv",
+      "skeleton": "pubfnweighted(w:f32,x:f32,inv:f32)f32{return?;}",
+      "leaves": [
+        { "from": "w", "to": "w" },
+        { "from": "x", "to": "x" },
+        { "from": "inv", "to": "inv" }
+      ],
+      "unary_chains": [
+        { "callees": ["types.bf16ToF32", "types.f32ToBf16"], "field": "T" }
+      ]
+    }
+  ]
+}

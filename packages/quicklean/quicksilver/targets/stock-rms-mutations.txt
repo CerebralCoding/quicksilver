@@ -1,0 +1,2 @@
+thread_x[i] * local_inv_mean[0]|local_inv_mean[0] * thread_x[i]
+acc / axis_size + eps|acc / (axis_size + eps)
