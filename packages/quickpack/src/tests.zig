@@ -1582,6 +1582,63 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     try std.testing.expectEqualStrings("42\n", marker_data);
 }
 
+test "quickpack.adapter: Makefile auto-detects as make" {
+    const alloc = std.testing.allocator;
+    const lib_ext = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "ext/make_tool");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "ext/make_tool/LICENSE",
+        .data = "MIT License\nCopyright (c) 2026 Upstream Authors\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "ext/make_tool/Makefile",
+        .data = "all:\n\tcc -shared -o libmake_tool" ++ lib_ext ++ " tool.c\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "ext/make_tool/tool.c",
+        .data = "int qs_plugin_init(void) { return 0; }\n",
+    });
+
+    const repo_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/ext/make_tool", .{&tmp.sub_path});
+    defer alloc.free(repo_dir);
+
+    var adapted = try adapter.detectAndSynthesize(alloc, std.testing.io, repo_dir, "make_tool", .lib, null);
+    defer adapted.deinit(alloc);
+    try std.testing.expectEqual(adapter.AdapterKind.make, adapted.kind);
+    try std.testing.expectEqualStrings("c", adapted.language.?);
+    const synth_m = &adapted.manifest.?;
+    try std.testing.expectEqualStrings("make_tool", synth_m.name);
+    try std.testing.expectEqualStrings("MIT", synth_m.license.?);
+    const ep = synth_m.resolveEntrypoint("metal").?;
+    try std.testing.expectEqualStrings("make", ep.build.?);
+    try std.testing.expectEqualStrings("qs_plugin_init", ep.symbol);
+    const expected_lib = try std.fmt.allocPrint(alloc, "libmake_tool{s}", .{lib_ext});
+    defer alloc.free(expected_lib);
+    try std.testing.expectEqualStrings(expected_lib, ep.library);
+    try std.testing.expect(std.mem.indexOf(u8, adapted.synthesized_yaml.?, "adapter=make") != null);
+
+    // GNUmakefile is detected by the same marker branch.
+    var tmp_gnu = std.testing.tmpDir(.{});
+    defer tmp_gnu.cleanup();
+    try tmp_gnu.dir.createDirPath(std.testing.io, "gnu_tool");
+    try tmp_gnu.dir.writeFile(std.testing.io, .{
+        .sub_path = "gnu_tool/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp_gnu.dir.writeFile(std.testing.io, .{
+        .sub_path = "gnu_tool/GNUmakefile",
+        .data = "all:\n\ttrue\n",
+    });
+    const gnu_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/gnu_tool", .{&tmp_gnu.sub_path});
+    defer alloc.free(gnu_dir);
+    var gnu_adapted = try adapter.detectAndSynthesize(alloc, std.testing.io, gnu_dir, "gnu_tool", .lib, null);
+    defer gnu_adapted.deinit(alloc);
+    try std.testing.expectEqual(adapter.AdapterKind.make, gnu_adapted.kind);
+}
+
 test "quickpack.adapter: paranoid scanner blocks hostile Cargo build.rs, CMakeLists.txt, and Makefile" {
     const alloc = std.testing.allocator;
 
