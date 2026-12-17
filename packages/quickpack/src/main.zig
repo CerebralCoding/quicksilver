@@ -519,8 +519,21 @@ fn cmdInstallWithMode(
     }
     const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
     var expected_fingerprint: ?[64]u8 = null;
+    var sort_lists = true;
     if (locked_mode) {
-        const expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
+        // Locks written before endpoints:/files: were canonicalized carry a
+        // fingerprint computed in declaration order. Replay those with the
+        // legacy order so an unchanged manifest does not report drift.
+        var expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
+        if (lf.resolution) |locked| {
+            if (!std.mem.eql(u8, &locked, &expected)) {
+                const legacy = try lf.fingerprintOrder(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs, false);
+                if (std.mem.eql(u8, &locked, &legacy)) {
+                    expected = legacy;
+                    sort_lists = false;
+                }
+            }
+        }
         switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, expected, offline)) {
             .warm => {
                 try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
@@ -548,6 +561,7 @@ fn cmdInstallWithMode(
             .device = rc.probe.device,
             .recipe_digest = inputs,
             .expected_fingerprint = expected_fingerprint,
+            .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
         },
     );

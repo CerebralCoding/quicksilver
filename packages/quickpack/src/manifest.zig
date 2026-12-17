@@ -447,6 +447,32 @@ pub fn writeSortedEntrypoints(
     }
 }
 
+/// Emits an unordered manifest string list in canonical byte order, or in
+/// declaration order for compatibility with locks written by older releases.
+fn writeStringList(w: *std.Io.Writer, allocator: Allocator, items: []const []u8, sort_lists: bool) !void {
+    if (!sort_lists) {
+        for (items) |item| {
+            try w.writeAll("      - ");
+            try yaml.writeYamlString(w, item);
+            try w.writeByte('\n');
+        }
+        return;
+    }
+    const order = try allocator.alloc(usize, items.len);
+    defer allocator.free(order);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, order, items, struct {
+        fn lessThan(all: []const []u8, a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, all[a], all[b]);
+        }
+    }.lessThan);
+    for (order) |idx| {
+        try w.writeAll("      - ");
+        try yaml.writeYamlString(w, items[idx]);
+        try w.writeByte('\n');
+    }
+}
+
 // ── Manifest Schema ──────────────────────────────────────────────────────────
 
 pub const PatchRef = struct {
@@ -798,6 +824,12 @@ pub const Manifest = struct {
     }
 
     pub fn serialize(self: *const Manifest, allocator: Allocator) ![]u8 {
+        return self.serializeOrder(allocator, true);
+    }
+
+    /// `sort_lists` false reproduces the declaration-order serialization used
+    /// by locks written before unordered lists were canonicalized.
+    pub fn serializeOrder(self: *const Manifest, allocator: Allocator, sort_lists: bool) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
@@ -926,11 +958,7 @@ pub const Manifest = struct {
                 }
                 if (d.endpoints.items.len > 0) {
                     try w.writeAll("    endpoints:\n");
-                    for (d.endpoints.items) |ep| {
-                        try w.writeAll("      - ");
-                        try yaml.writeYamlString(w, ep);
-                        try w.writeByte('\n');
-                    }
+                    try writeStringList(w, allocator, d.endpoints.items, sort_lists);
                 }
                 if (d.adapter_recipe) |rec| {
                     try w.writeAll("    adapter: ");
@@ -958,11 +986,7 @@ pub const Manifest = struct {
                 }
                 if (d.files.items.len > 0) {
                     try w.writeAll("    files:\n");
-                    for (d.files.items) |f| {
-                        try w.writeAll("      - ");
-                        try yaml.writeYamlString(w, f);
-                        try w.writeByte('\n');
-                    }
+                    try writeStringList(w, allocator, d.files.items, sort_lists);
                 }
                 if (d.entrypoints.count() > 0) {
                     try w.writeAll("    entrypoints:\n");
@@ -1515,8 +1539,12 @@ pub const Lockfile = struct {
 
     // Frame each field so target and device boundaries cannot collide.
     pub fn fingerprint(self: *const Lockfile, m: *const Manifest, endpoint: []const u8, device: ?[]const u8, builds: bool, recipes: [32]u8) ![64]u8 {
+        return self.fingerprintOrder(m, endpoint, device, builds, recipes, true);
+    }
+
+    pub fn fingerprintOrder(self: *const Lockfile, m: *const Manifest, endpoint: []const u8, device: ?[]const u8, builds: bool, recipes: [32]u8, sort_lists: bool) ![64]u8 {
         const a = self.allocator;
-        const project = try m.serialize(a);
+        const project = try m.serializeOrder(a, sort_lists);
         defer a.free(project);
         var graph = self.*;
         graph.resolution = null;
