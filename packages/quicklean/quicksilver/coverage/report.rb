@@ -2,10 +2,108 @@
 require 'digest'
 require 'json'
 
-require File.join(ENV.fetch('ZIGLEAN'), 'quicksilver')
-require File.join(ENV.fetch('METALEAN'), 'quicksilver')
+# Load each active frontend plugin declared by the manifest. A frontend
+# exposes EXTENSION and classify in any top-level Ruby file that declares a
+# module with an EXTENSION constant (category.rb, or a project profile file
+# layered on it). Optional sources and source_path fall back to generic
+# extension and basename lookup so new frontends need no host changes.
+def load_frontend(dir)
+  before = Object.constants
+  loaded = []
+  %w[category.rb quicksilver.rb].each do |name|
+    path = File.join(dir, name)
+    next unless File.file?(path)
+    require path
+    loaded << path
+  end
+  Dir[File.join(dir, '*.rb')].sort.each do |path|
+    next if loaded.include?(path)
+    text = File.read(path)
+    next unless text.match?(/^\s*module\s+[A-Z]/) && text.match?(/^\s*EXTENSION\s*=/)
+    require path
+  end
+  modules = (Object.constants - before).map { |name| Object.const_get(name) }.select do |mod|
+    mod.is_a?(Module) && !mod.is_a?(Class) && mod.respond_to?(:classify) && mod.const_defined?(:EXTENSION, false)
+  end
+  abort "frontend #{dir} must define EXTENSION and classify" if modules.empty?
+  abort "frontend #{dir} defines several engines" if modules.size > 1
+  modules.first
+end
 
-FRONTENDS = [ZigLean, MetaLean].to_h { |engine| [engine::EXTENSION, engine] }.freeze
+def discover_engines
+  configured = ENV['QL_FRONTENDS'].to_s.split("\n").reject(&:empty?)
+  return configured unless configured.empty?
+  ql_package = File.realpath(File.expand_path('../..', __dir__))
+  parent = File.basename(ql_package)
+  project = if ql_package =~ %r{\A(.*)/\.quickpack/libs/[^/]+\z}
+    $1
+  elsif ENV['QUICKPACK_ROOT'] && !ENV['QUICKPACK_ROOT'].empty?
+    File.dirname(File.expand_path(ENV['QUICKPACK_ROOT']))
+  elsif Dir.exist?(File.join(ql_package, '.quickpack'))
+    ql_package
+  else
+    File.expand_path('../..', ql_package)
+  end
+  manifest = File.join(ql_package, 'quickpack.yaml')
+  names = []
+  in_libs = false
+  File.foreach(manifest) do |line|
+    if line =~ /\Alibs:\s*(#.*)?\z/
+      in_libs = true
+    elsif in_libs && line =~ /\A[^\s#]/
+      in_libs = false
+    elsif in_libs && line =~ /\A  ([A-Za-z0-9_.-]+):/
+      names << $1
+    end
+  end
+  abort "no frontend engines declared in #{manifest}" if names.empty?
+  qpk_bin = ENV['QPK_BIN'].to_s
+  if qpk_bin.empty?
+    local = File.join(project, 'zig-out/bin/qpk')
+    qpk_bin = File.executable?(local) ? local : 'qpk'
+  elsif !qpk_bin.start_with?('/')
+    qpk_bin = File.expand_path(qpk_bin, Dir.pwd)
+  end
+  names.map do |name|
+    path = Dir.chdir(project) do
+      out = IO.popen([qpk_bin, 'path', name, '--from', parent], err: File::NULL, &:read)
+      abort "cannot resolve frontend engine #{name} from #{project}" unless $?.success?
+      File.expand_path(out.strip, project)
+    end
+    File.realpath(path)
+  end
+end
+
+ENGINE_DIRS = discover_engines
+abort 'no frontend engines configured' if ENGINE_DIRS.empty?
+if $PROGRAM_NAME == __FILE__ && ARGV.first == '--engine-dirs'
+  puts ENGINE_DIRS
+  exit
+end
+ENGINES = ENGINE_DIRS.map { |dir| [dir, load_frontend(dir)] }.freeze
+FRONTENDS = ENGINES.to_h { |_dir, engine| [engine::EXTENSION, engine] }.freeze
+abort "duplicate frontend extension in #{ENGINES.map(&:first).join(', ')}" unless FRONTENDS.size == ENGINES.size
+
+def engine_sources(engine)
+  return engine.sources if engine.respond_to?(:sources)
+  Dir["src/**/*#{engine::EXTENSION}"].sort
+end
+
+def source_path(frontends, file)
+  engine = frontends.fetch(File.extname(file))
+  return engine.source_path(file) if engine.respond_to?(:source_path)
+  matches = frontends.values.flat_map { |mod| engine_sources(mod) }.select { |path| File.basename(path) == file }
+  abort "ambiguous source path for #{file}: #{matches.join(', ')}" if matches.size > 1
+  abort "missing source path for #{file}" if matches.empty?
+  matches.first
+end
+
+if $PROGRAM_NAME == __FILE__ && ARGV.first == '--sources'
+  ENGINES.each do |dir, engine|
+    engine_sources(engine).each { |path| puts [dir, path].join("\t") }
+  end
+  exit
+end
 
 def category(file, kind, op, text)
   result = FRONTENDS.fetch(File.extname(file)).classify(kind, op, text)
@@ -16,6 +114,16 @@ def category(file, kind, op, text)
   when /buffer|alloc|release|retain|free|memcpy/i then 'buffer'
   else 'call'
   end
+end
+
+ROOT = File.realpath(Dir.pwd)
+
+def root_path(file)
+  abs = File.expand_path(file, ROOT)
+  abs = File.realpath(abs) if File.exist?(abs)
+  return abs[ROOT.size + 1..] if abs.start_with?("#{ROOT}/")
+  return '.' if abs == ROOT
+  file
 end
 
 tmp = ARGV.fetch(0)
@@ -29,7 +137,7 @@ File.foreach("#{tmp}/proofs/links.tsv") do |line|
   file, a, b, name = line.chomp.split("\t")
   ns = %w[pair ext kept].include?(name) ? 'Guards' : 'MathOrder'
   ref = "QuicksilverProofs.#{ns}.#{name}"
-  path = FRONTENDS.fetch(File.extname(file)).source_path(file)
+  path = root_path(source_path(FRONTENDS, file))
   key = [path,Integer(a),Integer(b)]
   abort "duplicate proof span #{key}" if links.key?(key)
   abort "missing theorem for #{ref}" if proofs[ref].empty?
@@ -37,12 +145,13 @@ File.foreach("#{tmp}/proofs/links.tsv") do |line|
 end
 abort 'missing proof links' if links.empty?
 
-files = FRONTENDS.values.flat_map(&:sources).sort
+files = FRONTENDS.values.flat_map { |engine| engine_sources(engine) }.sort
 sites = {}
 seen = {}
 sources = {}
 File.foreach("#{tmp}/nodes.tsv") do |line|
-  file, left, right, kind, op = line.chomp.split("\t")
+  raw_file, left, right, kind, op = line.chomp.split("\t")
+  file = root_path(raw_file)
   bytes = sources[file] ||= File.binread(file)
   a,b = Integer(left),Integer(right)
   abort "invalid source range #{line}" unless 0 <= a && a < b && b <= bytes.size
