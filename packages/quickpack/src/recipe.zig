@@ -2,7 +2,7 @@
 //!
 //! Allows device-specific tuning, dependency overrides (`source`, `version`, `rev`, `subdir`,
 //! `adapter`, `patches`), environment variables (`env:`), and engine settings (`settings:`)
-//! to live OUTSIDE a repo's `quickpack.yaml` (e.g. `recipes/m5-ultra-512gb.recipe.yaml`,
+//! to live OUTSIDE a repo's `quickpack.yaml` (e.g. `recipes/m5-ultra-512.yaml`,
 //! passed via `--recipe <path>` or `QPK_RECIPES=<paths>`).
 //!
 //! Ordered recipes merge deterministically on top of the in-memory `Manifest` (later recipe wins)

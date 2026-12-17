@@ -35,7 +35,7 @@ Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocat
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
-Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Review and approve the build before installing a shared library into `.quickpack/backends/`. The RDNA and HIP stubs below remain source build targets.
+Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Dependency and entrypoint builds are denied by default: `qpk install` stages sources without running them. Review the inputs, run `qpk approve <name>` with the same endpoint, device, and recipes, then run `qpk install --allow-builds` to execute approved builds and install a shared library into `.quickpack/backends/`. Each direct and transitive package needs its own permit, and changing the command, source, patch, or `PATH` requires fresh approval. The RDNA and HIP stubs below remain source build targets.
 
 - **`quickmetal`** (`libquickmetal.dylib`, live): Apple Metal 3.2 and Metal 4.x Neural Accelerator (NAX) Metal Performance Primitives (MPP), `MTLSharedEvent`, and tiled BF16/quantized GEMMs.
 - **`quickcuda`** uses the Linux CUDA driver and NVRTC. Native fast-lossless preflight accepts FP32 and BF16 RMSNorm and BF16 SwiGLU and GeGLU. A full CUDA decoder still requires additional operations.
@@ -57,9 +57,12 @@ Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Revi
 ```sh
 quickdevice init                           # Probe this machine -> quickdevice.yaml
 qpk init my-llm-app
-qpk add backend:metal                      # Install libquickmetal into .quickpack/backends/
-qpk add github:davidtai/turbonax
-qpk install --recipe recipes/m5-ultra-512.yaml
+qpk add backend:metal                      # Stage quickmetal in .quickpack/backends/ (no build)
+qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc
+qpk install --recipe recipes/m5-ultra-512.yaml   # Stage all inputs; builds stay denied
+qpk approve quickmetal --endpoint metal --recipe recipes/m5-ultra-512.yaml
+qpk approve turbonax --endpoint metal --recipe recipes/m5-ultra-512.yaml
+qpk install --recipe recipes/m5-ultra-512.yaml --allow-builds
 qpk run info
 ```
 

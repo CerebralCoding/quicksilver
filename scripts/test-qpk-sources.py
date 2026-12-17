@@ -3,6 +3,7 @@ import hashlib
 import http.server
 import os
 import random
+import re
 from pathlib import Path
 import subprocess
 import tarfile
@@ -150,6 +151,33 @@ class Inputs(unittest.TestCase):
         original = path.read_bytes()
         self.call("add", "path:../missing", reject=True)
         self.assertEqual(path.read_bytes(), original)
+
+    def test_skill_install_matches_print(self):
+        printed = subprocess.run([qpk, "skill", "print"], cwd=self.project, capture_output=True, timeout=30)
+        self.assertEqual(printed.returncode, 0, printed.stderr[:600])
+        self.call("skill", "install", "--local")
+        installed = self.project/".agents/skills/quickpack/SKILL.md"
+        self.assertEqual(installed.read_bytes(), printed.stdout)
+
+    def test_init_run_info(self):
+        out = self.call("run", "info")
+        self.assertRegex(out, r"QUICKPACK_ROOT=(.+?)/\.quickpack QPK_ENDPOINT=(\S+) "
+                              r"QUICKSILVER_BACKEND_PATH=(.+?)/\.quickpack/backends(?: |$)")
+
+    def test_skill_paths_exist(self):
+        root = qpk.parents[2]
+        skill = (root/"packages/quickpack/skills/quickpack/SKILL.md").read_text()
+        paths = set(re.findall(r"recipes/[A-Za-z0-9_./-]+\.yaml", skill))
+        self.assertIn("recipes/m5-ultra-512.yaml", paths)
+        for rel in sorted(paths):
+            self.assertTrue((root/rel).is_file(), rel)
+        for doc in (skill, (root/"README.md").read_text()):
+            self.assertIn("qpk approve", doc)
+            self.assertIn("--allow-builds", doc)
+        readme = (root/"README.md").read_text()
+        rev = re.search(r"github:davidtai/turbonax@([0-9a-f]{40})", readme)
+        self.assertIsNotNone(rev)
+        self.assertIn(f"rev: {rev.group(1)}", (root/"recipes/m5-ultra-512.yaml").read_text())
 
     def test_http(self):
         archive = self.lib.parent/"demo.tar.gz"
