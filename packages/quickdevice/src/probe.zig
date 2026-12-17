@@ -663,7 +663,7 @@ pub fn readFileAllocPosix(allocator: Allocator, path: []const u8, max_bytes: usi
 
 // ── macOS Probing (`sysctlbyname` + lazy `qd_metal_probe`) ───────────────────
 
-const QdMetalInfo = extern struct {
+pub const QdMetalInfo = extern struct {
     name: [128]u8,
     max_buffer_length: u64,
     recommended_working_set_size: u64,
@@ -734,6 +734,57 @@ fn envFlagEnabled(key: [:0]const u8) bool {
     return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "yes");
 }
 
+/// Applies a completed Metal probe result to `profile` (stamping `.metal` origins).
+pub fn applyMetalProbe(allocator: Allocator, profile: *DeviceProfile, minfo: QdMetalInfo) !void {
+    profile.source = .metal;
+    defer profile.source = .host;
+    profile.provenance.unified_memory = .metal;
+    const metal_name = std.mem.trim(u8, std.mem.sliceTo(&minfo.name, 0), " \t\r\n");
+    if (metal_name.len > 0) {
+        try profile.setChip(allocator, metal_name);
+    }
+    profile.unified_memory = minfo.has_unified_memory != 0;
+    if (minfo.max_threadgroup_memory_length > 0) {
+        profile.provenance.shared_mem_kb = .metal;
+        profile.shared_mem_kb = minfo.max_threadgroup_memory_length / 1024;
+    }
+    if (minfo.max_threads_per_threadgroup > 0) {
+        profile.provenance.max_threads_per_group = .metal;
+        profile.max_threads_per_group = minfo.max_threads_per_threadgroup;
+    }
+    if (minfo.apple_family >= 7) {
+        profile.vendor = .apple;
+        const fam = try std.fmt.allocPrint(allocator, "apple{d}", .{minfo.apple_family});
+        defer allocator.free(fam);
+        try profile.setGpuFamily(allocator, fam);
+    }
+    if (minfo.language_version > 0) {
+        const major = minfo.language_version >> 16;
+        const minor = minfo.language_version & 0xffff;
+        const drv = try std.fmt.allocPrint(allocator, "Metal {d}.{d}", .{ major, minor });
+        defer allocator.free(drv);
+        try profile.setDriverVersion(allocator, drv);
+        profile.provenance.driver_version = .derived;
+    }
+    try profile.addEndpoint(allocator, "metal");
+    if (minfo.supports_metal4 != 0) {
+        try profile.addEndpoint(allocator, "metal4");
+        try profile.addFeature(allocator, "metal4");
+    }
+    if (minfo.supports_nax != 0) {
+        try profile.addFeature(allocator, "nax_int8");
+        try profile.addFeature(allocator, "nax_bf16");
+    }
+    if (minfo.supports_bfloat != 0) {
+        try profile.addFeature(allocator, "bf16");
+    }
+    if (!profile.unified_memory and minfo.recommended_working_set_size > 0) {
+        const vram_gib = (minfo.recommended_working_set_size + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
+        profile.provenance.vram_gb = .metal;
+        profile.vram_gb = @intCast(@min(vram_gib, std.math.maxInt(u32)));
+    }
+}
+
 fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptions) !void {
     if (builtin.os.tag != .macos) return;
 
@@ -765,53 +816,7 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
     if (options.query_metal and !envFlagEnabled("QUICKDEVICE_NO_METAL")) {
         var minfo: QdMetalInfo = std.mem.zeroes(QdMetalInfo);
         if (macos_ffi.qd_metal_probe(&minfo) == 0) {
-            profile.source = .metal;
-            defer profile.source = .host;
-            profile.provenance.unified_memory = .metal;
-            const metal_name = std.mem.trim(u8, std.mem.sliceTo(&minfo.name, 0), " \t\r\n");
-            if (metal_name.len > 0) {
-                try profile.setChip(allocator, metal_name);
-            }
-            profile.unified_memory = minfo.has_unified_memory != 0;
-            if (minfo.max_threadgroup_memory_length > 0) {
-                profile.provenance.shared_mem_kb = .metal;
-                profile.shared_mem_kb = minfo.max_threadgroup_memory_length / 1024;
-            }
-            if (minfo.max_threads_per_threadgroup > 0) {
-                profile.provenance.max_threads_per_group = .metal;
-                profile.max_threads_per_group = minfo.max_threads_per_threadgroup;
-            }
-            if (minfo.apple_family >= 7) {
-                profile.vendor = .apple;
-                const fam = try std.fmt.allocPrint(allocator, "apple{d}", .{minfo.apple_family});
-                defer allocator.free(fam);
-                try profile.setGpuFamily(allocator, fam);
-            }
-            if (minfo.language_version > 0) {
-                const major = minfo.language_version >> 16;
-                const minor = minfo.language_version & 0xffff;
-                const drv = try std.fmt.allocPrint(allocator, "Metal {d}.{d}", .{ major, minor });
-                defer allocator.free(drv);
-                try profile.setDriverVersion(allocator, drv);
-                profile.provenance.driver_version = .derived;
-            }
-            try profile.addEndpoint(allocator, "metal");
-            if (minfo.supports_metal4 != 0) {
-                try profile.addEndpoint(allocator, "metal4");
-                try profile.addFeature(allocator, "metal4");
-            }
-            if (minfo.supports_nax != 0) {
-                try profile.addFeature(allocator, "nax_int8");
-                try profile.addFeature(allocator, "nax_bf16");
-            }
-            if (minfo.supports_bfloat != 0) {
-                try profile.addFeature(allocator, "bf16");
-            }
-            if (!profile.unified_memory and minfo.recommended_working_set_size > 0) {
-                const vram_gib = (minfo.recommended_working_set_size + (512 * 1024 * 1024)) / (1024 * 1024 * 1024);
-                profile.provenance.vram_gb = .metal;
-                profile.vram_gb = @intCast(@min(vram_gib, std.math.maxInt(u32)));
-            }
+            try applyMetalProbe(allocator, profile, minfo);
         }
     }
 
@@ -923,6 +928,26 @@ pub fn gfxTargetVersionToFamilyAlloc(allocator: Allocator, version: u32) ![]u8 {
     return std.fmt.allocPrint(allocator, "gfx{d}{x}{x}", .{ major, minor, step });
 }
 
+pub const KfdNodeCandidate = struct {
+    node_index: u32,
+    props: KfdNodeProps,
+};
+
+/// Picks the KFD GPU topology node with the lowest numeric node index. Candidate order
+/// (filesystem enumeration order) never affects the result; nodes without a gfx target are
+/// ignored.
+pub fn pickKfdNode(candidates: []const KfdNodeCandidate) ?KfdNodeCandidate {
+    var best: ?KfdNodeCandidate = null;
+    var best_index: u32 = std.math.maxInt(u32);
+    for (candidates) |cand| {
+        if (cand.props.gfx_target_version == 0) continue;
+        if (cand.node_index >= best_index) continue;
+        best_index = cand.node_index;
+        best = cand;
+    }
+    return best;
+}
+
 fn parseHexU16(raw: []const u8) ?u16 {
     var s = std.mem.trim(u8, raw, " \t\r\n");
     if (std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X")) {
@@ -1007,13 +1032,14 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
     }
 
     // 2. Scan AMD KFD topology (`/sys/class/kfd/kfd/topology/nodes/*/properties`) for RDNA4 / HIP GPUs.
-    var best_node: ?KfdNodeProps = null;
-    var best_index: u32 = std.math.maxInt(u32);
+    var kfd_candidates: std.ArrayListUnmanaged(KfdNodeCandidate) = .empty;
+    defer kfd_candidates.deinit(allocator);
     if (std.c.opendir("/sys/class/kfd/kfd/topology/nodes")) |kfd_dir| {
         defer _ = std.c.closedir(kfd_dir);
         while (std.c.readdir(kfd_dir)) |ent| {
             const ename = std.mem.sliceTo(&ent.name, 0);
             if (std.mem.eql(u8, ename, ".") or std.mem.eql(u8, ename, "..")) continue;
+            const index = std.fmt.parseInt(u32, ename, 10) catch continue;
             const ppath = try std.fmt.allocPrint(allocator, "/sys/class/kfd/kfd/topology/nodes/{s}/properties", .{ename});
             defer allocator.free(ppath);
             const ptxt = readFileAllocPosix(allocator, ppath, 64 * 1024) catch continue;
@@ -1027,13 +1053,11 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
                 const dir = std.c.opendir(render) orelse continue;
                 _ = std.c.closedir(dir);
             } else if (pci_vendor != 0) continue;
-            const index = std.fmt.parseInt(u32, ename, 10) catch continue;
-            if (index >= best_index) continue;
-            best_index = index;
-            best_node = kfd;
+            try kfd_candidates.append(allocator, .{ .node_index = index, .props = kfd });
         }
     }
-    if (best_node) |kfd| {
+    if (pickKfdNode(kfd_candidates.items)) |best| {
+        const kfd = best.props;
         profile.vendor = .amd;
         const fam = try gfxTargetVersionToFamilyAlloc(allocator, kfd.gfx_target_version);
         defer allocator.free(fam);
