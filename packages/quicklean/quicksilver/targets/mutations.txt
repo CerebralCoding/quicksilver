@@ -1,0 +1,14 @@
+host|Alias GuardContract|wi or self.input_is_write.items[j]|wi and self.input_is_write.items[j]|pair_correct|
+host|Alias GuardContract|bi == eb and cap_ext|bi == eb or cap_ext|ext_correct|
+host|Alias GuardContract|bi == rb_buf and cap_ext|bi == rb_buf or cap_ext|kept_correct|
+reference|MathOrder MathOrder|w * types.bf16ToF32(types.f32ToBf16(x * inv))|types.bf16ToF32(types.f32ToBf16(w * (x * inv)))|rms_order|
+reference|MathOrder MathOrder|types.f32ToBf16(x * inv)|types.f32ToBf16(inv * x)|rms_order|
+ops|MathOrder MathOrder|w[h] * bfloat16_t(float(x_row[h]) * inv_rms)|bfloat16_t(w[h] * (float(x_row[h]) * inv_rms))|rms_order|
+ops|MathOrder MathOrder|x0a * c0 - x0b * s0|x0a * c0 + x0b * s0|rope_order|
+ops|MathOrder MathOrder|exp(ld[i] - maxval)|exp(maxval - ld[i])|softmax_order|
+elem|MathOrder MathOrder|sum_exp_score * factor + exp_score|(sum_exp_score + exp_score) * factor|attention_order|
+ops|MathOrder MathOrder|float(w_row[bn + tn]) * float(x_row[bn + tn])|float(x_row[bn + tn]) * float(w_row[bn + tn])|gemv_order|
+elem|MathOrder MathOrder|float(q) * float(s_row[g]) + float(b_row[g])|float(q) * (float(s_row[g]) + float(b_row[g]))|qmm_order|
+elem|MathOrder MathOrder|scale * T((float(x[base+j]) - mean) * inv)|T(scale * ((float(x[base+j]) - mean) * inv))|layer_order|cast_position_matters
+elem|MathOrder MathOrder|(v[vi]-kv)*beta[bi]|v[vi]-kv*beta[bi]|gated_order|
+ops|MathOrder MathOrder|wv[i] * bfloat16_t(float(cached_x[i]) * inv_rms)|bfloat16_t(wv[i] * (float(cached_x[i]) * inv_rms))|rms_order|

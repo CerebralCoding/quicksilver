@@ -1,0 +1,136 @@
+{
+  "lean_output": "Metal.lean",
+  "sites_output": "Metal.tsv",
+  "spans_output": "Metal.spans",
+  "spellings": [
+    { "from": "p.H", "to": "width" },
+    { "from": "p.eps", "to": "eps" },
+    { "from": "as_type<float>(p[1])", "to": "eps" }
+  ],
+  "casts": [
+    { "ty": "float", "field": "" },
+    { "ty": "T", "field": "T" },
+    { "ty": "bfloat16_t", "field": "T" }
+  ],
+  "calls": [
+    { "name": "qs_ln_sum", "arity": 5, "field": "" },
+    { "name": "rsqrt", "arity": 1, "field": "rsqrt" },
+    { "name": "exp", "arity": 1, "field": "ex" }
+  ],
+  "declarations": [
+    {
+      "name": "qs_pack_e4",
+      "round_nearest_even": { "var_name": "rounded", "input": "magnitude", "name": "roundMantissa" }
+    },
+    { "name": "qs_unpack_e4" },
+    { "name": "qs_encode_fp8" },
+    { "name": "qs_decode_fp8" },
+    {
+      "name": "qs_gated_delta",
+      "rules": [
+        { "lhs": "h[j]", "op": "*=", "name": "decay", "args": "h g" },
+        { "lhs": "kv", "op": "+=", "name": "dotStep", "args": "kv h k" },
+        { "lhs": "delta", "op": "init", "name": "correction", "args": "v kv beta" },
+        { "lhs": "h[j]", "op": "+=", "name": "update", "args": "h k delta" },
+        { "lhs": "result", "op": "+=", "name": "project", "args": "result h q" }
+      ]
+    },
+    { "name": "qs_ln_sum" },
+    {
+      "name": "qs_ln_row",
+      "rules": [
+        { "lhs": "mean", "op": "init", "name": "meanStep", "args": "sum width" },
+        { "lhs": "ss", "op": "+=", "name": "squareStep", "args": "ss d" },
+        { "lhs": "inv", "op": "init", "name": "inverse", "args": "ss width eps" },
+        { "lhs": "out[base+j]", "op": "=", "name": "affine", "args": "scale x mean inv bias" }
+      ]
+    },
+    {
+      "name": "qs_interval_mm",
+      "rules": [
+        { "lhs": "acc", "op": "+=", "name": "segmentStep", "args": "acc a b" }
+      ]
+    },
+    {
+      "name": "qs_mask_mm",
+      "rules": [
+        { "lhs": "acc", "op": "+=", "name": "maskedStep", "args": "acc a l b r" }
+      ]
+    },
+    {
+      "name": "qs_qq_groups",
+      "rules": [
+        { "lhs": "decoded", "op": "init", "name": "decodeScale", "args": "scale enc" },
+        { "lhs": "v", "op": "init", "name": "decodeValue", "args": "decoded val" }
+      ]
+    },
+    {
+      "name": "qs_qq_dot",
+      "rules": [
+        { "lhs": "acc", "op": "+=", "name": "quantStep", "args": "acc x w" }
+      ]
+    },
+    { "name": "qs_levels" },
+    { "name": "qs_round4" },
+    {
+      "name": "qs_rotations",
+      "numbers": "metalRotations"
+    },
+    { "name": "qs_word" },
+    { "name": "qs_unit" },
+    { "name": "qs_threefry_gen" },
+    { "name": "qs_random_categorical" },
+    {
+      "name": "qs_rms_norm_mlx_bf16",
+      "leaves": [
+        { "from": "total", "to": "total" },
+        { "from": "inv_rms", "to": "inv_rms" },
+        { "from": "x_row[h]", "to": "x_row" },
+        { "from": "w[h]", "to": "w" },
+        { "from": "cached_x[i]", "to": "cached_x" },
+        { "from": "wv[i]", "to": "wv" }
+      ],
+      "rules": [
+        { "lhs": "local_inv_rms[0]", "op": "=", "name": "rmsInv", "args": "total width eps" },
+        { "lhs": "o_row[h]", "op": "=", "name": "rmsScale", "args": "w x_row inv_rms", "requires_ref": "w" },
+        { "lhs": "ov[i]", "op": "=", "name": "rmsVectorScale", "args": "wv cached_x inv_rms", "requires_ref": "wv" }
+      ]
+    },
+    {
+      "name": "qs_rope_exec_mlx_bf16",
+      "rules": [
+        { "lhs": "dst[d0+0u]", "op": "=", "name": "rotateLeft", "args": "x0a x0b c0 s0", "count": 2 },
+        { "lhs": "dst[d0+1u]", "op": "=", "name": "rotateRight", "args": "x0a x0b c0 s0", "count": 2 }
+      ]
+    },
+    {
+      "name": "qs_softmax_mlx_precise",
+      "rules": [
+        { "lhs": "exp_x", "op": "init", "name": "softExp", "args": "ld maxval" },
+        { "lhs": "row_out[i]", "op": "=", "name": "softScale", "args": "ld normalizer", "count": 2 }
+      ]
+    },
+    {
+      "name": "qs_sdpa_masked_mlx",
+      "rules": [
+        { "lhs": "sum_exp_score", "op": "=", "name": "attentionSum", "args": "sum_exp_score factor exp_score", "binary_only": true },
+        { "lhs": "o[j]", "op": "=", "name": "attentionValue", "args": "o factor exp_score v_row", "binary_only": true }
+      ]
+    },
+    {
+      "name": "qs_bf16_mlx_gemv_nt_m1_bf16",
+      "rules": [
+        { "lhs": "acc", "op": "+=", "name": "gemvStep", "args": "acc w_row x_row", "count": 2, "binary_only": true }
+      ],
+      "distances": { "accumulator": "acc", "callee": "simd_shuffle_down", "name": "gemvDistances" }
+    },
+    {
+      "name": "qs_qmm_affine_gen_bf16",
+      "rules": [
+        { "lhs": "wv", "op": "init", "name": "affineWeight", "args": "q s_row b_row" },
+        { "lhs": "acc", "op": "=", "name": "qmmStep", "args": "acc x_row wv" }
+      ],
+      "distances": { "accumulator": "acc", "callee": "simd_shuffle_xor", "name": "qmmDistances" }
+    }
+  ]
+}
