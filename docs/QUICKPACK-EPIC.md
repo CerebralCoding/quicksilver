@@ -8,7 +8,7 @@
 
 [Parent issue #22](https://github.com/quicksilver-ai/quicksilver/issues/22) tracks six epics with 17 implementation issues. Each epic links to its acceptance tests.
 
-The integrated PR stack passed 39 Quickpack unit tests and 11 source tests on eigen-mac512-1. A repeatable 60-operation fixture compares incremental installs with a reference set and six full reinstalls. The graph fixture includes two major versions, a 71-node cycle and a missing-object diagnostic from the project root. Rollback, GC, direct and transitive approval, patch refresh and kernel overrides have dedicated fixtures.
+The integrated PR stack passed 39 Quickpack unit tests and 11 source tests on qualification-host-1. A repeatable 60-operation fixture compares incremental installs with a reference set and six full reinstalls. The graph fixture includes two major versions, a 71-node cycle and a missing-object diagnostic from the project root. Rollback, GC, direct and transitive approval, patch refresh and kernel overrides have dedicated fixtures.
 
 The [native qualification run](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) passed all three hosts and matched each downloaded archive to its receipt. The [support matrix](QUICKPACK-SUPPORT.md) records the rehearsal identifiers. The release signing key and public tag are separate publication steps.
 

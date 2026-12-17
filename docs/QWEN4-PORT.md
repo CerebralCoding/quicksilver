@@ -75,7 +75,7 @@ Use the same plugin binary in both run1 homes with the HINT4L pub7a70dfb1 model,
 
 ### 2026-12-15 verification
 
-Both runs in `qs-verify.mZV6Qc/p01.ltmhb1` on eigen-mac512-1 passed harness validation with 17,725 input tokens and 1,024 generated tokens. The native log reported Zero-MLX mode active. The checker also rejected the stock receipt when deliberately supplied as both inputs.
+Both runs in `qs-verify.mZV6Qc/p01.ltmhb1` on qualification-host-1 passed harness validation with 17,725 input tokens and 1,024 generated tokens. The native log reported Zero-MLX mode active. The checker also rejected the stock receipt when deliberately supplied as both inputs.
 
 | SHA-256 | Value |
 |---|---|

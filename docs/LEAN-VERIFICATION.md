@@ -10,7 +10,7 @@ The [root](../packages/quicklean/quicksilver/QuicksilverProofs.lean) imports twe
 
 Under the remote build queue, build Quickpack with `zig build qpk`, install the engines with `./zig-out/bin/qpk install quicklean`, then run `MLX_SRC=/path/to/pinned/mlx bash packages/quicklean/check.sh` from the repository. The [CI job](../.github/workflows/ci.yml) supplies that checkout. After intentional predicate edits, inspect the source and run `bash packages/quicklean/extract.sh --write` before reviewing the generated diff. A changed traversal requires explicit extractor review.
 
-| Component | What passed on eigen-mac512-1 with Lean 4.32.2 |
+| Component | What passed on qualification-host-1 with Lean 4.32.2 |
 |---|---|
 | [Generator](../packages/quicklean/quicksilver/extract.sh) | Source span hash and restricted translation of three Boolean guards. A changed source with stale output was rejected |
 | [Guard contract](../packages/quicklean/quicksilver/QuicksilverProofs/GuardContract.lean) | Independent exhaustive truth tables for generated predicates |
@@ -50,7 +50,7 @@ dispatch equivalence nor reduction order follows from this comparison.
 
 [The translator](../packages/quicklean/quicksilver/extract.sh) reads selected expressions in the [compatibility kernels](../src/metal/qs_elem_ops.metal) and [core kernels](../src/metal/qs_ops.metal) and the LayerNorm launch calculation in [Zig](../src/mlx_compat/mlx.zig). [Lean](../packages/quicklean/quicksilver/QuicksilverProofs/MathOrder.lean) checks the generated expressions against independent formulas. The generated functions take a fixed record of operators so a sign change cannot silently rename an inferred argument. Addition, multiplication, subtraction, division, casts and reciprocal square root can be arbitrary functions. Reassociation and moving a cast across a multiply therefore require new evidence. The gate mutates RMSNorm, RoPE, softmax, attention, GEMV, affine QMM, LayerNorm and gated delta individually. Each mutation must fail at its corresponding theorem.
 
-| Native paths | Lean evidence | Device checks on eigen-mac512-1 |
+| Native paths | Lean evidence | Device checks on qualification-host-1 |
 |---|---|---|
 | RMSNorm and RoPE | RMS inverse, weight after BF16 rounding, paired sine and cosine products | F32 and BF16, static and dynamic positions |
 | SDPA | Online rescaling of the running sum and value accumulator in the single-pass kernel | F32 and BF16, one query attending to five keys |
@@ -77,7 +77,7 @@ QS_METAL_TESTS=1 QS_STOCK_MLX=/stock/prefix bash scripts/check-mlx-abi.sh /path/
 
 The [test map](METAL-TESTS.tsv) includes all 256 shared exports and the in-place slice extension. The [case generator](../scripts/abi/parity.py) derives calls from compatible signatures. Handwritten cases supply shapes, keys, quantized inputs and streams for the rest. After reviewing new cases, regenerate the map with `python3 scripts/abi/parity.py --write`. CI checks the inventory, compiles the probes and runs the C smoke and Lean gates. Device comparisons require Metal and the separate stock prefix with `include/mlx/c` and `lib/libmlxc.dylib`.
 
-On eigen-mac512-1 the harness recorded 251 of 256 shared MLX-C exports (98.05%) executed on both providers. The denominator excludes the Quicksilver-only slice extension and unimplemented upstream APIs. The runtime gate intersects both traces, compares the set with the inventory, and requires at least 244 shared calls and at least 95% coverage. CI without a GPU checks the inventory and thresholds only.
+On qualification-host-1 the harness recorded 251 of 256 shared MLX-C exports (98.05%) executed on both providers. The denominator excludes the Quicksilver-only slice extension and unimplemented upstream APIs. The runtime gate intersects both traces, compares the set with the inventory, and requires at least 244 shared calls and at least 95% coverage. CI without a GPU checks the inventory and thresholds only.
 
 All 142 result rows matched. These cover 141 tensor comparisons with exact dtype, shape and contiguous bytes, including the custom Metal kernel, plus one device metadata result. Scalar accessors, lifetime callbacks and container operations also run shared assertions. The closure case compiles a dependent identity, frees its original handle and compares the returned tensor after releasing the containers. Memory checks cover peak reset with live arrays, the previous cache limit and cache eviction. The five exports outside the shared trace are mlx_detail_compile_clear_cache, mlx_metal_is_nax_available, mlx_set_error_handler, mlx_set_memory_limit and mlx_set_wired_limit. A separate LayerNorm check compared 27 width and dtype combinations. The comparison library libmlxc.dylib had SHA-256 `ef25308ad69325e4febd6620b7b9a5a1ae300402a5773ba405f447fa9bd1bda5`. Each probe compiles against its provider's headers. The older stock SDPA entry has no window argument, so only the no-window case is compared.
 
@@ -95,6 +95,6 @@ The map records calls, including setup and cleanup. It does not prove each funct
 
 ## QuickLean package verification
 
-On eigen-mac512-1, the root `qpk run quicklean` gate accepted the checked-in definitions, rejected all eleven source mutations at their expected theorems, rejected a skipped replay pair during extraction, audited 786 Lean declarations and verified 38 MLX file digests. A separate package directory exercised `qpk run build` and `qpk run extract` with `QUICKSILVER_ROOT` pointing back to the checkout.
+On qualification-host-1, the root `qpk run quicklean` gate accepted the checked-in definitions, rejected all eleven source mutations at their expected theorems, rejected a skipped replay pair during extraction, audited 786 Lean declarations and verified 38 MLX file digests. A separate package directory exercised `qpk run build` and `qpk run extract` with `QUICKSILVER_ROOT` pointing back to the checkout.
 
 The optional [Zean pilot](../packages/quicklean/quicksilver/zean/README.md) passed via `qpk run zean` with Zig 0.17.1 and Lean 4.35.0. The certificate covers the translation of captured AIR for the exported copy of `supportsFullNax`. Correctness of the supported dimensions and the behavior of native attention dispatch remain separate obligations.

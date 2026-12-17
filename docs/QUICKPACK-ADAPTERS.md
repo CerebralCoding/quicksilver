@@ -45,7 +45,7 @@ For CI, run `bash scripts/test-adapters.sh` after building qpk. The default path
 
 For Git, GitHub and local path sources, `files` is a list of literal root-relative paths. Directories retain their internal layout. Do not combine this list with `subdir`. Missing paths, overlaps, traversal and symlinked roots are rejected. Quickpack preserves root license and notice files and scans the entire installed selection. The adapter's include path only describes the consumer include root.
 
-On eigen-mac512-1 the Metal revision passed two clean workspaces with two installs each. Each replay compared the synthesized manifest, lock, notices and complete inventory. A direct GitHub installation also passed verification and offline replay.
+On qualification-host-1 the Metal revision passed two clean workspaces with two installs each. Each replay compared the synthesized manifest, lock, notices and complete inventory. A direct GitHub installation also passed verification and offline replay.
 
 | Target | Selection | Inventory entries | Installed SHA-256 |
 | --- | --- | ---: | --- |
@@ -63,7 +63,7 @@ RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 bash scripts/test-adapters.sh --checkout met
 
 This verifies the reinstalled package and checks the SHA-256 of the installed SwiGLU body before compiling it into a minimal Metal kernel. The CPU reference uses the same half-precision sigmoid table and rounds after each multiplication. The probe checks every output and the unused end of the buffer. The evidence directory contains `metal two/metal-result.txt` alongside the manifest, lock, notices and inventories.
 
-At the pinned revision on eigen-mac512-1 (Apple M5 Ultra), all 2,035 results matched bit-for-bit. Reassociating the two multiplications changed 592 reference results. All 13 guard elements were unchanged and package verification passed after dispatch. This checks one primitive and its operation order. It does not validate the entire model or the upstream runtime.
+At the pinned revision on qualification-host-1 (Apple M5 Ultra), all 2,035 results matched bit-for-bit. Reassociating the two multiplications changed 592 reference results. All 13 guard elements were unchanged and package verification passed after dispatch. This checks one primitive and its operation order. It does not validate the entire model or the upstream runtime.
 
 ## Override a kernel from another repository
 
