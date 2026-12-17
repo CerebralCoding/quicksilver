@@ -22,8 +22,8 @@ ql_resolve() (
     [[ -f $path/quickpack.yaml ]] || exit 1
     cd "$path" && pwd -P
 )
-ZIGLEAN=$(ql_resolve ziglean) && METALEAN=$(ql_resolve metalean) || {
+ZIGLEAN=$(ql_resolve ziglean) && METALEAN=$(ql_resolve metalean) && CLANGLEAN=$(ql_resolve clanglean) || {
     echo "Missing QuickLean dependencies in $ql_project. Run qpk install quicklean from the repository or qpk install inside QuickLean." >&2
     exit 1
 }
-export ZIGLEAN METALEAN
+export ZIGLEAN METALEAN CLANGLEAN
