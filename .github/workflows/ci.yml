@@ -142,6 +142,16 @@ jobs:
           git fetch --depth 1 origin 266a9bd0145351e3c5f95b8341a576ca1d61f1b9
           git checkout FETCH_HEAD
 
+      - name: Sparse checkout pinned MLX-C (3a683463) and qwen4_hint8 consumer (14cc232b)
+        run: |
+          git init -q "$RUNNER_TEMP/mlx-c"
+          git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
+          git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
+          git clone --filter=blob:none --no-checkout https://github.com/davidtai/plugins.git "$RUNNER_TEMP/qwen4-plugin"
+          git -C "$RUNNER_TEMP/qwen4-plugin" sparse-checkout set --cone plugins/qwen4_hint8
+          git -C "$RUNNER_TEMP/qwen4-plugin" fetch --depth 1 origin 14cc232bc1b02387c3b3c9760f0a538486e45145
+          git -C "$RUNNER_TEMP/qwen4-plugin" checkout --detach FETCH_HEAD
+
       - name: Run Lean 4 formal verification & MLX SHA-256 pin checks
         env:
           MLX_SRC: /tmp/mlx-pin
@@ -160,5 +170,6 @@ jobs:
           cp -R packages/quicklean/plugins "$isolated/"
           (cd "$isolated" && ruby plugins/test.rb)
           bash packages/quicklean/coverage/test.sh
+          MLX_C_SRC="$RUNNER_TEMP/mlx-c" QWEN4_PLUGIN_SRC="$RUNNER_TEMP/qwen4-plugin" QUICKSILVER_ROOT="$PWD" bash .quickpack/libs/quicklean/quicksilver/abi/generate-coverage.sh --check
           ./zig-out/bin/qpk run quicklean
           ./zig-out/bin/qpk verify

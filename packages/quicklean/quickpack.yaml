@@ -16,13 +16,18 @@ scripts:
   plugins: ruby plugins/run.rb
   test-plugins: ruby plugins/test.rb
   coverage: bash coverage/run.sh
+  mlx-coverage: bash quicksilver/abi/generate-coverage.sh --check
   verify-receipt: ruby plugins/verify-receipt.rb
 libs:
   ziglean:
     source: github
     repo: davidtai/ziglean
-    rev: ac558908f75380688925e19a1e9ff931b5f6e48f
+    rev: 5d21874f78b3db166d81370a36152b8b99c289d4
   metalean:
     source: github
     repo: davidtai/metalean
     rev: 66bd6f2bb2b0c986cdca07e0d7283c2ff0c31f0c
+  clanglean:
+    source: github
+    repo: davidtai/clanglean
+    rev: 68cdce09d09d144ca715bffd57dadace40d37384

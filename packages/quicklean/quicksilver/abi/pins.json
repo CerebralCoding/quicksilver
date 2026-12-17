@@ -1,0 +1,34 @@
+{
+  "mlx_c": {
+    "repo": "ml-explore/mlx-c",
+    "commit": "3a6834635226a4c3d72135ade8a5cbc8fd2cfd76",
+    "subdir": "mlx/c",
+    "glob": "**/*.h",
+    "tree_sha256": "951c9224120049a7cbdbff67edb7f8252078b9c2e365c151015a894a7589b5d5"
+  },
+  "qwen4_hint8": {
+    "repo": "davidtai/plugins",
+    "commit": "14cc232bc1b02387c3b3c9760f0a538486e45145",
+    "subdir": "plugins/qwen4_hint8",
+    "glob": "**/*.zig",
+    "tree_sha256": "82f9b7a4d636a0fa5451db7f8645e5aa91ec09977e79a1b48d7980ba411b0427",
+    "exclude_files": [
+      "build.zig",
+      "src/sdk_mlx_wrap.zig",
+      "src/quicksilver_bridge.zig",
+      "src/quicksilver_bridge_noop.zig",
+      "src/metal_launch.zig",
+      "src/gpu_tests.zig",
+      "src/mlx_0ulp_oracle_test.zig"
+    ]
+  },
+  "export_aliases": {
+    "mlx_fast_scaled_dot_product_attention": "mlx_fast_scaled_dot_product_attention_window",
+    "mlx_fast_metal_kernel_free": "mlx_fast_metal_kernel_free_c",
+    "mlx_fast_metal_kernel_config_free": "mlx_fast_metal_kernel_config_free_c"
+  },
+  "extensions": [
+    "mlx_empty",
+    "mlx_slice_update_inplace"
+  ]
+}

@@ -31,6 +31,13 @@ expected.add('mlx_slice_update_inplace')
 expected.add('mlx_empty')
 if exports != expected:
     sys.exit(f'ABI drift: missing {expected-exports}, unexpected {exports-expected}')
+cov_native = {
+    row.split('\t')[0]
+    for row in pathlib.Path('docs/MLX-COVERAGE.tsv').read_text().splitlines()[1:]
+    if row.split('\t')[3] == 'native'
+}
+if exports != cov_native:
+    sys.exit(f'MLX-COVERAGE.tsv export drift: missing {exports-cov_native}, unexpected {cov_native-exports}')
 PY
 python3 scripts/abi/generate.py
 python3 scripts/abi/parity.py --check
