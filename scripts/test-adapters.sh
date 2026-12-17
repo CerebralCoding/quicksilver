@@ -352,6 +352,94 @@ for mut_name, mutator in [
     else:
         raise SystemExit(f'Drift check unexpectedly accepted mutated {mut_name}')
 PYTHON
+
+  # Adapter CLI checks with the shipped device profiles. A raw_asset adapter
+  # resolves no entrypoint or symbol on either profile, and a device recipe
+  # placed in an adapter slot is rejected before installation.
+  profile_fixture() (
+    endpoint=$1
+    profile=$2
+    dir="$tmp/profile-$endpoint"
+    mkdir -p "$dir/upstream/src/mlx" "$dir/recipes"
+    cd "$dir"
+    cp -R "$root/recipes/adapters" recipes/
+    printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+    echo 'pub const fixture = true;' > upstream/src/mlx/primitive.zig
+    echo '# unrelated developer target' > upstream/Makefile
+    overlay=recipes/adapters/mlx-serve-primitives.yaml
+    cat > quickpack.yaml <<YAML
+package:
+  name: profile-fixture
+  version: 0.1.0
+  license: MIT
+libs:
+  mlx_serve_primitives:
+    source: path
+    path: upstream
+    files: [src/mlx]
+    endpoints: [$endpoint]
+    adapter: $overlay
+YAML
+    "$qpk" adapt upstream --name mlx_serve_primitives --overlay "$overlay" > adapter.yaml
+    grep -q 'adapter=raw_asset' adapter.yaml
+    if grep -Eq '^entrypoints:|^    library:|^    symbol:|^    build:' adapter.yaml; then
+      echo "raw_asset adapter emitted an entrypoint, symbol, or build on $endpoint" >&2
+      exit 1
+    fi
+    "$qpk" install --endpoint "$endpoint" --device "$profile" --no-build
+    grep -q 'adapter: raw_asset' quickpack.lock
+    adapted=.quickpack/libs/mlx_serve_primitives/.quickpack-adapted.yaml
+    grep -q 'adapter=raw_asset' "$adapted"
+    if grep -Eq 'entrypoints:|library:|symbol:|build:' "$adapted"; then
+      echo "raw_asset installed manifest emitted an entrypoint or build on $endpoint" >&2
+      exit 1
+    fi
+    if "$qpk" resolve mlx_serve_primitives --endpoint "$endpoint" --device "$profile" >resolve.log 2>&1; then
+      echo "raw_asset resolved an entrypoint on $endpoint" >&2
+      exit 1
+    fi
+    grep -Fq "no matching entrypoint for dependency 'mlx_serve_primitives' on endpoint '$endpoint'" resolve.log
+    "$qpk" verify
+  )
+  profile_fixture metal "$root/packages/quickdevice/src/fixtures/apple10.yaml"
+  profile_fixture rdna4 "$root/packages/quickdevice/src/fixtures/gfx1201.yaml"
+
+  # Device recipes cannot be used as adapter overlays or adapter files.
+  reject_device_recipe() (
+    label=$1
+    recipe_file=$2
+    dir="$tmp/reject-$label"
+    mkdir -p "$dir/upstream/src" "$dir/recipes"
+    cd "$dir"
+    printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+    echo 'int fixture(void) { return 0; }' > upstream/src/primitive.c
+    cp "$recipe_file" recipes/device.yaml
+    if "$qpk" adapt upstream --name fixture --overlay recipes/device.yaml > adapt.log 2>&1; then
+      echo "qpk adapt accepted device recipe $label in adapter slot" >&2
+      exit 1
+    fi
+    grep -Fq InvalidAdapter adapt.log
+    cat > quickpack.yaml <<YAML
+package:
+  name: reject-fixture
+  version: 0.1.0
+  license: MIT
+libs:
+  fixture:
+    source: path
+    path: upstream
+    adapter: recipes/device.yaml
+YAML
+    if "$qpk" install --endpoint metal --device "$root/packages/quickdevice/src/fixtures/apple10.yaml" --no-build > install.log 2>&1; then
+      echo "qpk install accepted device recipe $label in adapter slot" >&2
+      exit 1
+    fi
+    grep -Fq InvalidAdapter install.log
+    test ! -e quickpack.lock
+    test ! -e .quickpack/libs/fixture
+  )
+  reject_device_recipe apple-nax "$root/packages/quickdevice/recipes/apple-nax.yaml"
+  reject_device_recipe rdna4-gfx1201 "$root/recipes/rdna4-gfx1201.yaml"
 fi
 
 # Endpoint-filtered dependencies: one manifest serves several endpoints.
