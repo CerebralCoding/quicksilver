@@ -379,8 +379,10 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.E
         return error.NotFound;
     }
     const resolution = @import("resolution.zig");
+    const activation = @import("activation.zig");
     var lock = try resolution.load(allocator, io, false);
     defer lock.deinit();
+    const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
     const cwd = std.Io.Dir.cwd();
     const before = try cwd.readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(before);
@@ -393,6 +395,7 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.E
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
             .remove_root = args[0],
             .device = rc.probe.device,
+            .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
         });
     }
@@ -476,8 +479,10 @@ fn cmdInstallWithMode(
     if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     const locked_mode = frozen or offline;
     if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
+    const activation = @import("activation.zig");
     var lf = try resolution.load(allocator, io, locked_mode or allow_update);
     defer lf.deinit();
+    const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
 
     var m = try readManifest(allocator, io);
     defer m.deinit();
@@ -547,6 +552,7 @@ fn cmdInstallWithMode(
         }
     }
 
+    try fetcher.checkpoint("pause:before-lock");
     const installed = try fetcher.installTransactional(
         allocator,
         io,
@@ -561,6 +567,7 @@ fn cmdInstallWithMode(
             .device = rc.probe.device,
             .recipe_digest = inputs,
             .expected_fingerprint = expected_fingerprint,
+            .expected_epoch = observed_epoch,
             .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
         },

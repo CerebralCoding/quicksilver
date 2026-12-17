@@ -107,7 +107,7 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     }
     const ty = try kind(io, history) orelse return .{};
     if (ty != .directory) return error.InvalidHistory;
-    if (try kind(io, history ++ "/pending") != null) return error.RecoveryRequired;
+    if (try kind(io, history ++ "/pending") != null or try kind(io, history ++ "/journal") != null) return error.RecoveryRequired;
     // No active pointer, no safe basis for deleting history.
     if (try kind(io, live) != .directory) return error.MissingActiveStore;
     const head = try previous(a, io, live) orelse return error.MissingActiveGeneration;

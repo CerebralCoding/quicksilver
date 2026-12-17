@@ -22,6 +22,8 @@ rollback = ("rollback",)
 data = "kernels/fixture/data"
 lock = Path("quickpack.lock")
 pending = Path(".qpk-history/pending")
+journal_meta = Path(".qpk-history/journal")
+epoch_file = Path(".qpk-history/epoch")
 draft = Path(".qpk-history/draft")
 patch = Path("replacement")
 source = Path("upstream/data")
@@ -32,12 +34,14 @@ def require(ok, message):
         raise RuntimeError(f"{Path.cwd().name}: {message}")
 
 
-def start(args, fault=None):
+def start(args, fault=None, extra_env=None):
     env = dict(PATH=os.environ["PATH"], HOME=str(Path.cwd() / "home"),
                QUICKPACK_HOME=str(Path.cwd() / "qpk-home"),
                TMPDIR=str(Path.cwd() / "tmp"), LC_ALL="C")
     if fault:
         env["QPK_TEST_FAILPOINT"] = fault
+    if extra_env:
+        env.update(extra_env)
     return subprocess.Popen([binary, *args], env=env, start_new_session=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, text=True)
@@ -59,7 +63,7 @@ def finish(proc, fault=None):
         stop(proc)
         raise
     code = proc.returncode
-    if fault in ("InstallBusy", "NoSpaceLeft"):
+    if fault in ("InstallBusy", "InstallConflict", "NoSpaceLeft"):
         ok = code > 0 and code != 86 and fault in log
     else:
         ok = code == (86 if fault else 0)
@@ -89,6 +93,7 @@ def consistent(expected):
     require(live() == expected, "unexpected live generation")
     require(lock.read_bytes() == expected[1], "external lock differs from generation")
     require(not pending.exists(), "pending journal survived recovery")
+    require(not journal_meta.exists(), "journal metadata survived recovery")
     require(source.read_bytes() == b"original\n", "patch modified upstream")
 
 
@@ -213,6 +218,63 @@ def contention(root):
     print("PASS contention", flush=True)
 
 
+def corrupt_exchanged_restores_prior(root):
+    for mode in ("payload", "marker"):
+        old = seed(root, f"corrupt-exchanged-{mode}")
+        run(install, "crash:exchanged")
+        require(pending.exists() and journal_meta.exists(), "missing journal state after exchange")
+        if mode == "payload":
+            (Path(".quickpack") / data).write_bytes(b"corrupted\n")
+        else:
+            Path(".quickpack/.qpk-lock").write_bytes(b"not-valid-lock\n")
+        for _ in range(2):
+            run(install, "crash:locked")
+            consistent(old)
+        run()
+        upgraded = live()
+        require(upgraded[0] == b"new\n" and upgraded[1] != old[1], "retry after corrupt restore failed")
+        consistent(upgraded)
+        print(f"PASS corrupt-exchanged-{mode}", flush=True)
+
+
+def stale_after_rollback(root):
+    old = seed(root, "stale-after-rollback")
+    require(int(epoch_file.read_text().strip()) == 1, "unexpected baseline epoch")
+    ready = Path.cwd() / "home/pause_ready"
+    gate_path = Path.cwd() / "home/pause_gate"
+    os.mkfifo(gate_path)
+    gate = os.open(gate_path, os.O_RDWR | os.O_NONBLOCK)
+    writer = start(install, "pause:before-lock", extra_env={
+        "QPK_TEST_PAUSE_READY": str(ready),
+        "QPK_TEST_PAUSE_GATE": str(gate_path),
+    })
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            if writer.poll() is not None:
+                finish(writer)
+                raise RuntimeError("stale writer never reached pause barrier")
+            require(time.monotonic() < deadline, "stale writer barrier timeout")
+            time.sleep(0.01)
+        run()
+        new = live()
+        require(new[0] == b"new\n" and new[1] != old[1], "intervening install failed")
+        consistent(new)
+        run(rollback)
+        consistent(old)
+        require(lock.read_bytes() == old[1], "rollback lock bytes mismatch")
+        require(int(epoch_file.read_text().strip()) == 3, "epoch did not advance across install+rollback")
+        os.write(gate, b"g")
+        finish(writer, "InstallConflict")
+        consistent(old)
+        require(int(epoch_file.read_text().strip()) == 3, "rejected writer mutated epoch")
+    finally:
+        os.close(gate)
+        if writer.poll() is None:
+            stop(writer)
+    print("PASS stale-after-rollback", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -225,6 +287,8 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
                           "crash:published", "enospc:draft", "enospc:publish"):
                 inject(root, args, fault)
         contention(root)
+        corrupt_exchanged_restores_prior(root)
+        stale_after_rollback(root)
     finally:
         os.chdir(original)
 PY

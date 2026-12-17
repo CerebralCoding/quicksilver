@@ -95,3 +95,22 @@ check replacement
 "$qpk" runtime rollback latest
 check prior
 echo 'PASS runtime writers and held reader'
+
+# Verify journaled runtime exchange recovery: corrupt swap-back and healthy commit.
+export GIT_ALLOW_PROTOCOL=file
+rt_hist=$QUICKPACK_HOME/toolchains/quicksilver/.history/latest
+fault crash:runtime-exchanged "${update[@]}"
+test -f "$rt_hist/pending" && test -f "$rt_hist/journal"
+echo corrupted > "$installed/bin/qpk"
+fault crash:runtime-locked "${update[@]}"
+check prior
+test ! -e "$rt_hist/pending" && test ! -e "$rt_hist/journal"
+echo 'PASS runtime corrupt exchanged restore'
+
+fault crash:runtime-exchanged "${update[@]}"
+test -f "$rt_hist/pending" && test -f "$rt_hist/journal"
+fault crash:runtime-locked "${update[@]}"
+check replacement
+test ! -e "$rt_hist/pending" && test ! -e "$rt_hist/journal"
+test -f "$rt_hist/epoch"
+echo 'PASS runtime healthy exchanged recovery'
