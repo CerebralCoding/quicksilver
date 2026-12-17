@@ -1,6 +1,7 @@
 """Exercise path and URL sources with a disposable loopback server."""
 import hashlib
 import http.server
+import io
 import os
 import random
 import re
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import zipfile
 
 qpk = Path("zig-out/bin/qpk").resolve()
 data = b"SPDX-License-Identifier: MIT\nsample\n"
@@ -212,6 +214,123 @@ class Inputs(unittest.TestCase):
             self.assertEqual((self.project/self.call("path", name)/"data.txt").read_bytes(), data)
         self.call("install", "--offline")
         self.call("verify")
+
+    def test_archive_default_limits(self):
+        """Default limits admit repositories above 4096 entries."""
+        served = self.lib.parent
+        many = served/"many.zip"
+        with zipfile.ZipFile(many, "w", compression=zipfile.ZIP_STORED) as out:
+            out.writestr("pkg/LICENSE", (self.lib/"LICENSE").read_text())
+            for i in range(4200):
+                out.writestr(f"pkg/f{i}", "")
+        digest = hashlib.sha256(many.read_bytes()).hexdigest()
+
+        def serve(*args, **kw):
+            return http.server.SimpleHTTPRequestHandler(*args, directory=served, **kw)
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}"
+            try:
+                self.call("install", f"{url}/many.zip//pkg#sha256={digest}")
+            finally:
+                server.shutdown()
+                thread.join()
+        installed = self.project/self.call("path", "pkg")
+        self.assertTrue((installed/"LICENSE").is_file())
+        self.assertTrue((installed/"f4199").is_file())
+        self.assertNotIn("limits:", (self.project/"quickpack.lock").read_text())
+        self.call("install", "--frozen")
+        self.call("install", "--offline")
+        self.call("verify")
+
+    def test_archive_limits(self):
+        """Manifest limits reject crafted archives before staging, and are recorded in the lock."""
+        served = self.lib.parent
+
+        class Zeros(io.RawIOBase):
+            def __init__(self, size):
+                self.left = size
+
+            def readable(self):
+                return True
+
+            def read(self, size=-1):
+                if self.left <= 0:
+                    return b""
+                n = self.left if size is None or size < 0 else min(size, self.left)
+                self.left -= n
+                return b"\0" * n
+
+        # A tiny tar.gz that expands past a lowered uncompressed byte limit.
+        bomb = served/"bomb.tar.gz"
+        with tarfile.open(bomb, "w:gz", compresslevel=1) as out:
+            info = tarfile.TarInfo("pkg/big.bin")
+            info.size = 8 * 1024 * 1024
+            out.addfile(info, Zeros(info.size))
+        many = served/"many.zip"
+        with zipfile.ZipFile(many, "w", compression=zipfile.ZIP_STORED) as out:
+            out.writestr("pkg/LICENSE", (self.lib/"LICENSE").read_text())
+            for i in range(40):
+                out.writestr(f"pkg/f{i}", "")
+        bomb_sha = hashlib.sha256(bomb.read_bytes()).hexdigest()
+        many_sha = hashlib.sha256(many.read_bytes()).hexdigest()
+
+        def manifest(limits):
+            return ("package:\n  name: demo\n  version: 0.1.0\nlibs:\n  pkg:\n"
+                    f"    source: url\n    url: {url}/many.zip//pkg\n"
+                    f"    sha256: {many_sha}\n{limits}")
+
+        def serve(*args, **kw):
+            return http.server.SimpleHTTPRequestHandler(*args, directory=served, **kw)
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}"
+            try:
+                # Invalid overrides are rejected before any lock or staging exists.
+                for bad in ("    limits: {}\n", "    limits:\n      entries: 0\n",
+                            "    limits:\n      bytes: -1\n", "    limits:\n      entries: many\n",
+                            "    limits:\n      other: 5\n", "    limits: 5\n"):
+                    (self.project/"quickpack.yaml").write_text(manifest(bad))
+                    self.call("install", reject=True)
+                    self.assertFalse((self.project/"quickpack.lock").exists(), bad)
+                    self.assertEqual(list(self.project.rglob(".staging")), [], bad)
+
+                # Over the entry limit: fails with ArchiveTooLarge and leaves no residue.
+                (self.project/"quickpack.yaml").write_text(manifest("    limits:\n      entries: 10\n"))
+                r = subprocess.run([qpk, "install"], cwd=self.project, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("ArchiveTooLarge", r.stderr)
+                self.assertEqual(list(self.project.rglob(".staging")), [])
+                self.assertEqual(list((self.project/".qpk-history").glob("qpk-*"))
+                                 if (self.project/".qpk-history").exists() else [], [])
+                self.assertFalse((self.project/"quickpack.lock").exists())
+
+                # Over the byte limit: a decompression bomb fails before extraction.
+                (self.project/"quickpack.yaml").write_text(
+                    "package:\n  name: demo\n  version: 0.1.0\nlibs:\n  pkg:\n"
+                    f"    source: url\n    url: {url}/bomb.tar.gz//pkg\n    sha256: {bomb_sha}\n"
+                    "    limits:\n      bytes: 1048576\n")
+                r = subprocess.run([qpk, "install"], cwd=self.project, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("ArchiveTooLarge", r.stderr)
+                self.assertEqual(list(self.project.rglob(".staging")), [])
+                self.assertFalse((self.project/"quickpack.lock").exists())
+
+                # A sufficient override installs and is recorded in the lock.
+                (self.project/"quickpack.yaml").write_text(manifest("    limits:\n      entries: 100\n      bytes: 4096\n"))
+                self.call("install")
+                lock = (self.project/"quickpack.lock").read_text()
+                self.assertIn("    limits:\n      entries: 100\n      bytes: 4096\n", lock)
+                self.call("install", "--frozen")
+                self.call("install", "--offline")
+                self.call("verify")
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 if __name__ == "__main__":

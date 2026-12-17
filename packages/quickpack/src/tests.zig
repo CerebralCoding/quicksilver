@@ -911,6 +911,148 @@ test "quickpack.monorepo: extract synthetic monorepo subdir cleanly, block symli
     );
 }
 
+test "quickpack.monorepo: archive limits fail closed before staging and inner staging dirs are 0700" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // Inner staging directories are created mode 0700.
+    const stage_parent = try std.fmt.allocPrint(alloc, "{s}/.staging", .{root});
+    defer alloc.free(stage_parent);
+    const stage_dir = try fetcher.makeUniqueStagingDirIn(alloc, std.testing.io, stage_parent, "arc", "probe");
+    defer alloc.free(stage_dir);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, stage_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, stage_parent) catch {};
+    try std.testing.expectEqual(@as(?u32, 0o700), fetcher.pathMode(alloc, stage_parent));
+    try std.testing.expectEqual(@as(?u32, 0o700), fetcher.pathMode(alloc, stage_dir));
+
+    // A real tar.gz exceeding the limits fails during validation, before staging.
+    try tmp.dir.createDirPath(std.testing.io, "pkg");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "pkg/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/data", .data = "0123456789abcdef\n" });
+    try tmp.dir.createDirPath(std.testing.io, "staging-parent");
+    const staged_parent = try std.fmt.allocPrint(alloc, "{s}/staging-parent/.staging", .{root});
+    defer alloc.free(staged_parent);
+    const archive = try std.fmt.allocPrint(alloc, "{s}/pkg.tar.gz", .{root});
+    defer alloc.free(archive);
+    var tar_child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "tar", "-czf", archive, "-C", root, "pkg" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const tar_term = try tar_child.wait(std.testing.io);
+    try std.testing.expect(switch (tar_term) {
+        .exited => |code| code == 0,
+        else => false,
+    });
+    const dest = try std.fmt.allocPrint(alloc, "{s}/dest", .{root});
+    defer alloc.free(dest);
+    try std.testing.expectError(
+        fetcher.FetchError.ArchiveTooLarge,
+        fetcher.extractArchiveSubdirInStagingWithLimits(
+            alloc,
+            std.testing.io,
+            archive,
+            "pkg",
+            dest,
+            "probe",
+            staged_parent,
+            .{ .max_entries = 10, .max_uncompressed_bytes = 8 },
+        ),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "staging-parent/.staging", .{}));
+
+    try std.testing.expectError(
+        fetcher.FetchError.ArchiveTooLarge,
+        fetcher.extractArchiveSubdirInStagingWithLimits(
+            alloc,
+            std.testing.io,
+            archive,
+            "pkg",
+            dest,
+            "probe",
+            staged_parent,
+            .{ .max_entries = 1, .max_uncompressed_bytes = 1024 },
+        ),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "staging-parent/.staging", .{}));
+}
+
+test "quickpack.monorepo: default archive limits install repositories above 4096 entries" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(std.testing.io, "many/pkg");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "many/pkg/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    var path_buf: [64]u8 = undefined;
+    for (0..4200) |i| {
+        const rel = try std.fmt.bufPrint(&path_buf, "many/pkg/f{d}", .{i});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = rel, .data = "" });
+    }
+    const archive = try std.fmt.allocPrint(alloc, "{s}/many.tar.gz", .{root});
+    defer alloc.free(archive);
+    var tar_child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "tar", "-czf", archive, "-C", root, "many" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const tar_term = try tar_child.wait(std.testing.io);
+    try std.testing.expect(switch (tar_term) {
+        .exited => |code| code == 0,
+        else => false,
+    });
+
+    const staged_parent = try std.fmt.allocPrint(alloc, "{s}/staging-parent/.staging", .{root});
+    defer alloc.free(staged_parent);
+    const dest = try std.fmt.allocPrint(alloc, "{s}/dest", .{root});
+    defer alloc.free(dest);
+    _ = try fetcher.extractArchiveSubdirInStaging(
+        alloc,
+        std.testing.io,
+        archive,
+        "many/pkg",
+        dest,
+        "many",
+        staged_parent,
+    );
+    _ = try tmp.dir.statFile(std.testing.io, "dest/f4199", .{});
+
+    // An explicit manifest override of the defaults is validated and recorded in the lock.
+    const digest = try fetcher.sha256Path(alloc, dest);
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try lf.upsert(.{
+        .name = try alloc.dupe(u8, "many"),
+        .kind = .lib,
+        .source = .url,
+        .resolved = try alloc.dupe(u8, "https://example.org/many.tar.gz//many/pkg"),
+        .limits = .{ .entries = 5000, .bytes = 1024 * 1024 },
+        .install_path = try alloc.dupe(u8, ".quickpack/libs/many"),
+        .sha256 = try alloc.dupe(u8, &digest),
+    });
+    const lock_text = try lf.serialize(alloc);
+    defer alloc.free(lock_text);
+    var parsed = try manifest.Lockfile.parseFromYaml(alloc, lock_text);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?u64, 5000), parsed.findEntry("many").?.limits.?.entries);
+    try std.testing.expectEqual(@as(?u64, 1024 * 1024), parsed.findEntry("many").?.limits.?.bytes);
+}
+
 test "quickpack.semver: SemVer 2.0 parsing, precedence, and npm-style version ranges" {
     const alloc = std.testing.allocator;
 

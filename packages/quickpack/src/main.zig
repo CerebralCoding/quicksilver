@@ -113,6 +113,8 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
             std.debug.print("qpk: invalid 'licenses:' policy in '{s}'\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidPatch) {
             std.debug.print("qpk: invalid 'patches:' entry in '{s}'\n", .{manifest.MANIFEST_FILE});
+        } else if (err == error.InvalidLimits) {
+            std.debug.print("qpk: invalid 'limits:' entry in '{s}' (expected positive integer 'entries' and/or 'bytes')\n", .{manifest.MANIFEST_FILE});
         }
         return err;
     };
