@@ -535,6 +535,32 @@ pub fn parsePatchList(a: Allocator, list: []const yaml.Value, dst: *std.ArrayLis
     }
 }
 
+/// Per-dependency archive extraction bounds. `null` fields fall back to the
+/// built-in bomb-protection defaults.
+pub const DepLimits = struct {
+    entries: ?u64 = null,
+    bytes: ?u64 = null,
+};
+
+fn parseDepLimitsFromMap(m: *const yaml.Map) error{InvalidLimits}!DepLimits {
+    var limits: DepLimits = .{};
+    var it = m.entries.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        if (std.mem.eql(u8, key, "entries")) {
+            const n = kv.value_ptr.asInt() orelse return error.InvalidLimits;
+            if (n <= 0) return error.InvalidLimits;
+            limits.entries = @as(u64, @intCast(n));
+        } else if (std.mem.eql(u8, key, "bytes")) {
+            const n = kv.value_ptr.asInt() orelse return error.InvalidLimits;
+            if (n <= 0) return error.InvalidLimits;
+            limits.bytes = @as(u64, @intCast(n));
+        } else return error.InvalidLimits;
+    }
+    if (limits.entries == null and limits.bytes == null) return error.InvalidLimits;
+    return limits;
+}
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -547,6 +573,7 @@ pub const DepSpec = struct {
     rev: ?[]u8 = null,
     sha256: ?[]u8 = null,
     build_cmd: ?[]u8 = null,
+    archive_limits: ?DepLimits = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     adapter_recipe: ?[]u8 = null,
     adapter_overlay: ?adapter.AdapterOverlay = null,
@@ -956,6 +983,11 @@ pub const Manifest = struct {
                     try yaml.writeYamlString(w, bc);
                     try w.writeByte('\n');
                 }
+                if (d.archive_limits) |limits| {
+                    try w.writeAll("    limits:\n");
+                    if (limits.entries) |n| try w.print("      entries: {d}\n", .{n});
+                    if (limits.bytes) |n| try w.print("      bytes: {d}\n", .{n});
+                }
                 if (d.endpoints.items.len > 0) {
                     try w.writeAll("    endpoints:\n");
                     try writeStringList(w, allocator, d.endpoints.items, sort_lists);
@@ -1128,6 +1160,12 @@ fn parseDepFromMap(
     } else if (entries.getString("rev")) |s| try setOptDup(a, &dep.rev, s);
     if (entries.getString("sha256")) |s| try setOptDup(a, &dep.sha256, s);
     if (entries.getString("build")) |s| try setOptDup(a, &dep.build_cmd, s);
+    if (entries.get("limits")) |lim_val| {
+        if (!lim_val.isNull()) {
+            const lim_map = lim_val.asMap() orelse return error.InvalidLimits;
+            dep.archive_limits = try parseDepLimitsFromMap(lim_map);
+        }
+    }
     if (entries.get("endpoints")) |eps_val| {
         if (!eps_val.isNull()) {
             const arr = eps_val.asList() orelse return error.InvalidEndpoint;
@@ -1466,6 +1504,7 @@ pub const LockEntry = struct {
     license: ?[]u8 = null,
     recipe: ?[]u8 = null,
     patches: std.ArrayListUnmanaged(LockedPatch) = .empty,
+    limits: ?DepLimits = null,
     install_path: []u8,
     sha256: []u8,
     /// Independently owned hex digests. Legacy locks only record sha256.
@@ -1638,6 +1677,10 @@ pub const Lockfile = struct {
             for (e.patches.items) |patch| {
                 if (!validDigest(patch.sha256)) return error.InvalidLockfile;
             }
+            if (e.limits) |limits| {
+                if (limits.entries == null and limits.bytes == null) return error.InvalidLockfile;
+                if ((limits.entries orelse 1) == 0 or (limits.bytes orelse 1) == 0) return error.InvalidLockfile;
+            }
             const key = try a.dupe(u8, e.name);
             errdefer a.free(key);
             for (key) |*c| c.* = std.ascii.toLower(c.*);
@@ -1752,6 +1795,14 @@ pub const Lockfile = struct {
                 }
             }
 
+            var locked_limits: ?DepLimits = null;
+            if (tbl.get("limits")) |lim_val| {
+                if (!lim_val.isNull()) {
+                    const lim_map = lim_val.asMap() orelse return error.InvalidLockfile;
+                    locked_limits = parseDepLimitsFromMap(lim_map) catch return error.InvalidLockfile;
+                }
+            }
+
             const ip_d = try allocator.dupe(u8, tbl.getString("install_path") orelse return error.InvalidLockfile);
             errdefer allocator.free(ip_d);
             const s_d = try allocator.dupe(u8, tbl.getString("sha256") orelse return error.InvalidLockfile);
@@ -1804,6 +1855,7 @@ pub const Lockfile = struct {
                 .license = lic_d,
                 .recipe = rec_d,
                 .patches = locked_patches,
+                .limits = locked_limits,
                 .install_path = ip_d,
                 .sha256 = s_d,
                 .source_sha256 = source_digest,
@@ -1900,6 +1952,11 @@ pub const Lockfile = struct {
                     try w.writeAll("\n        sha256: ");
                     try yaml.writeYamlString(w, lp.sha256);
                 }
+            }
+            if (e.limits) |limits| {
+                try w.writeAll("\n    limits:");
+                if (limits.entries) |n| try w.print("\n      entries: {d}", .{n});
+                if (limits.bytes) |n| try w.print("\n      bytes: {d}", .{n});
             }
             try w.writeAll("\n    install_path: ");
             try yaml.writeYamlString(w, e.install_path);

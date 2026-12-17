@@ -25,6 +25,7 @@ const c_sys = struct {
     extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
     extern "c" fn free(ptr: ?*anyopaque) void;
     extern "c" fn getpid() c_int;
+    extern "c" fn rmdir(path: [*:0]const u8) c_int;
 };
 
 var staging_counter: std.atomic.Value(u64) = .init(0);
@@ -47,6 +48,7 @@ pub const FetchError = error{
     HashMismatch,
     UnsupportedArchive,
     UnsupportedEndpoint,
+    ArchiveTooLarge,
     IoFailed,
     OutOfMemory,
 };
@@ -221,6 +223,28 @@ fn lstatFileTypeZ(path_z: [*:0]const u8) ?u32 {
     }
 }
 
+pub fn pathMode(allocator: Allocator, path: []const u8) ?u32 {
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return null;
+    defer allocator.free(path_z);
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            std.posix.AT.FDCWD,
+            path_z.ptr,
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true, .MODE = true },
+            &stx,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        return @as(u32, stx.mode) & 0o777;
+    } else {
+        var st: std.c.Stat = undefined;
+        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW);
+        if (std.posix.errno(rc) != .SUCCESS) return null;
+        return @as(u32, @intCast(st.mode)) & 0o777;
+    }
+}
+
 fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
@@ -371,7 +395,19 @@ fn scanPackage(allocator: Allocator, target_path: []const u8, dep_name: []const 
     }
 }
 
-fn makeUniqueStagingDirIn(
+fn restrictStagingMode(allocator: Allocator, path: []const u8) FetchError!void {
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    if (std.c.chmod(path_z.ptr, 0o700) != 0) return FetchError.IoFailed;
+}
+
+fn pruneEmptyDir(allocator: Allocator, path: []const u8) void {
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return;
+    defer allocator.free(path_z);
+    _ = c_sys.rmdir(path_z.ptr);
+}
+
+pub fn makeUniqueStagingDirIn(
     allocator: Allocator,
     io: std.Io,
     staging_parent: []const u8,
@@ -380,6 +416,7 @@ fn makeUniqueStagingDirIn(
 ) FetchError![]u8 {
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, staging_parent) catch return FetchError.IoFailed;
+    try restrictStagingMode(allocator, staging_parent);
 
     const seq = staging_counter.fetchAdd(1, .monotonic);
     const pid = c_sys.getpid();
@@ -387,6 +424,8 @@ fn makeUniqueStagingDirIn(
     errdefer allocator.free(dir);
     cwd.deleteTree(io, dir) catch {};
     cwd.createDirPath(io, dir) catch return FetchError.IoFailed;
+    errdefer cwd.deleteTree(io, dir) catch {};
+    try restrictStagingMode(allocator, dir);
     return dir;
 }
 
@@ -512,17 +551,32 @@ pub fn extractArchiveSubdirInStaging(
     dep_name: []const u8,
     staging_parent: []const u8,
 ) FetchError![64]u8 {
+    return extractArchiveSubdirInStagingWithLimits(allocator, io, archive_path, subdir, install_rel, dep_name, staging_parent, .{});
+}
+
+pub fn extractArchiveSubdirInStagingWithLimits(
+    allocator: Allocator,
+    io: std.Io,
+    archive_path: []const u8,
+    subdir: []const u8,
+    install_rel: []const u8,
+    dep_name: []const u8,
+    staging_parent: []const u8,
+    limits: ArchiveLimits,
+) FetchError![64]u8 {
     if (!manifest.isSafeSubdir(subdir)) return FetchError.InvalidSubdir;
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
     const cwd = std.Io.Dir.cwd();
+
+    // Validate the entire archive before any staging or extraction. A link in
+    // another package may exist, but no member may write through it.
+    try validateArchiveWithLimits(allocator, io, archive_path, kind == .zip, limits);
+    defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "arc", dep_name);
     defer allocator.free(stage_dir);
     defer cwd.deleteTree(io, stage_dir) catch {};
 
-    // Validate the entire archive before any extraction. A link in another
-    // package may exist, but no member may write through it.
-    try validateArchive(allocator, io, archive_path, kind == .zip);
     switch (kind) {
         .tar_gz => try runCmd(io, &.{ "tar", "-xzf", archive_path, "-C", stage_dir }, .inherit),
         .tar_xz => try runCmd(io, &.{ "tar", "-xJf", archive_path, "-C", stage_dir }, .inherit),
@@ -878,6 +932,7 @@ pub fn installDepWithOptions(
     defer allocator.free(bin_dir);
     const staging_parent = try std.fmt.allocPrint(allocator, "{s}/.staging", .{store_root});
     defer allocator.free(staging_parent);
+    defer pruneEmptyDir(allocator, staging_parent);
 
     cwd.createDirPath(io, parent_dir) catch return FetchError.IoFailed;
     cwd.createDirPath(io, backends_dir) catch return FetchError.IoFailed;
@@ -957,7 +1012,7 @@ pub fn installDepWithOptions(
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
                 try downloadVerified(allocator, io, url, archive_file, expected);
-                computed_pre_digest = try extractArchiveSubdirInStaging(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent);
+                computed_pre_digest = try extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep));
                 resolved = try std.fmt.allocPrint(allocator, "{s}//{s}", .{ url, subdir });
             } else {
                 cwd.deleteTree(io, install_rel) catch {};
@@ -1410,6 +1465,7 @@ pub fn installDepWithOptions(
         .license = resolved_license,
         .recipe = recipe_dup,
         .patches = applied_patches,
+        .limits = dep.archive_limits,
         .install_path = install_rel,
         .sha256 = sha_dup,
         .source_sha256 = source_sha,
@@ -1964,18 +2020,96 @@ fn wireSharedLibsIn(
     }
 }
 
-fn validateArchive(a: Allocator, io: std.Io, path: []const u8, zip: bool) FetchError!void {
+// Bomb-protection defaults: large enough for whole-repository archives,
+// bounded so a decompression bomb fails during validation.
+pub const max_archive_entries: usize = 1_000_000;
+pub const max_archive_uncompressed_bytes: u64 = 16 * 1024 * 1024 * 1024;
+
+pub const ArchiveLimits = struct {
+    max_entries: usize = max_archive_entries,
+    max_uncompressed_bytes: u64 = max_archive_uncompressed_bytes,
+};
+
+/// Effective extraction limits for a dependency: manifest `limits:` overrides
+/// fall back to the bomb-protection defaults.
+pub fn archiveLimitsFor(dep: *const manifest.DepSpec) ArchiveLimits {
+    var limits: ArchiveLimits = .{};
+    if (dep.archive_limits) |over| {
+        if (over.entries) |n| limits.max_entries = std.math.cast(usize, n) orelse std.math.maxInt(usize);
+        if (over.bytes) |n| limits.max_uncompressed_bytes = n;
+    }
+    return limits;
+}
+
+pub fn validateArchiveWithLimits(a: Allocator, io: std.Io, path: []const u8, zip: bool, limits: ArchiveLimits) FetchError!void {
     if (path.len == 0 or path[0] == '-') return error.PathEscape;
     const names = try runCmdCapture(a, io, if (zip) &.{ "unzip", "-Z1", path } else &.{ "tar", "-tf", path });
     defer a.free(names);
     const listing = try runCmdCapture(a, io, if (zip) &.{ "unzip", "-Z", "-l", path } else &.{ "tar", "-tvf", path });
     defer a.free(listing);
-    try validateMembers(a, names, listing, zip);
+    try validateMembersWithLimits(a, names, listing, zip, limits);
 }
 
 fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bool) FetchError!void {
+    return validateMembersWithLimits(a, names, listing, zip, .{});
+}
+
+fn parseDecimal(tok: []const u8) ?u64 {
+    if (tok.len == 0) return null;
+    var value: u64 = 0;
+    for (tok) |c| {
+        if (c == ',') continue;
+        if (!std.ascii.isDigit(c)) return null;
+        value = std.math.mul(u64, value, 10) catch return null;
+        value = std.math.add(u64, value, @as(u64, c - '0')) catch return null;
+    }
+    return value;
+}
+
+fn isMonthToken(tok: []const u8) bool {
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    for (months) |m| {
+        if (std.mem.eql(u8, tok, m)) return true;
+    }
+    return false;
+}
+
+fn isTarDateToken(tok: []const u8) bool {
+    if (isMonthToken(tok)) return true;
+    return tok.len == 10 and tok[4] == '-' and tok[7] == '-' and
+        std.ascii.isDigit(tok[0]) and std.ascii.isDigit(tok[1]) and std.ascii.isDigit(tok[2]) and
+        std.ascii.isDigit(tok[3]) and std.ascii.isDigit(tok[5]) and std.ascii.isDigit(tok[6]) and
+        std.ascii.isDigit(tok[8]) and std.ascii.isDigit(tok[9]);
+}
+
+fn parseTarSize(line: []const u8) ?u64 {
+    var it = std.mem.tokenizeAny(u8, line, " \t\r");
+    var prev: ?[]const u8 = null;
+    while (it.next()) |tok| {
+        if (isTarDateToken(tok)) {
+            if (prev) |candidate| {
+                if (parseDecimal(candidate)) |value| return value;
+            }
+        }
+        prev = tok;
+    }
+    return null;
+}
+
+fn parseZipSize(line: []const u8) ?u64 {
+    var it = std.mem.tokenizeAny(u8, line, " \t\r");
+    var index: usize = 0;
+    while (it.next()) |tok| : (index += 1) {
+        if (index == 3) return parseDecimal(tok);
+    }
+    return null;
+}
+
+fn validateMembersWithLimits(a: Allocator, names: []const u8, listing: []const u8, zip: bool, limits: ArchiveLimits) FetchError!void {
     var entries: std.StringArrayHashMapUnmanaged(u8) = .empty;
     defer entries.deinit(a);
+    var total_bytes: u64 = 0;
+    var entry_count: usize = 0;
     var lines = std.mem.tokenizeScalar(u8, listing, '\n');
     var paths = std.mem.tokenizeScalar(u8, names, '\n');
     while (lines.next()) |line| {
@@ -1984,6 +2118,14 @@ fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bo
         const kind = line[0];
         if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) return error.PathEscape;
         if (zip and kind == 'l') return error.PathEscape;
+        const size = if (zip)
+            (parseZipSize(line) orelse return error.PathEscape)
+        else
+            (parseTarSize(line) orelse return error.PathEscape);
+        entry_count += 1;
+        if (entry_count > limits.max_entries) return error.ArchiveTooLarge;
+        total_bytes = std.math.add(u64, total_bytes, size) catch return error.ArchiveTooLarge;
+        if (total_bytes > limits.max_uncompressed_bytes) return error.ArchiveTooLarge;
         var name = paths.next() orelse return error.PathEscape;
         while (std.mem.startsWith(u8, name, "./")) name = name[2..];
         name = std.mem.trimEnd(u8, name, "/");
@@ -2001,13 +2143,143 @@ fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bo
     }
 }
 
-test "Q3 archive rejects traversal, link descendants and duplicate paths" {
+test "Q3 archive rejects traversal, link descendants, duplicate paths and oversized listings" {
     const a = std.testing.allocator;
-    try validateMembers(a, "./\n./pkg/file\n", "d root\n- file\n", false);
-    try std.testing.expectError(error.PathEscape, validateMembers(a, "../out\n", "- file\n", false));
-    try std.testing.expectError(error.PathEscape, validateMembers(a, "a/x\na\n", "- x\nl a\n", false));
-    try std.testing.expectError(error.PathEscape, validateMembers(a, "x\n./x\n", "- x\n- x\n", false));
+    const tar_ok = "drwxr-xr-x 0 0 0 2026-12-16 10:00 root\n-rw-r--r-- 0 0 4 2026-12-16 10:00 file\n";
+    try validateMembers(a, "./\n./pkg/file\n", tar_ok, false);
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "../out\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 file\n", false));
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "a/x\na\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 x\nlrwxrwxrwx 0 0 1 2026-12-16 10:00 a\n", false));
+    try std.testing.expectError(error.PathEscape, validateMembers(a, "x\n./x\n", "-rw-r--r-- 0 0 4 2026-12-16 10:00 x\n-rw-r--r-- 0 0 4 2026-12-16 10:00 x\n", false));
+
+    const tar_big = "drwxr-xr-x 0 0 0 2026-12-16 10:00 root\n-rw-r--r-- 0 0 40 2026-12-16 10:00 a\n-rw-r--r-- 0 0 40 2026-12-16 10:00 b\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 2, .max_uncompressed_bytes = 100 }));
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 10, .max_uncompressed_bytes = 79 }));
+    try validateMembersWithLimits(a, "root\na\nb\n", tar_big, false, .{ .max_entries = 3, .max_uncompressed_bytes = 80 });
+
+    const zip_ok = "Archive:  x.zip\nZip file size: 100 bytes, number of entries: 2\n" ++
+        "-rw-r--r--  3.0 unx       40 tx stor 16-Dec-25 10:00 a\n" ++
+        "-rw-r--r--  3.0 unx       40 tx defN 16-Dec-25 10:00 b\n" ++
+        "2 files, 80 bytes uncompressed, 50 bytes compressed:  37.5%\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "a\nb\n", zip_ok, true, .{ .max_entries = 1, .max_uncompressed_bytes = 100 }));
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "a\nb\n", zip_ok, true, .{ .max_entries = 10, .max_uncompressed_bytes = 79 }));
+    try validateMembersWithLimits(a, "a\nb\n", zip_ok, true, .{ .max_entries = 2, .max_uncompressed_bytes = 80 });
     try std.testing.expect(!(InstallOptions{}).run_builds);
+}
+
+test "Q3 archive default limits admit large repositories and cap bombs" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 1_000_000), max_archive_entries);
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024 * 1024), max_archive_uncompressed_bytes);
+
+    // A repository listing above 4096 entries passes the defaults and a tight override fails it.
+    var names: std.Io.Writer.Allocating = .init(a);
+    defer names.deinit();
+    var listing: std.Io.Writer.Allocating = .init(a);
+    defer listing.deinit();
+    try names.writer.writeAll("root/\n");
+    try listing.writer.writeAll("drwxr-xr-x 0 0 0 2026-12-16 10:00 root\n");
+    for (0..5000) |i| {
+        try names.writer.print("root/f{d}\n", .{i});
+        try listing.writer.print("-rw-r--r-- 0 0 0 2026-12-16 10:00 f{d}\n", .{i});
+    }
+    try validateMembersWithLimits(a, names.written(), listing.written(), false, .{});
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, names.written(), listing.written(), false, .{ .max_entries = 4096 }));
+
+    // The default byte cap rejects a member declaring more than 16 GiB; the addition
+    // stays overflow-safe when a further member would wrap u64.
+    const huge = "drwxr-xr-x 0 0 0 2026-12-16 10:00 root\n" ++
+        "-rw-r--r-- 0 0 17179869185 2026-12-16 10:00 big\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\nbig\n", huge, false, .{}));
+    const wrap = "drwxr-xr-x 0 0 0 2026-12-16 10:00 root\n" ++
+        "-rw-r--r-- 0 0 18446744073709551615 2026-12-16 10:00 a\n" ++
+        "-rw-r--r-- 0 0 1 2026-12-16 10:00 b\n";
+    try std.testing.expectError(error.ArchiveTooLarge, validateMembersWithLimits(a, "root\na\nb\n", wrap, false, .{ .max_entries = 10, .max_uncompressed_bytes = std.math.maxInt(u64) }));
+}
+
+test "Q3 manifest limits override parse, serialize, and reject invalid values" {
+    const a = std.testing.allocator;
+    var m = try manifest.Manifest.parseFromYaml(a,
+        \\libs:
+        \\  big:
+        \\    source: url
+        \\    url: https://example.org/big.tar.gz//pkg
+        \\    sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        \\    limits:
+        \\      entries: 200
+        \\      bytes: 4096
+        \\
+    );
+    defer m.deinit();
+    const dep = m.findDepConst("big").?;
+    const limits = archiveLimitsFor(dep);
+    try std.testing.expectEqual(@as(usize, 200), limits.max_entries);
+    try std.testing.expectEqual(@as(u64, 4096), limits.max_uncompressed_bytes);
+    const dumped = try m.serialize(a);
+    defer a.free(dumped);
+    try std.testing.expect(std.mem.indexOf(u8, dumped, "limits:\n") != null);
+    var m2 = try manifest.Manifest.parseFromYaml(a, dumped);
+    defer m2.deinit();
+    const limits2 = archiveLimitsFor(m2.findDepConst("big").?);
+    try std.testing.expectEqual(@as(usize, 200), limits2.max_entries);
+    try std.testing.expectEqual(@as(u64, 4096), limits2.max_uncompressed_bytes);
+    // Defaults apply to a dependency without an override.
+    var m3 = try manifest.Manifest.parseFromYaml(a, "libs:\n  plain:\n    source: url\n    url: https://example.org/a.tar.gz\n");
+    defer m3.deinit();
+    const limits3 = archiveLimitsFor(m3.findDepConst("plain").?);
+    try std.testing.expectEqual(max_archive_entries, limits3.max_entries);
+    try std.testing.expectEqual(max_archive_uncompressed_bytes, limits3.max_uncompressed_bytes);
+
+    const bad = [_][]const u8{
+        "libs:\n  x:\n    source: url\n    limits:\n      entries: 0\n",
+        "libs:\n  x:\n    source: url\n    limits:\n      bytes: -1\n",
+        "libs:\n  x:\n    source: url\n    limits:\n      entries: many\n",
+        "libs:\n  x:\n    source: url\n    limits:\n      entries: 1\n      other: 2\n",
+        "libs:\n  x:\n    source: url\n    limits: {}\n",
+        "libs:\n  x:\n    source: url\n    limits: 5\n",
+    };
+    for (bad) |text| {
+        try std.testing.expectError(error.InvalidLimits, manifest.Manifest.parseFromYaml(a, text));
+    }
+}
+
+test "Q3 lock records per-dependency limits and rejects malformed ones" {
+    const a = std.testing.allocator;
+    const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    try lf.upsert(.{
+        .name = try a.dupe(u8, "big"),
+        .kind = .lib,
+        .source = .url,
+        .resolved = try a.dupe(u8, "https://example.org/big.tar.gz//pkg"),
+        .limits = .{ .entries = 2_000_000, .bytes = 32 * 1024 * 1024 * 1024 },
+        .install_path = try a.dupe(u8, ".quickpack/libs/big"),
+        .sha256 = try a.dupe(u8, digest),
+    });
+    const text = try lf.serialize(a);
+    defer a.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "    limits:\n      entries: 2000000\n      bytes: 34359738368\n") != null);
+    var parsed = try manifest.Lockfile.parseFromYaml(a, text);
+    defer parsed.deinit();
+    const entry = parsed.findEntry("big").?;
+    try std.testing.expectEqual(@as(?u64, 2_000_000), entry.limits.?.entries);
+    try std.testing.expectEqual(@as(?u64, 32 * 1024 * 1024 * 1024), entry.limits.?.bytes);
+    const again = try parsed.serialize(a);
+    defer a.free(again);
+    try std.testing.expectEqualStrings(text, again);
+
+    const base = "version: 1\npackages:\n  big:\n    kind: libs\n    source: url\n    resolved: https://example.org/a.tar.gz\n    install_path: .quickpack/libs/big\n    sha256: " ++ digest ++ "\n";
+    for ([_][]const u8{
+        "    limits: {}\n",
+        "    limits:\n      entries: 0\n",
+        "    limits:\n      bytes: -5\n",
+        "    limits:\n      entries: text\n",
+        "    limits: 4\n",
+    }) |extra| {
+        const full = try std.fmt.allocPrint(a, "{s}{s}", .{ base, extra });
+        defer a.free(full);
+        try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(a, full));
+    }
 }
 
 const activation = @import("activation.zig");
