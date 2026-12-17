@@ -291,37 +291,19 @@ pub fn match(profile: *const DeviceProfile, spec: *const TargetSpec) MatchResult
     // 10. `min_vram_gb` / `max_vram_gb`
     if (spec.min_vram_gb) |min_vram| {
         if (profile.vram_gb == 0) return reject("vram_gb unknown", "min_vram_gb");
-        if (profile.vram_gb < min_vram) {
-            return .{
-                .matched = false,
-                .specificity_score = 0,
-                .mismatch_reason = "vram_gb below min_vram_gb",
-            };
-        }
+        if (profile.vram_gb < min_vram) return reject("vram_gb below min_vram_gb", "min_vram_gb");
         score += 60;
     }
     if (spec.max_vram_gb) |max_vram| {
         if (profile.vram_gb == 0) return reject("vram_gb unknown", "max_vram_gb");
-        if (profile.vram_gb > max_vram) {
-            return .{
-                .matched = false,
-                .specificity_score = 0,
-                .mismatch_reason = "vram_gb above max_vram_gb",
-            };
-        }
+        if (profile.vram_gb > max_vram) return reject("vram_gb above max_vram_gb", "max_vram_gb");
         score += 60;
     }
 
     // 11. `min_gpu_cores`
     if (spec.min_gpu_cores) |min_cores| {
         if (profile.gpu_cores == 0) return reject("gpu_cores unknown", "min_gpu_cores");
-        if (profile.gpu_cores < min_cores) {
-            return .{
-                .matched = false,
-                .specificity_score = 0,
-                .mismatch_reason = "gpu_cores below min_gpu_cores",
-            };
-        }
+        if (profile.gpu_cores < min_cores) return reject("gpu_cores below min_gpu_cores", "min_gpu_cores");
         score += 60;
     }
 
