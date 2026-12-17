@@ -2498,18 +2498,21 @@ test "quickpack.activation: durable fsync ordering, monotonic epoch, and verifie
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    // 1. Verify fsync barrier ordering via sync_observer.
+    // 1. Verify durability barrier ordering and platform sync method via sync_observer.
+    const expected_method: activation.SyncMethod = if (@import("builtin").os.tag == .macos) .fullfsync else .fsync;
     const Observer = struct {
         var kinds: [32]activation.SyncKind = undefined;
+        var methods: [32]activation.SyncMethod = undefined;
         var count: usize = 0;
 
         fn reset() void {
             count = 0;
         }
 
-        fn record(kind: activation.SyncKind, _: []const u8) void {
+        fn record(kind: activation.SyncKind, method: activation.SyncMethod, _: []const u8) void {
             if (count < kinds.len) {
                 kinds[count] = kind;
+                methods[count] = method;
                 count += 1;
             }
         }
@@ -2527,11 +2530,14 @@ test "quickpack.activation: durable fsync ordering, monotonic epoch, and verifie
     try std.testing.expectEqual(@as(usize, 2), Observer.count);
     try std.testing.expectEqual(activation.SyncKind.file, Observer.kinds[0]);
     try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[1]);
+    try std.testing.expectEqual(expected_method, Observer.methods[0]);
+    try std.testing.expectEqual(expected_method, Observer.methods[1]);
 
     Observer.reset();
     try activation.moveDurable(alloc, file_a, file_b);
     try std.testing.expectEqual(@as(usize, 1), Observer.count);
     try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[0]);
+    try std.testing.expectEqual(expected_method, Observer.methods[0]);
 
     const dir_a = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_a", .{root}, 0);
     defer alloc.free(dir_a);
@@ -2545,6 +2551,9 @@ test "quickpack.activation: durable fsync ordering, monotonic epoch, and verifie
     try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[0]);
     try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[1]);
     try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[2]);
+    try std.testing.expectEqual(expected_method, Observer.methods[0]);
+    try std.testing.expectEqual(expected_method, Observer.methods[1]);
+    try std.testing.expectEqual(expected_method, Observer.methods[2]);
 
     activation.sync_observer = null;
 
@@ -2565,6 +2574,10 @@ test "quickpack.activation: durable fsync ordering, monotonic epoch, and verifie
     defer alloc.free(bad_epoch);
     try cwd.writeFile(io, .{ .sub_path = bad_epoch, .data = "corrupt\n" });
     try std.testing.expectError(error.InvalidEpoch, activation.readEpoch(alloc, io, epoch_dir));
+    try std.testing.expectError(error.InvalidEpoch, activation.writeEpochDurable(alloc, io, epoch_dir, 99));
+    const still_bad = try cwd.readFileAlloc(io, bad_epoch, alloc, .limited(64));
+    defer alloc.free(still_bad);
+    try std.testing.expectEqualStrings("corrupt\n", still_bad);
 
     // 3. Verify unified journal publish + recovery (pre-exchange, valid post-exchange, corrupt post-exchange).
     const hist = try std.fmt.allocPrint(alloc, "{s}/hist", .{root});
@@ -2671,6 +2684,27 @@ test "quickpack.activation: durable fsync ordering, monotonic epoch, and verifie
     const journal_path = try std.fmt.allocPrint(alloc, "{s}/journal", .{hist});
     defer alloc.free(journal_path);
     try std.testing.expectError(error.FileNotFound, cwd.statFile(io, journal_path, .{}));
+
+    // (e) Corrupt epoch file makes publishTransaction fail closed without swapping or rewriting epoch.
+    const hist_epoch = try std.fmt.allocPrint(alloc, "{s}/epoch", .{hist});
+    defer alloc.free(hist_epoch);
+    try cwd.writeFile(io, .{ .sub_path = hist_epoch, .data = "broken\n" });
+    const stage4 = try activation.temporary(alloc, hist);
+    defer alloc.free(stage4);
+    try Helpers.writeGen(alloc, io, stage4, "gen4");
+    try std.testing.expectError(
+        error.InvalidEpoch,
+        activation.publishTransaction(alloc, io, cfg, stage4, "gen4", prior_lock_file, 4, .{}),
+    );
+    const got_e = try cwd.readFileAlloc(io, live_data_b, alloc, .limited(64));
+    defer alloc.free(got_e);
+    try std.testing.expectEqualStrings("gen2", got_e);
+    const ext_e = try cwd.readFileAlloc(io, ext_lock, alloc, .limited(64));
+    defer alloc.free(ext_e);
+    try std.testing.expectEqualStrings("gen2", ext_e);
+    const epoch_e = try cwd.readFileAlloc(io, hist_epoch, alloc, .limited(64));
+    defer alloc.free(epoch_e);
+    try std.testing.expectEqualStrings("broken\n", epoch_e);
 }
 
 test {

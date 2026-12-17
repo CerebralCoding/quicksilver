@@ -11,11 +11,15 @@ extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) 
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
 extern "c" fn fsync(fd: c_int) c_int;
+extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 
 pub const SyncKind = enum { file, dir };
+pub const SyncMethod = enum { fullfsync, fsync };
 
-/// Optional test observer invoked after each completed fsync barrier.
-pub var sync_observer: ?*const fn (SyncKind, []const u8) void = null;
+/// Optional test observer invoked after each completed durability barrier.
+pub var sync_observer: ?*const fn (SyncKind, SyncMethod, []const u8) void = null;
+
+const DARWIN_F_FULLFSYNC: c_int = 51;
 
 pub fn acquire(dir: [:0]const u8) !c_int {
     return acquireExclusive(dir);
@@ -80,17 +84,31 @@ pub fn parentDir(path: []const u8) []const u8 {
     return ".";
 }
 
-fn syncFd(fd: c_int) !void {
-    const rc = fsync(fd);
-    if (rc == 0) return;
-    const err = std.posix.errno(rc);
-    if (err == .INVAL or err == .ROFS) return;
+fn isUnsupportedSyncErr(err: anytype) bool {
+    if (err == .INVAL or err == .ROFS) return true;
     if (comptime @hasField(@TypeOf(err), "OPNOTSUPP")) {
-        if (err == @field(@TypeOf(err), "OPNOTSUPP")) return;
+        if (err == @field(@TypeOf(err), "OPNOTSUPP")) return true;
     }
     if (comptime @hasField(@TypeOf(err), "NOTSUP")) {
-        if (err == @field(@TypeOf(err), "NOTSUP")) return;
+        if (err == @field(@TypeOf(err), "NOTSUP")) return true;
     }
+    if (comptime @hasField(@TypeOf(err), "NOTTY")) {
+        if (err == @field(@TypeOf(err), "NOTTY")) return true;
+    }
+    return false;
+}
+
+fn syncFd(fd: c_int) !SyncMethod {
+    if (builtin.os.tag == .macos) {
+        const frc = fcntl(fd, DARWIN_F_FULLFSYNC);
+        if (frc == 0) return .fullfsync;
+        const ferr = std.posix.errno(frc);
+        if (!isUnsupportedSyncErr(ferr)) return error.SyncFailed;
+    }
+    const rc = fsync(fd);
+    if (rc == 0) return .fsync;
+    const err = std.posix.errno(rc);
+    if (isUnsupportedSyncErr(err)) return .fsync;
     return error.SyncFailed;
 }
 
@@ -104,8 +122,8 @@ pub fn syncFile(path: [:0]const u8) !void {
         else => return error.SyncFailed,
     };
     defer _ = std.c.close(fd);
-    try syncFd(fd);
-    if (sync_observer) |obs| obs(.file, path);
+    const method = try syncFd(fd);
+    if (sync_observer) |obs| obs(.file, method, path);
 }
 
 pub fn syncDir(dir: [:0]const u8) !void {
@@ -119,8 +137,8 @@ pub fn syncDir(dir: [:0]const u8) !void {
         else => return error.SyncFailed,
     };
     defer _ = std.c.close(fd);
-    try syncFd(fd);
-    if (sync_observer) |obs| obs(.dir, dir);
+    const method = try syncFd(fd);
+    if (sync_observer) |obs| obs(.dir, method, dir);
 }
 
 pub fn syncParent(a: Allocator, path: []const u8) !void {
@@ -198,7 +216,7 @@ pub fn readEpoch(a: Allocator, io: std.Io, history_dir: []const u8) !u64 {
 }
 
 pub fn writeEpochDurable(a: Allocator, io: std.Io, history_dir: []const u8, epoch: u64) !void {
-    const current = readEpoch(a, io, history_dir) catch 0;
+    const current = try readEpoch(a, io, history_dir);
     if (current >= epoch) return;
     const tmp = try joinPathZ(a, history_dir, "epoch.tmp");
     defer a.free(tmp);
@@ -321,6 +339,9 @@ pub fn publishTransaction(
     const a = arena.allocator();
     const cwd = std.Io.Dir.cwd();
 
+    // Fail closed if the existing epoch record is malformed before staging or swapping.
+    _ = try readEpoch(a, io, cfg.history_dir);
+
     const draft = try joinPathZ(a, cfg.history_dir, "draft");
     const pending = try joinPathZ(a, cfg.history_dir, "pending");
     const journal_tmp = try joinPathZ(a, cfg.history_dir, "journal.tmp");
@@ -435,6 +456,7 @@ pub fn recoverTransaction(
             break :blk_v true;
         };
         if (exchanged and live_valid) {
+            _ = try readEpoch(a, io, cfg.history_dir);
             try commitExternal(a, io, pending, cfg.external_target);
             try writeEpochDurable(a, io, cfg.history_dir, meta.target_epoch);
             deleteFileDurable(a, io, journal) catch {};
@@ -471,6 +493,7 @@ pub fn recoverTransaction(
 
         // Neither directory holds the staged inode (e.g., external intervention).
         if (live_valid) {
+            _ = try readEpoch(a, io, cfg.history_dir);
             try commitExternal(a, io, pending, cfg.external_target);
             try writeEpochDurable(a, io, cfg.history_dir, meta.target_epoch);
             deleteFileDurable(a, io, journal) catch {};
