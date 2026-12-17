@@ -32,7 +32,17 @@ cases = [
     ("stale_after_rollback", "⟨r.epoch + 1, r.backup", "⟨0, r.backup"),
     ("protected_survive", "r.active :: r.backup ::", "r.active ::"),
     ("protected_survive", "(pins ++ leases)", "pins"),
+    ("frozen_invalid", "decide (disk = some wanted) then .fetch else .refuse", "true then .fetch else .refuse"),
+    ("highest_compatible", "chosen ≥ v", "True"),
+    ("override_miss", "else current", "else change.choice"),
+    ("rejected_keeps_roots", "(reject : allowed bad = false)", "(reject : True)"),
 ]
+
+covered = {theorem for theorem, _, _ in cases}
+declared = set(re.findall(r"^theorem (\S+) ", source, re.M))
+uncovered = sorted(declared - covered)
+if uncovered:
+    sys.exit(f"Uncovered theorem: {', '.join(uncovered)}")
 
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "Mutant.lean"
