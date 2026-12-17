@@ -26,15 +26,31 @@ Flatness applies to package roots. Preserve upstream layouts within each package
 
 A release requires matching receipts from the same run, attempt and commit. Rerun all jobs together when repeating qualification. The signing job checks the archives again and records the evidence digests in provenance. CI artifacts expire according to repository retention settings.
 
-The release workflow builds qpk 0.6.0 and Quickdevice 0.1.0 with Zig 0.17.1. The release workflow pins the three distribution hashes. If configured, QPK_ZIG_MAC_ARM64_SHA256, QPK_ZIG_LINUX_X64_SHA256 and QPK_ZIG_LINUX_ARM64_SHA256 must match them. Configure the protected qpk-release environment with QPK_SIGNING_KEY_PEM and QPK_RELEASE_PUBLIC_PEM. Dispatch a staging rehearsal first. Public publishing is a separate tag operation.
+The release workflow builds qpk 0.6.0 and Quickdevice 0.1.0 with Zig 0.17.1. The release workflow pins the three distribution hashes. If configured, QPK_ZIG_MAC_ARM64_SHA256, QPK_ZIG_LINUX_X64_SHA256 and QPK_ZIG_LINUX_ARM64_SHA256 must match them. Configure the protected `qpk-release` environment with `QPK_SIGNING_KEY_PEM` and `QPK_RELEASE_PUBLIC_PEM`. The signing job writes canonical `dist/release.pem` from `QPK_RELEASE_PUBLIC_PEM`, verifies its SPKI SHA-256 against the pin in `scripts/install-qpk.sh`, signs `install-qpk.sh` and `release.pem` inside `SHA256SUMS`, verifies `SHA256SUMS.sig` with `openssl dgst -verify`, and publishes both assets with the release. Before cutting the next release tag, update the `qpk-release` environment deployment tag policy from single-tag `qpk-v0.6.0` to the `qpk-v*` pattern (manual repository setting).
 
-After a signed release is available, obtain the publisher key independently and use the installer from a reviewed checkout.
+### Publisher key verification
+
+Verify `release.pem` independently against the pinned `quicksilver-ai/quicksilver` release public key before trusting release assets:
+
+- Public key SPKI DER SHA-256 (pinned in `scripts/install-qpk.sh`): `7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f`
+- Canonical `release.pem` file SHA-256 (matching `SHA256SUMS` and the release asset digest): `6ea72ddc5dfa88e57007b3ec12f7fa9751f3f1d477056748c5b85249824fcf57`
 
 ```sh
-QPK_RELEASE_KEY=/trusted/publisher.pem bash scripts/install-qpk.sh --version 0.6.0
+openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
+# Expected: 7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f
+
+shasum -a 256 release.pem
+# Expected: 6ea72ddc5dfa88e57007b3ec12f7fa9751f3f1d477056748c5b85249824fcf57
+
+# For releases whose SHA256SUMS includes install-qpk.sh and release.pem, verify the
+# signed manifest and installer before running it:
+openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
+grep -E '  (install-qpk\.sh|release\.pem)$' SHA256SUMS | shasum -a 256 -c -
+
+QPK_RELEASE_KEY=./release.pem bash scripts/install-qpk.sh --version 0.6.0
 ```
 
-Use `QPK_INSTALL_DIR` to override the default ~/.local/bin. Source builds require `--from-source` and Zig 0.17.1. The installer verifies the signature and digest before unpacking. It requires Python 3 and OpenSSL, plus curl for remote downloads.
+`scripts/install-qpk.sh` checks the SPKI DER SHA-256 of `QPK_RELEASE_KEY` (or `~/.config/qpk/release.pem`) against the pinned fingerprint before verifying `SHA256SUMS.sig`, and verifies `release.pem` in `SHA256SUMS` when present. `QPK_RELEASE_KEY_SHA256` overrides the pinned fingerprint only for offline `--release-dir` staging rehearsals. Use `QPK_INSTALL_DIR` to override the default `~/.local/bin`. Source builds require `--from-source` and Zig 0.17.1. The installer verifies the signature and digest before unpacking. It requires Python 3 and OpenSSL, plus curl for remote downloads.
 
 ## Upgrade and recover
 

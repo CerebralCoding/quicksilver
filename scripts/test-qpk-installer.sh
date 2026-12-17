@@ -19,11 +19,18 @@ git archive --format=tar.gz HEAD build.zig build.zig.zon packages/quickpack pack
 device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
 openssl genrsa -out "$work/private.pem" 2048
-openssl rsa -in "$work/private.pem" -pubout -out "$QPK_RELEASE_KEY"
+openssl rsa -in "$work/private.pem" -pubout -out "$work/raw-public.pem"
+openssl pkey -pubin -in "$work/raw-public.pem" -outform PEM -out "$QPK_RELEASE_KEY"
+cp scripts/install-qpk.sh "$release/install-qpk.sh"
+cp "$QPK_RELEASE_KEY" "$release/release.pem"
+export QPK_RELEASE_KEY_SHA256
+QPK_RELEASE_KEY_SHA256=$(openssl pkey -pubin -in "$QPK_RELEASE_KEY" -outform DER | shasum -a 256 | awk '{print $1}')
 sign_release() (
   cd "$release"
-  shasum -a 256 *.tar.gz provenance.json > SHA256SUMS
+  shasum -a 256 *.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
   openssl dgst -sha256 -sign "$work/private.pem" -out SHA256SUMS.sig SHA256SUMS
+  openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS >/dev/null
+  shasum -a 256 -c SHA256SUMS >/dev/null
 )
 install_staged() {
   scripts/install-qpk.sh --release-dir "$release" --version "$version" "$@"
@@ -52,6 +59,30 @@ expect_failure
 case_name=signature
 printf bad > "$release/SHA256SUMS.sig"
 expect_failure
+sign_release
+case_name=unpinned-throwaway-key
+if (unset QPK_RELEASE_KEY_SHA256; install_staged); then
+  echo "unexpected success: $case_name" >&2; exit 1
+fi
+for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
+case_name=mismatched-key-fingerprint
+QPK_RELEASE_KEY_SHA256=0000000000000000000000000000000000000000000000000000000000000000 expect_failure
+case_name=malformed-key-fingerprint
+QPK_RELEASE_KEY_SHA256=not-a-sha256 expect_failure
+case_name=override-without-release-dir
+if scripts/install-qpk.sh --version "$version"; then
+  echo "unexpected success: $case_name" >&2; exit 1
+fi
+for tool in qpk quickdevice; do cmp "$work/$tool" "$QPK_INSTALL_DIR/$tool"; done
+case_name=signed-release-pem-mismatch
+openssl rsa -in "$work/other.pem" -pubout -out "$release/release.pem"
+(
+  cd "$release"
+  shasum -a 256 *.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
+  openssl dgst -sha256 -sign "$work/private.pem" -out SHA256SUMS.sig SHA256SUMS
+)
+expect_failure
+cp "$QPK_RELEASE_KEY" "$release/release.pem"
 sign_release
 case_name=tampered-source
 source_archive="$release/qpk-$version-source.tar.gz"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: QPK_RELEASE_KEY=/trusted/publisher.pem scripts/install-qpk.sh --version 0.6.0 [--from-source]
-# Obtain the RSA public key independently from the release administrator.
+# The installer pins the publisher public key SPKI SHA-256 in-repo.
 # --release-dir DIR uses an offline copy of the same signed release.
+# QPK_RELEASE_KEY_SHA256 overrides the pinned fingerprint only with --release-dir.
 set -euo pipefail
 exec python3 -I - "$@" <<'PY'
 import argparse, fcntl, hashlib, json, os, platform, re, shutil, subprocess, tarfile, tempfile
@@ -26,6 +27,38 @@ repo = 'quicksilver-ai/quicksilver'
 tag = 'qpk-v' + version
 tools = ('qpk', 'quickdevice')
 zig_version = '0.17.1'
+# SHA-256 of the publisher public key SubjectPublicKeyInfo (DER):
+#   openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
+pinned_key_sha256 = '7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f'
+key_pin_override = os.getenv('QPK_RELEASE_KEY_SHA256')
+if key_pin_override is not None:
+    if not re.fullmatch(r'[0-9a-f]{64}', key_pin_override):
+        parser.error('QPK_RELEASE_KEY_SHA256 must be a 64-character lowercase SHA-256 hex digest')
+    if key_pin_override != pinned_key_sha256 and not args.release_dir:
+        parser.error('QPK_RELEASE_KEY_SHA256 override is only permitted with --release-dir')
+    expected_key_sha256 = key_pin_override
+else:
+    expected_key_sha256 = pinned_key_sha256
+
+def verify_publisher_key(key_path):
+    resolved = str(key_path.resolve())
+    try:
+        der = subprocess.check_output(
+            ['openssl', 'pkey', '-pubin', '-in', resolved, '-outform', 'DER'],
+            stderr=subprocess.PIPE,
+        )
+        pem = subprocess.check_output(
+            ['openssl', 'pkey', '-pubin', '-in', resolved, '-outform', 'PEM'],
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit('invalid publisher public key ' + str(key_path)) from exc
+    actual = hashlib.sha256(der).hexdigest()
+    if actual != expected_key_sha256:
+        raise SystemExit(
+            f'publisher key fingerprint mismatch: got {actual}, expected {expected_key_sha256}'
+        )
+    return hashlib.sha256(pem).hexdigest()
 
 def fetch(name):
     path = stage/name
@@ -105,6 +138,7 @@ def activate():
                     path.unlink()
             raise
 
+canonical_pem_sha256 = verify_publisher_key(key)
 dest.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
     stage = Path(tmp)
@@ -117,6 +151,8 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
         if name in hashes or not re.fullmatch('[0-9a-f]{64}', digest):
             raise SystemExit('invalid checksum manifest')
         hashes[name] = digest
+    if 'release.pem' in hashes and hashes['release.pem'] != canonical_pem_sha256:
+        raise SystemExit('signed release.pem digest disagrees with trusted publisher key')
     proof = json.loads(verified('provenance.json').read_text())
     if (proof['repository'], proof['tag'], proof['zig']) != (repo, tag, zig_version):
         raise SystemExit('release provenance mismatch')
