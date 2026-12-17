@@ -520,7 +520,11 @@ fn cmdInstallWithMode(
             std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
             return error.UnknownDependency;
         };
-        if (!dep.matchesEndpoint(rc.probe.endpoint)) return error.UnsupportedEndpoint;
+        if (!dep.matchesEndpoint(rc.probe.endpoint)) {
+            fetcher.reportUnsupportedEndpoint(dep, rc.probe.endpoint);
+            fetcher.reportUnsupportedEndpointHint();
+            return error.UnsupportedEndpoint;
+        }
     }
     const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
     var expected_fingerprint: ?[64]u8 = null;

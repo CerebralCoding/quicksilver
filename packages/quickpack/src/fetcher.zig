@@ -46,6 +46,7 @@ pub const FetchError = error{
     CommandFailed,
     HashMismatch,
     UnsupportedArchive,
+    UnsupportedEndpoint,
     IoFailed,
     OutOfMemory,
 };
@@ -1490,6 +1491,50 @@ fn selected(filter: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+/// Print why `dep` does not apply to `active_endpoint`: its name, allowed endpoints, and active endpoint.
+pub fn reportUnsupportedEndpoint(dep: *const manifest.DepSpec, active_endpoint: []const u8) void {
+    std.debug.print("qpk: [{s}] {s} does not support active endpoint '{s}' (allowed endpoints: ", .{
+        dep.kind.sectionPrefix(),
+        dep.name,
+        active_endpoint,
+    });
+    for (dep.endpoints.items, 0..) |ep, i| {
+        if (i > 0) std.debug.print(", ", .{});
+        std.debug.print("{s}", .{ep});
+    }
+    std.debug.print(")\n", .{});
+}
+
+/// Print the explicit-request hint for an endpoint mismatch.
+pub fn reportUnsupportedEndpointHint() void {
+    std.debug.print("qpk: pass `--endpoint <name>` with one of the allowed endpoints\n", .{});
+}
+
+fn endpointAlreadyListed(deps: []const manifest.DepSpec, upto_dep: usize, upto_ep: usize, ep: []const u8) bool {
+    for (deps[0..upto_dep]) |prev| {
+        for (prev.endpoints.items) |pep| {
+            if (std.mem.eql(u8, pep, ep)) return true;
+        }
+    }
+    for (deps[upto_dep].endpoints.items[0..upto_ep]) |pep| {
+        if (std.mem.eql(u8, pep, ep)) return true;
+    }
+    return false;
+}
+
+/// Print every distinct endpoint declared by `deps`, in manifest order.
+fn printUniqueAllowedEndpoints(deps: []const manifest.DepSpec) void {
+    var first = true;
+    for (deps, 0..) |dep, di| {
+        for (dep.endpoints.items, 0..) |ep, ei| {
+            if (endpointAlreadyListed(deps, di, ei, ep)) continue;
+            if (!first) std.debug.print(", ", .{});
+            std.debug.print("{s}", .{ep});
+            first = false;
+        }
+    }
+}
+
 fn detachRoots(a: Allocator, lf: *manifest.Lockfile, project: []const u8, filter: []const []const u8) Allocator.Error!void {
     var keep: std.StringArrayHashMapUnmanaged(void) = .empty;
     defer keep.deinit(a);
@@ -1664,11 +1709,7 @@ const GraphResolver = struct {
     ) FetchError!void {
         if (!manifest.isSafeName(dep.name)) return FetchError.MissingSourceField;
         if (!dep.matchesEndpoint(self.active_endpoint)) {
-            std.debug.print("qpk: skipping [{s}] {s} (endpoints filter does not match '{s}')\n", .{
-                dep.kind.sectionPrefix(),
-                dep.name,
-                self.active_endpoint,
-            });
+            reportUnsupportedEndpoint(dep, self.active_endpoint);
             return;
         }
         if (dep.subdir) |sd| {
@@ -1869,9 +1910,28 @@ pub fn installManifestDeps(
     defer resolver.deinit();
 
     if (filter_names.len > 0) try resolver.retainOthers(root_manifest.name, filter_names);
+    var root_matched: usize = 0;
     for (root_manifest.deps.items) |*d| {
         if (filter_names.len > 0 and !selected(filter_names, d.name)) continue;
+        if (!d.matchesEndpoint(active_endpoint)) {
+            reportUnsupportedEndpoint(d, active_endpoint);
+            if (filter_names.len > 0) {
+                reportUnsupportedEndpointHint();
+                return FetchError.UnsupportedEndpoint;
+            }
+            continue;
+        }
+        root_matched += 1;
         try resolver.visitDep(d, root_manifest.name, false);
+    }
+    if (filter_names.len == 0 and options.remove_root == null and
+        root_manifest.deps.items.len > 0 and root_matched == 0)
+    {
+        std.debug.print("qpk: no dependency in this project supports active endpoint '{s}' (allowed endpoints: ", .{active_endpoint});
+        printUniqueAllowedEndpoints(root_manifest.deps.items);
+        std.debug.print(")\n", .{});
+        reportUnsupportedEndpointHint();
+        return FetchError.UnsupportedEndpoint;
     }
     std.mem.reverse(GraphResolver.Frame, resolver.frames.items);
     try resolver.drain();
